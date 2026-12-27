@@ -120,7 +120,7 @@ pub enum DockZone {
     Footer,
 }
 
-pub use term_panel_api::DockPanelView;
+pub use term_core::panel_api::DockPanelView;
 
 /// Single split leaf inside a `DockZone` (`Left`, `Right`, or `Footer`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

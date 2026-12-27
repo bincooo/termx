@@ -1,74 +1,75 @@
-//! Keyboard and IME editing for the Monitor process search field.
+//! Monitor process search field.
+//!
+//! The generic key pipeline lives in `term_ui::event` ([`TextFieldHost`]):
+//! the guard, the editing tail and the IME commit are provided there. This
+//! module only maps the search field onto the editor and intercepts Escape
+//! as a business action.
 use crate::Panel;
-use gpui::{Context, Window};
+use gpui::{Context, Keystroke, Window};
 use std::ops::Range;
-use term_ui::{ImeTextField, TextEdit};
+use term_ui::ImeTextField;
+use term_ui::TextField;
+use term_ui::event::{Outcome, TextFieldHost};
 
 impl Panel {
     #[must_use]
     pub fn edit_selection(&self, text: &str) -> (usize, usize) {
-        term_ui::clamp_selection(text, self.edit_anchor, self.edit_cursor)
+        self.state.query.selection_for(text)
+    }
+}
+
+impl TextFieldHost for Panel {
+    fn registrar_mut(&mut self) -> &mut term_ui::event::EventRegistrar {
+        &mut self.events
     }
 
-    pub(crate) fn edit_field_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) {
-        TextEdit::new(
-            &mut self.state.query,
-            &mut self.edit_anchor,
-            &mut self.edit_cursor,
-        )
-        .apply_single_line_key(ks, cx);
-        self.ime_marked = None;
+    fn active_text_field(&mut self) -> Option<TextField<'_>> {
+        if !self.search_focused {
+            return None;
+        }
+        Some(self.state.query.engine())
+    }
+
+    fn text_field_focused(&self) -> bool {
+        self.search_focused
+    }
+
+    fn restart_caret(&mut self) {
         self.reset_caret();
-        cx.stop_propagation();
-        cx.notify();
     }
 
-    pub(crate) fn on_key_down(
+    fn business_text_key(
         &mut self,
-        event: &gpui::KeyDownEvent,
+        ks: &Keystroke,
         _window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let ks = &event.keystroke;
-        if !self.search_focused {
-            return;
+    ) -> Option<Outcome> {
+        if !self.search_focused || !term_ui::event::is_escape_key(ks) {
+            return None;
         }
-        if self.search_focused
-            && ks.key_char.is_some()
-            && !ks.modifiers.control
-            && !ks.modifiers.alt
-            && !ks.modifiers.platform
-        {
-            cx.stop_propagation();
-        }
-        if ks.key == "escape" {
-            self.search_focused = false;
-            self.state.search_open = false;
-            self.state.query.clear();
-            self.ime_marked = None;
-            cx.notify();
-            return;
-        }
-        self.reset_caret();
-        self.edit_field_key(ks, cx);
+        self.search_focused = false;
+        self.state.search_open = false;
+        self.state.query.clear();
+        cx.notify();
+        Some(Outcome::Handled)
     }
 }
 
 impl ImeTextField for Panel {
     fn ime_text(&self) -> Option<&str> {
-        Some(&self.state.query)
+        Some(self.state.query.text())
     }
 
     fn ime_selection(&self, text: &str) -> (usize, usize) {
-        self.edit_selection(text)
+        self.state.query.selection_for(text)
     }
 
     fn ime_marked_range(&self) -> Option<Range<usize>> {
-        self.ime_marked.clone()
+        self.state.query.marked().clone()
     }
 
     fn ime_unmark(&mut self) {
-        self.ime_marked = None;
+        self.state.query.clear_marked();
     }
 
     fn ime_replace(
@@ -79,23 +80,14 @@ impl ImeTextField for Panel {
         new_selection: Option<Range<usize>>,
         cx: &mut Context<Self>,
     ) {
-        let replace = term_ui::ime_replacement_range(
-            &self.state.query,
+        self.ime_replace_ungated(
+            self.state.query.marked().clone(),
             range,
-            self.ime_marked.clone(),
-            self.edit_selection(&self.state.query),
+            replacement,
+            mark,
+            new_selection,
+            cx,
         );
-        let line = replacement.lines().next().unwrap_or("");
-        let Some(edit) =
-            term_ui::commit_ime_edit(&mut self.state.query, replace, line, mark, new_selection)
-        else {
-            return;
-        };
-        self.edit_anchor = edit.anchor;
-        self.edit_cursor = edit.cursor;
-        self.ime_marked = edit.marked;
-        self.reset_caret();
-        cx.notify();
     }
 }
 

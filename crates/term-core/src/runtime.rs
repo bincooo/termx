@@ -359,6 +359,42 @@ pub struct TerminalSessionHandle {
     pub(crate) shared_term: term_vt::SharedTerm,
 }
 
+/// Remove the stored SSH password for one endpoint/account from the OS
+/// credential store. Blocking keyring call: run it off the UI thread.
+/// Deleting a saved config whose host was only ever trusted for this
+/// session (never written to `known_hosts`) leaves its slot unreachable;
+/// every slot saved under a trusted fingerprint is removed.
+/// Store an SSH password typed into the config form when the user saves
+/// the config without connecting (edit / save-as). `fingerprint` is the
+/// trusted host-key fingerprint, or empty when the host was never trusted
+/// yet — connection-time reads try the fingerprint slot first, then this
+/// fallback slot. Blocking keyring call: run it off the UI thread.
+pub fn save_stored_ssh_password(
+    host: &str,
+    port: u16,
+    username: &str,
+    fingerprint: &str,
+    password: &str,
+) -> Result<(), ()> {
+    if password.is_empty() || password.len() > 4096 {
+        return Err(());
+    }
+    let slot = crate::credential_store::PasswordSlot::new(host, port, username, fingerprint);
+    let _guard = crate::credential_store::KEYRING_CALL.try_lock().map_err(|_| ())?;
+    slot.save(password)
+}
+
+pub fn delete_stored_ssh_password(
+    host: &str,
+    port: u16,
+    username: &str,
+    fingerprint: &str,
+) -> Result<(), ()> {
+    let slot = crate::credential_store::PasswordSlot::new(host, port, username, fingerprint);
+    let _guard = crate::credential_store::KEYRING_CALL.try_lock().map_err(|_| ())?;
+    slot.delete()
+}
+
 impl TerminalSessionHandle {
     /// Spawns a live local PTY shell (or remote SSH/preview transport) backed by `TerminalEmulator`.
     /// Bounded default retained-line budget; see `spawn_with_scrollback`.
@@ -837,7 +873,7 @@ impl TerminalSessionHandle {
         if !self.is_alive() || self.profile.transport != TransportKind::Ssh {
             return None;
         }
-        let trust = dirs::home_dir()?.join(".metroterm").join("ssh");
+        let trust = dirs::home_dir()?.join(crate::PERSISTENCE_DIR_NAME).join("ssh");
         let key = ssh_pool::PoolKey::new(&self.profile, &trust);
         ssh_pool::for_owner(&key, &self.input_epoch)
     }

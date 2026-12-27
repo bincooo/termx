@@ -1,8 +1,42 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 8166df3..81a107a 100644
+index 8166df3..df32d01 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -247,6 +247,7 @@ features = [
+@@ -62,7 +62,6 @@ wayland = [
+     "uuid/v5",
+ ]
+ x11 = [
+-    "dep:accesskit_unix",
+     "gpui_wgpu",
+     "ashpd",
+     "as-raw-xcb-connection",
+@@ -102,6 +101,7 @@ features = [
+     "open_uri",
+     "file_chooser",
+     "settings",
++    "notification",
+ ]
+ optional = true
+ default-features = false
+@@ -154,17 +154,6 @@ version = "0.4"
+ features = ["std"]
+ default-features = false
+ 
+-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.notify-rust]
+-version = "4"
+-
+-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.oo7]
+-version = "0.6"
+-features = [
+-    "async-std",
+-    "native_crypto",
+-]
+-default-features = false
+-
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.open]
+ version = "5.2.0"
+ optional = true
+@@ -247,6 +236,7 @@ features = [
      "xinput",
      "cursor",
      "resource_manager",
@@ -11,7 +45,7 @@ index 8166df3..81a107a 100644
      "dri3",
  ]
 diff --git a/src/linux/platform.rs b/src/linux/platform.rs
-index c9bbd2d..07f558c 100644
+index c9bbd2d..cf9ed2b 100644
 --- a/src/linux/platform.rs
 +++ b/src/linux/platform.rs
 @@ -43,7 +43,7 @@ use gpui::{
@@ -23,7 +57,113 @@ index c9bbd2d..07f558c 100644
  
  #[cfg(any(feature = "wayland", feature = "x11"))]
  pub(crate) const SCROLL_LINES: f32 = 3.0;
-@@ -1390,6 +1390,80 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
+@@ -54,7 +54,6 @@ pub(crate) const SCROLL_LINES: f32 = 3.0;
+ pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+ pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
+-pub(crate) const KEYRING_LABEL: &str = "zed-github-account";
+ 
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+ const FILE_PICKER_PORTAL_MISSING: &str =
+@@ -1080,70 +1079,23 @@ impl Platform for LinuxPlatform {
+         self.with_common(|common| common.auto_hide_scrollbars)
+     }
+ 
+-    fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
+-        let url = url.to_string();
+-        let username = username.to_string();
+-        let password = password.to_vec();
+-        self.background_executor().spawn(async move {
+-            let keyring = oo7::Keyring::new().await?;
+-            keyring.unlock().await?;
+-            keyring
+-                .create_item(
+-                    KEYRING_LABEL,
+-                    &vec![("url", &url), ("username", &username)],
+-                    password,
+-                    true,
+-                )
+-                .await?;
+-            Ok(())
+-        })
++    fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
++        // Vendored build stubs the GPUI credentials API: MetroTerm stores
++        // secrets through term-core's keyring backend, so the oo7
++        // secret-service stack is not linked for this unused path.
++        self.background_executor()
++            .spawn(async move { Err(anyhow::anyhow!("GPUI credentials are unavailable in this build")) })
+     }
+ 
+-    fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+-        let url = url.to_string();
+-        self.background_executor().spawn(async move {
+-            let keyring = oo7::Keyring::new().await?;
+-            keyring.unlock().await?;
+-
+-            let items = keyring.search_items(&vec![("url", &url)]).await?;
+-
+-            for item in items.into_iter() {
+-                if item.label().await.is_ok_and(|label| label == KEYRING_LABEL) {
+-                    let attributes = item.attributes().await?;
+-                    let username = attributes
+-                        .get("username")
+-                        .context("Cannot find username in stored credentials")?;
+-                    item.unlock().await?;
+-                    let secret = item.secret().await?;
+-
+-                    // we lose the zeroizing capabilities at this boundary,
+-                    // a current limitation GPUI's credentials api
+-                    return Ok(Some((username.to_string(), secret.to_vec())));
+-                } else {
+-                    continue;
+-                }
+-            }
+-            Ok(None)
+-        })
++    fn read_credentials(&self, _url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
++        // See `write_credentials`: intentionally stubbed in this vendored build.
++        self.background_executor().spawn(async move { Ok(None) })
+     }
+ 
+-    fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
+-        let url = url.to_string();
+-        self.background_executor().spawn(async move {
+-            let keyring = oo7::Keyring::new().await?;
+-            keyring.unlock().await?;
+-
+-            let items = keyring.search_items(&vec![("url", &url)]).await?;
+-
+-            for item in items.into_iter() {
+-                if item.label().await.is_ok_and(|label| label == KEYRING_LABEL) {
+-                    item.delete().await?;
+-                    return Ok(());
+-                }
+-            }
+-
+-            Ok(())
+-        })
++    fn delete_credentials(&self, _url: &str) -> Task<Result<()>> {
++        // See `write_credentials`: intentionally stubbed in this vendored build.
++        self.background_executor()
++            .spawn(async move { Err(anyhow::anyhow!("GPUI credentials are unavailable in this build")) })
+     }
+ 
+     fn window_appearance(&self) -> WindowAppearance {
+@@ -1319,9 +1271,13 @@ pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::S
+ }
+ 
+ #[cfg(any(feature = "wayland", feature = "x11"))]
++// Only called from Wayland code paths (and this module's tests); dead in
++// X11-only builds but kept intact so re-enabling Wayland needs no new code.
++#[allow(dead_code)]
+ pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
+ 
+ #[cfg(any(feature = "wayland", feature = "x11"))]
++#[allow(dead_code)]
+ pub(super) fn read_fd_with_timeout(
+     mut fd: filedescriptor::FileDescriptor,
+     timeout: Duration,
+@@ -1390,6 +1346,80 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
      }
  }
  
@@ -104,7 +244,7 @@ index c9bbd2d..07f558c 100644
  #[cfg(any(feature = "wayland", feature = "x11"))]
  pub(super) fn log_cursor_icon_warning(message: impl std::fmt::Display) {
      if let Ok(xcursor_path) = env::var("XCURSOR_PATH") {
-@@ -2210,3 +2284,97 @@ mod display_mode_tests {
+@@ -2210,3 +2240,97 @@ mod display_mode_tests {
          );
      }
  }
@@ -202,6 +342,119 @@ index c9bbd2d..07f558c 100644
 +        }
 +    }
 +}
+diff --git a/src/linux/system_notifications.rs b/src/linux/system_notifications.rs
+index 3530c6f..d5782a1 100644
+--- a/src/linux/system_notifications.rs
++++ b/src/linux/system_notifications.rs
+@@ -1,5 +1,6 @@
+-//! System notifications over the XDG notifications D-Bus interface, via
+-//! `notify-rust`.
++//! System notifications through the XDG desktop notification portal
++//! (`ashpd`); this replaces the previous direct `notify-rust` D-Bus client
++//! so the `zbus` 6 tree leaves the build graph.
+ 
+ use std::cell::RefCell;
+ use std::collections::HashMap;
+@@ -36,56 +37,63 @@ impl SystemNotificationState {
+     }
+ 
+     pub(crate) fn show(&self, app_name: Option<&str>, notification: SystemNotification) {
+-        let mut builder = notify_rust::Notification::new();
+-        if let Some(app_name) = app_name {
+-            builder.appname(app_name);
+-        }
+-        builder
+-            .summary(&notification.title)
+-            .body(&notification.body)
+-            .action(DEFAULT_ACTION, DEFAULT_ACTION);
++        // Through the XDG notification portal (ashpd). Buttons are shown with
++        // transport-id action names and matched back when the portal reports
++        // an invocation; MetroTerm does not currently use GPUI system
++        // notifications, so this path only needs to stay harmless.
++        let app_id = app_name.unwrap_or("gpui").to_owned();
++        let title = notification.title.to_string();
++        let body = notification.body.to_string();
++        let tag = notification.tag.clone();
++        let mut portal_notification = ashpd::desktop::notification::Notification::new(title.as_str())
++            .body(body.as_str())
++            .default_action(DEFAULT_ACTION);
+         let mut action_ids = HashMap::new();
+         for (index, action) in notification.actions.iter().enumerate() {
+             let transport_id = format!("gpui-action-{index}");
+-            builder.action(&transport_id, &action.label);
++            portal_notification = portal_notification.button(
++                ashpd::desktop::notification::Button::new(&action.label, &transport_id),
++            );
+             action_ids.insert(transport_id, action.id.clone());
+         }
+-        let built = builder.finalize();
+ 
+         let sender = self.response_sender.clone();
+-        let tag = notification.tag.clone();
+-        // `show` connects to the session bus and `wait_for_action` blocks
+-        // until the notification closes, so both run off the UI thread.
+         let spawn_result = std::thread::Builder::new()
+             .name("system-notification".to_string())
+-            .spawn(move || match built.show() {
+-                Ok(handle) => handle.wait_for_action(|action| {
+-                    let action_id = match action {
+-                        // Sent by `notify-rust` when the notification closes
+-                        // without being activated.
+-                        "__closed" => return,
+-                        transport_id => {
+-                            let Some(action_id) = response_action_id(transport_id, &action_ids)
+-                            else {
+-                                log::warn!(
+-                                    "system notification returned unknown action {transport_id:?}"
+-                                );
+-                                return;
+-                            };
+-                            action_id
+-                        }
+-                    };
+-                    sender
+-                        .unbounded_send(SystemNotificationResponse { tag, action_id })
+-                        .ok();
+-                }),
+-                Err(error) => log::warn!("failed to show system notification: {error}"),
++            .spawn(move || {
++                let result = futures::executor::block_on(async move {
++                    use futures::StreamExt as _;
++                    let proxy = ashpd::desktop::notification::NotificationProxy::new().await?;
++                    proxy
++                        .add_notification(&app_id, portal_notification)
++                        .await?;
++                    let mut actions = proxy.receive_action_invoked().await?;
++                    while let Some(action) = actions.next().await {
++                        let transport_id = action.name().to_owned();
++                        let Some(action_id) = response_action_id(&transport_id, &action_ids)
++                        else {
++                            log::warn!(
++                                "system notification returned unknown action {transport_id:?}"
++                            );
++                            continue;
++                        };
++                        sender
++                            .unbounded_send(SystemNotificationResponse {
++                                tag: tag.clone(),
++                                action_id,
++                            })
++                            .ok();
++                    }
++                    Ok::<(), ashpd::Error>(())
++                });
++                if let Err(error) = result {
++                    log::warn!("failed to show system notification: {error}");
++                }
+             });
+         if let Err(error) = spawn_result {
+             log::warn!("failed to spawn system notification thread: {error}");
+         }
+     }
+-
+     pub(crate) fn dismiss(&self, _tag: &str) {
+         // The XDG notifications protocol only allows closing via the
+         // server-assigned id on a live handle, which `wait_for_action`
 diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
 index e21f019..f0f7fad 100644
 --- a/src/linux/x11/client.rs
@@ -428,7 +681,7 @@ index e21f019..f0f7fad 100644
              return;
          };
 diff --git a/src/linux/x11/window.rs b/src/linux/x11/window.rs
-index fc280b8..ff179b3 100644
+index fc280b8..55c0238 100644
 --- a/src/linux/x11/window.rs
 +++ b/src/linux/x11/window.rs
 @@ -21,6 +21,7 @@ use x11rb::{
@@ -439,7 +692,23 @@ index fc280b8..ff179b3 100644
          sync,
          xinput::{self, ConnectionExt as _},
          xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
-@@ -1054,6 +1055,11 @@ impl X11Window {
+@@ -291,7 +292,6 @@ pub struct X11WindowState {
+     edge_constraints: Option<EdgeConstraints>,
+     pub handle: AnyWindowHandle,
+     last_insets: [u32; 4],
+-    accesskit_adapter: Option<accesskit_unix::Adapter>,
+ }
+ 
+ impl X11WindowState {
+@@ -860,7 +860,6 @@ impl X11WindowState {
+                 decorations: WindowDecorations::Server,
+                 last_insets: [0, 0, 0, 0],
+                 edge_constraints: None,
+-                accesskit_adapter: None,
+                 counter_id: sync_request_counter,
+                 last_sync_counter: None,
+             })
+@@ -1054,6 +1053,11 @@ impl X11Window {
  }
  
  impl X11WindowStatePtr {
@@ -451,7 +720,42 @@ index fc280b8..ff179b3 100644
      pub fn should_close(&self) -> bool {
          let mut cb = self.callbacks.borrow_mut();
          if let Some(mut should_close) = cb.should_close.take() {
-@@ -1946,6 +1952,49 @@ impl PlatformWindow for X11Window {
+@@ -1321,9 +1325,23 @@ impl X11WindowStatePtr {
+                 || bounds.size.height != state.bounds.size.height;
+ 
+             // If it's a resize event (only width/height changed), we ignore `bounds.origin`
+-            // because it contains wrong values.
++            // because it contains wrong values (ConfigureNotify reports parent-relative
++            // coordinates while the WM frame is being resized). Ask the server for the
++            // window's root-coordinate origin instead: keeping the old origin here would
++            // leave `bounds()` stale after entering fullscreen (always a resize), which
++            // offsets every screen-space popup derived from the window origin.
+             if is_resize {
+                 state.bounds.size = bounds.size;
++                if let Ok(reply) = get_reply(
++                    || "X11 TranslateCoordinates failed.",
++                    self.xcb
++                        .translate_coordinates(self.x_window, state.x_root_window, 0, 0),
++                ) {
++                    state.bounds.origin = Point::new(
++                        px(f32::from(reply.dst_x) / state.scale_factor),
++                        px(f32::from(reply.dst_y) / state.scale_factor),
++                    );
++                }
+             } else {
+                 state.bounds = bounds;
+             }
+@@ -1372,9 +1390,6 @@ impl X11WindowStatePtr {
+             fun(focus);
+             self.callbacks.borrow_mut().active_status_change = Some(fun);
+         }
+-        if let Some(adapter) = self.state.borrow_mut().accesskit_adapter.as_mut() {
+-            adapter.update_window_focus_state(focus);
+-        }
+     }
+ 
+     pub fn set_hovered(&self, focus: bool) {
+@@ -1946,6 +1961,49 @@ impl PlatformWindow for X11Window {
          }
      }
  
@@ -501,3 +805,94 @@ index fc280b8..ff179b3 100644
      fn request_decorations(&self, mut decorations: gpui::WindowDecorations) {
          let mut state = self.0.state.borrow_mut();
  
+@@ -2016,83 +2074,18 @@ impl PlatformWindow for X11Window {
+         let _ = self.0.xcb.bell(0);
+     }
+ 
+-    fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+-        let activation_handler = TrivialActivationHandler {
+-            callback: callbacks.activation,
+-        };
+-        let action_handler = TrivialActionHandler(callbacks.action);
+-        let deactivation_handler = TrivialDeactivationHandler {
+-            callback: callbacks.deactivation,
+-        };
+-
+-        let adapter =
+-            accesskit_unix::Adapter::new(activation_handler, action_handler, deactivation_handler);
+-
+-        self.0.state.borrow_mut().accesskit_adapter = Some(adapter);
++    fn a11y_init(&self, _callbacks: gpui::A11yCallbacks) {
++        // Vendored build intentionally does not link the AccessKit AT-SPI
++        // adapter on X11 (see vendor/README.md); accessibility tree updates
++        // from GPUI are dropped.
+     }
+ 
+-    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+-        let mut state = self.0.state.borrow_mut();
+-        if let Some(adapter) = state.accesskit_adapter.as_mut() {
+-            adapter.update_if_active(|| tree_update);
+-        }
++    fn a11y_tree_update(&self, _tree_update: accesskit::TreeUpdate) {
++        // See `a11y_init`: no adapter is linked in this vendored build.
+     }
+ 
+     fn a11y_update_window_bounds(&self) {
+-        let mut state = self.0.state.borrow_mut();
+-        let scale = state.scale_factor;
+-        let bounds = state.bounds;
+-        let [left, right, top, bottom] = state.last_insets;
+-
+-        let x = f32::from(bounds.origin.x);
+-        let y = f32::from(bounds.origin.y);
+-        let width = f32::from(bounds.size.width);
+-        let height = f32::from(bounds.size.height);
+-
+-        let outer = accesskit::Rect {
+-            x0: (x * scale) as f64,
+-            y0: (y * scale) as f64,
+-            x1: ((x + width) * scale) as f64,
+-            y1: ((y + height) * scale) as f64,
+-        };
+-
+-        let inner = accesskit::Rect {
+-            x0: (x * scale) as f64 + left as f64,
+-            y0: (y * scale) as f64 + top as f64,
+-            x1: ((x + width) * scale) as f64 - right as f64,
+-            y1: ((y + height) * scale) as f64 - bottom as f64,
+-        };
+-
+-        if let Some(adapter) = state.accesskit_adapter.as_mut() {
+-            adapter.set_root_window_bounds(outer, inner);
+-        }
+-    }
+-}
+-
+-struct TrivialActivationHandler {
+-    callback: Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>,
+-}
+-
+-impl accesskit::ActivationHandler for TrivialActivationHandler {
+-    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+-        (self.callback)()
+-    }
+-}
+-
+-struct TrivialActionHandler(Box<dyn Fn(accesskit::ActionRequest) + Send + 'static>);
+-
+-impl accesskit::ActionHandler for TrivialActionHandler {
+-    fn do_action(&mut self, request: accesskit::ActionRequest) {
+-        (self.0)(request);
++        // See `a11y_init`: no adapter is linked in this vendored build.
+     }
+ }
+ 
+-struct TrivialDeactivationHandler {
+-    callback: Box<dyn Fn() + Send + 'static>,
+-}
+-
+-impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
+-    fn deactivate_accessibility(&mut self) {
+-        (self.callback)();
+-    }
+-}

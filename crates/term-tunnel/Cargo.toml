@@ -9,7 +9,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-term-panel-api.workspace = true
 gpui.workspace = true
 log.workspace = true
 term-i18n.workspace = true

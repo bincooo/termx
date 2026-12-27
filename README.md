@@ -23,6 +23,7 @@ MetroTerm 是一款基于 Rust 与 GPUI 开发的桌面终端工作台。它把�
 - **终端增强**：查找、选区、回滚导出、超链接识别，以及 SIXEL、iTerm 与 Kitty 图形协议（部分）。
 - **隐私保护**：应用内锁屏，支持密码与隐私遮罩。
 - **主题与语言**：Dark、Light、Gold 三套主题，支持中文与英文界面。
+- **字体**：界面与终端默认字体为 RobotoMono Nerd Font，渲染顺序为 RobotoMono Nerd Font → Fira Code → Lucida Sans Typewriter → Lucida Console → Monoca → 内置的 Maple Mono / JetBrains Mono 等（未安装的字体自动跳过，内置字体保证始终可用）；首次启动会把内置的 Maple Mono、JetBrains Mono 与 RobotoMono Nerd Font Mono 字体文件写入 `~/.termx.d/fonts/`，此后也可向该目录放入自备的 `.ttf` / `.otf` / `.ttc` 字体文件，启动或重新打开字体选择器时即会注册并可供选用。
 
 ## 运行环境
 
@@ -82,7 +83,7 @@ bash scripts/package-deb.sh
 
 ## 数据与配置
 
-MetroTerm 把配置保存在 `~/.metroterm/` 目录中：
+MetroTerm 把配置保存在 `~/.termx.d/` 目录中：
 
 | 文件 | 内容 |
 | :--- | :--- |
@@ -91,6 +92,7 @@ MetroTerm 把配置保存在 `~/.metroterm/` 目录中：
 | `log-settings.json` | 日志级别与轮转设置 |
 | `mcp.json` | MCP 服务设置（令牌明文保存，仅当前用户可读写） |
 | `logs/` | 应用日志与崩溃日志 |
+| `fonts/` | 内置字体 Maple Mono、备选字体 JetBrains Mono 与 RobotoMono Nerd Font Mono（首次启动写入，存在的文件不会被覆盖）及用户自备的字体文件 |
 
 配置文件中包含主机名、用户名和私钥路径等信息，分享前请先检查。密码的保存方式取决于具体对话框的选项，详见 [rules/FEATURES.md](rules/FEATURES.md)。
 
@@ -129,6 +131,7 @@ MetroTerm 把配置保存在 `~/.metroterm/` 目录中：
 - [rules/ARCHITECTURE.md](rules/ARCHITECTURE.md)：工作台布局、Crate 分层与主题体系。
 - [rules/BUILD_AND_TEST.md](rules/BUILD_AND_TEST.md)：构建环境、测试命令与打包流程。
 - [rules/STYLED.md](rules/STYLED.md)：样式约定。
+- [rules/EVENT_USAGE.md](rules/EVENT_USAGE.md)：事件接入范式（注册器双通道、`TextFieldHost` 管线、IME 与自定义事件）。
 
 ## 许可证
 

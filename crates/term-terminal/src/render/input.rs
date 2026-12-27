@@ -571,10 +571,7 @@ impl InputHandler for TerminalInputHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        KeyFlags, defer_to_ime, keystroke_to_bytes, meta_chord_bypasses_ime,
-        reshape_option_keystroke, tab_bytes,
-    };
+    use super::{KeyFlags, defer_to_ime, keystroke_to_bytes, meta_chord_bypasses_ime, reshape_option_keystroke, tab_bytes};
     use alacritty_terminal::term::TermMode;
     use gpui::{Keystroke, Modifiers};
 

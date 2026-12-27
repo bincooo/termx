@@ -62,7 +62,6 @@ wayland = [
     "uuid/v5",
 ]
 x11 = [
-    "dep:accesskit_unix",
     "gpui_wgpu",
     "ashpd",
     "as-raw-xcb-connection",
@@ -102,6 +101,7 @@ features = [
     "open_uri",
     "file_chooser",
     "settings",
+    "notification",
 ]
 optional = true
 default-features = false
@@ -152,17 +152,6 @@ version = "0.2"
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.log]
 version = "0.4"
 features = ["std"]
-default-features = false
-
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.notify-rust]
-version = "4"
-
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.oo7]
-version = "0.6"
-features = [
-    "async-std",
-    "native_crypto",
-]
 default-features = false
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.open]

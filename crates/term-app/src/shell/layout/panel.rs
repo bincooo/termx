@@ -313,7 +313,7 @@ impl Workbench {
                                         self.panel_registry.swatch(view)
                                     })))
                                     .child(
-                                        term_ui::create_tab_title(
+                                        term_ui::TabTitle::new(
                                             title_str,
                                             selected,
                                             to_hsla(ui.ink),
@@ -324,7 +324,7 @@ impl Workbench {
                                     )
                                     .when(selected, |el| {
                                         el.child(
-                                            term_ui::create_tab_close_button(
+                                            term_ui::TabCloseButton::new(
                                                 close_id,
                                                 i18n_args(
                                                     "Close {panel} tab",
@@ -361,21 +361,20 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
-                            .child(with_metro_tooltip(
-                                div()
-                                    .id(SharedString::from(format!(
+                            .child(Button::new(SharedString::from(format!(
                                         "dock-pane-settings-{zone:?}-{pane_idx}"
-                                    )))
-                                    .relative()
-                                    .w(px(23.0))
-                                    .h(px(23.0))
-                                    .bg(if settings_open {
+                                    )), if settings_open {
                                         to_hsla(ui.active)
                                     } else {
                                         gpui::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(to_hsla(ui.hover)))
-                                    .active(|s| s.bg(to_hsla(ui.active)))
+                                    }, if settings_open {
+                                        to_hsla(ui.active)
+                                    } else {
+                                        gpui::transparent_black()
+                                    }, to_hsla(ui.hover), to_hsla(ui.hover)).tab_stop(false).px(px(0.0)).active_bg(to_hsla(ui.active)).tooltip(i18n("Panel options"), ui,)
+                                    .relative()
+                                    .w(px(23.0))
+                                    .h(px(23.0))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -400,7 +399,7 @@ impl Workbench {
                                         .left_0()
                                         .size_full(),
                                     )
-                                    .child(create_icon(
+                                    .leading_icon(
                                         IconName::Settings,
                                         14.5,
                                         if settings_open {
@@ -408,24 +407,11 @@ impl Workbench {
                                         } else {
                                             to_hsla(ui.muted)
                                         },
-                                    )),
-                                i18n("Panel options"),
-                                ui,
-                            ))
+                                    ))
                             .child(
-                                create_icon_button(
-                                    SharedString::from(format!(
+                                Button::new(SharedString::from(format!(
                                         "dock-pane-close-{zone:?}-{pane_idx}"
-                                    )),
-                                    IconName::Close,
-                                    14.0,
-                                    23.0,
-                                    23.0,
-                                    to_hsla(ui.muted),
-                                    to_hsla(ui.hover),
-                                    i18n("Close panel area"),
-                                    ui,
-                                )
+                                    )), gpui::transparent_black(), to_hsla(ui.muted), to_hsla(ui.hover), to_hsla(ui.hover)).w(px(23.0)).h(px(23.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Close panel area"), ui).leading_icon(IconName::Close, 14.0, to_hsla(ui.muted))
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.close_popovers();
@@ -481,32 +467,25 @@ impl Workbench {
                     .children(self.panel_registry.switcher().into_iter().enumerate().map(
                         |(i, plugin)| {
                             let view = plugin.view();
-                            with_metro_tooltip(
-                                div()
-                                    .id(SharedString::from(format!(
+                            Button::new(SharedString::from(format!(
                                         "dock-empty-pick-{zone:?}-{pane_idx}-{i}"
-                                    )))
+                                    )), gpui::transparent_black(), to_hsla(ui.muted), to_hsla(ui.hover), to_hsla(ui.hover)).tab_stop(false).hover_text_color(to_hsla(ui.ink)).tooltip(i18n_args(
+                                    "Open {panel} here",
+                                    &[("panel", self.panel_label(view))],
+                                ), ui,)
                                     .h(px(25.0))
                                     .px(px(10.0))
                                     .border_1()
                                     .border_color(to_hsla(ui.line))
-                                    .hover(|s| s.bg(to_hsla(ui.hover)).text_color(to_hsla(ui.ink)))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .text_size(px(m.ui_font_size))
-                                    .text_color(to_hsla(ui.muted))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_dock_view(zone, pane_idx, view, cx);
                                         cx.notify();
                                     }))
-                                    .child(self.panel_registry.label(view)),
-                                i18n_args(
-                                    "Open {panel} here",
-                                    &[("panel", self.panel_label(view))],
-                                ),
-                                ui,
-                            )
+                                    .child(self.panel_registry.label(view))
                         },
                     )),
             )

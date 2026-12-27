@@ -8,11 +8,15 @@ use term_explorer::{ExplorerTree, Host as ExplorerHost};
 
 pub(in crate::shell) struct ExplorerHostAdapter {
     workbench: WeakEntity<Workbench>,
+    status_events: term_ui::event::EventRegistrar,
 }
 
 impl ExplorerHostAdapter {
     pub(in crate::shell) fn new(workbench: WeakEntity<Workbench>) -> Self {
-        Self { workbench }
+        Self {
+            status_events: panel_host::status_registrar(workbench.clone()),
+            workbench,
+        }
     }
 }
 
@@ -68,8 +72,9 @@ impl ExplorerHost for ExplorerHostAdapter {
                 wb.draft_state.draft_parent_folder = folder_id;
                 if local {
                     wb.draft_state.draft_transport = TransportKind::Local;
-                    wb.draft_state.draft_session_host =
-                        ConnectionProfile::local_default().shell.unwrap_or_default();
+                    wb.draft_state.draft_session_host.set_text(
+                        ConnectionProfile::local_default().shell.unwrap_or_default(),
+                    );
                 }
                 wb.status_message.clear();
                 wb.open_modal_window(ActiveModal::NewSession, cx);
@@ -108,7 +113,19 @@ impl ExplorerHost for ExplorerHostAdapter {
     }
 
     fn set_status(&self, cx: &mut App, message: String) {
-        panel_host::set_status(&self.workbench, cx, message);
+        self.status_events
+            .dispatch(&panel_host::StatusMessage::new(message), None, cx);
+    }
+
+    fn cleanup_deleted_profiles(&self, deleted: Vec<ConnectionProfile>, cx: &mut App) {
+        let Some(wb) = self.workbench.upgrade() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            wb.update(cx, |wb, cx| {
+                wb.cleanup_deleted_profile_credentials(deleted, cx);
+            });
+        });
     }
 
     fn persist(&self, cx: &mut App) {
@@ -158,6 +175,95 @@ impl ExplorerHost for ExplorerHostAdapter {
 }
 
 impl Workbench {
+    /// Deleting a saved config also removes the persistent data it owned:
+    /// stored SSH passwords (host and jump hops) from the OS credential
+    /// store, its per-session proxy password, and — when no remaining
+    /// config references the endpoint — its known_hosts pin. Running
+    /// terminals are unaffected. All keyring/file work runs in the
+    /// background; failures are silent (best-effort cleanup).
+    pub(in crate::shell) fn cleanup_deleted_profile_credentials(
+        &mut self,
+        deleted: Vec<ConnectionProfile>,
+        cx: &mut Context<Self>,
+    ) {
+        if deleted.is_empty() {
+            return;
+        }
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let trust = home
+            .join(term_core::PERSISTENCE_DIR_NAME)
+            .join("ssh");
+        let mut remaining: Vec<(String, u16)> = Vec::new();
+        for profile in &self.explorer_tree(cx).profiles {
+            remaining.push((profile.host.clone(), profile.port));
+            for jump in &profile.ssh_jumps {
+                remaining.push((jump.host.clone(), jump.port));
+            }
+        }
+        cx.background_executor()
+            .spawn(async move {
+                let store = term_core::known_hosts::KnownHosts::new(trust);
+                let mut endpoints: Vec<(String, u16, String)> = Vec::new();
+                for profile in &deleted {
+                    endpoints.push((
+                        profile.host.clone(),
+                        profile.port,
+                        profile.username.clone(),
+                    ));
+                    for jump in &profile.ssh_jumps {
+                        endpoints.push((
+                            jump.host.clone(),
+                            jump.port,
+                            jump.username.clone(),
+                        ));
+                    }
+                }
+                // Pass 1: stored passwords (fingerprint slot needs the pin;
+                // the empty-fingerprint fallback slot always goes).
+                for (host, port, username) in &endpoints {
+                    if let Ok(Some(fingerprint)) = store.fingerprint_for(host, *port) {
+                        let _ = term_core::delete_stored_ssh_password(
+                            host,
+                            *port,
+                            username,
+                            &fingerprint,
+                        );
+                    }
+                    let _ =
+                        term_core::delete_stored_ssh_password(host, *port, username, "");
+                }
+                // Pass 2: per-session proxy passwords.
+                for profile in &deleted {
+                    if profile.use_global_proxy {
+                        continue;
+                    }
+                    if let (Some(id), Some(user)) =
+                        (&profile.proxy_credential_id, &profile.proxy_username)
+                    {
+                        if profile.proxy != ProxySpec::None {
+                            let _ = term_core::proxy::delete_session_password(
+                                &profile.proxy,
+                                user,
+                                id,
+                            );
+                        }
+                    }
+                }
+                // Pass 3: host pins no remaining config references.
+                for (host, port, _) in &endpoints {
+                    let still_used = remaining
+                        .iter()
+                        .any(|(h, p)| *p == *port && h.eq_ignore_ascii_case(host.trim()));
+                    if !still_used {
+                        let _ = store.remove(host, *port);
+                    }
+                }
+            })
+            .detach();
+    }
+
     pub(in crate::shell) fn explorer_tree<'a>(&self, cx: &'a App) -> &'a ExplorerTree {
         self.explorer_panel.read(cx).tree()
     }
@@ -242,19 +348,20 @@ impl Workbench {
 
     pub(in crate::shell) fn populate_session_draft(&mut self, profile: &ConnectionProfile) {
         self.draft_state.draft_parent_folder = profile.folder_id.clone();
-        self.draft_state.draft_session_name = profile.name.clone();
+        self.draft_state.draft_session_name.set_text(profile.name.clone());
         self.draft_state.draft_transport = profile.transport;
-        self.draft_state.draft_session_host = if profile.transport == TransportKind::Local {
+        self.draft_state.draft_session_host.set_text(if profile.transport == TransportKind::Local {
             profile.shell.clone().unwrap_or_default()
         } else {
             profile.host.clone()
-        };
-        self.draft_state.draft_session_term = profile.term.clone().unwrap_or_default();
-        self.draft_state.draft_session_user = profile.username.clone();
+        });
+        self.draft_state.draft_session_term.set_text(profile.term.clone().unwrap_or_default());
+        self.draft_state.draft_session_user.set_text(profile.username.clone());
         self.draft_state.draft_ssh_jumps = profile.ssh_jumps.clone();
         self.draft_state.draft_jump_passwords.clear();
-        self.draft_state.draft_identity_file =
-            profile.ssh_identity_file.clone().unwrap_or_default();
+        self.draft_state
+            .draft_identity_file
+            .set_text(profile.ssh_identity_file.clone().unwrap_or_default());
         self.draft_state.draft_ssh_password.zeroize();
         self.draft_state.draft_ssh_remember_password = profile.ssh_remember_password;
         self.draft_state.draft_session_port = if profile.port == 0 { 22 } else { profile.port };
@@ -266,19 +373,25 @@ impl Workbench {
             self.proxy_state.draft_proxy_host,
             self.proxy_state.draft_proxy_port,
         ) = if profile.use_global_proxy {
-            (ProxyKind::Global, String::new(), 1080)
+            (ProxyKind::Global, term_ui::TextField::default(), 1080)
         } else if !profile.ssh_jumps.is_empty() && profile.proxy == ProxySpec::None {
-            (ProxyKind::JumpHost, String::new(), 1080)
+            (ProxyKind::JumpHost, term_ui::TextField::default(), 1080)
         } else {
             match &profile.proxy {
-                ProxySpec::None => (ProxyKind::None, String::new(), 1080),
-                ProxySpec::Socks5 { host, port } => (ProxyKind::Socks5, host.clone(), *port),
+                ProxySpec::None => (ProxyKind::None, term_ui::TextField::default(), 1080),
+                ProxySpec::Socks5 { host, port } => {
+                    (ProxyKind::Socks5, term_ui::TextField::with_text(host.clone()), *port)
+                }
                 ProxySpec::HttpConnect { host, port } => {
-                    (ProxyKind::HttpConnect, host.clone(), *port)
+                    (
+                        ProxyKind::HttpConnect,
+                        term_ui::TextField::with_text(host.clone()),
+                        *port,
+                    )
                 }
             }
         };
-        self.proxy_state.draft_proxy_username = profile.proxy_username.clone().unwrap_or_default();
+        self.proxy_state.draft_proxy_username.set_text(profile.proxy_username.clone().unwrap_or_default());
         self.draft_session_proxy_remember = profile.proxy_credential_id.is_some();
         self.proxy_state.draft_session_proxy_credential_id = profile.proxy_credential_id.clone();
         self.draft_state.draft_ssh_auth = profile.ssh_auth;

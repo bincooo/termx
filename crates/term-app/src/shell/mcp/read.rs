@@ -529,9 +529,7 @@ mod tests {
     fn recent_capture_is_revoked_by_lock_even_after_unlock() {
         use std::io::{Read, Write};
         use std::sync::{atomic::AtomicU64, mpsc};
-        use term_mcp::{
-            McpConfig,
-            bridge::{UiBridge, UiOperation},
+        use term_mcp::{McpConfig, bridge::{UiBridge, UiOperation},
             runtime::McpRuntime,
         };
         const TOKEN: &str = "abcdefghijklmnopqrstuvwxyzABCDEF";

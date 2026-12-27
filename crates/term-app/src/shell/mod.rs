@@ -32,25 +32,16 @@ mod sender;
 #[cfg(test)]
 mod tests;
 mod tunnel;
-use chrome::menu::{
-    clear_shortcut_status, menu_entry, pane_switch_row, popup_menu_height_at_scale, tab_menu_row,
-    terminal_tab_menu_entries, terminal_text_context_height, terminal_text_context_rows,
-    terminal_text_context_width, terminal_text_menu_entries, top_menu_left,
-};
+use chrome::menu::{clear_shortcut_status, menu_entry, pane_switch_row, popup_menu_height_at_scale, tab_menu_row, terminal_tab_menu_entries, terminal_text_context_height, terminal_text_context_rows, terminal_text_context_width, terminal_text_menu_entries, top_menu_left};
 #[cfg(test)]
 use chrome::menu::{popup_menu_height, top_menu_height};
 #[cfg(test)]
 use chrome::popover::{compact_shadow_hit, shadowed_popup_bounds, submenu_shadowed_popup_bounds};
-use chrome::popover::{
-    dismiss_compact_shadow_click, is_context_popup, native_popup_origin, pane_split_row,
-    shadowed_popup_bounds_scaled, submenu_shadowed_popup_bounds_scaled, window_menu_row,
-    workbench_popup_options,
-};
+use chrome::popover::{dismiss_compact_shadow_click, is_context_popup, native_popup_origin, pane_split_row, shadowed_popup_bounds_scaled, submenu_shadowed_popup_bounds_scaled, window_menu_row, workbench_popup_options};
 use chrome::status::session_status_label;
 #[cfg(test)]
 use chrome::window::clamp_to_visible_area;
-use chrome::window::dialog_select_popup_row_count;
-use chrome::window::{apply_shadow_margins, clamp_popup_to_work_area};
+use chrome::window::{apply_shadow_margins, clamp_popup_to_work_area, window_screen_origin};
 use chrome::{ime, opacity};
 use focus::{FocusOptions, FocusRuntime};
 #[cfg(test)]
@@ -73,72 +64,26 @@ use terminal::export::{export_profile_json, inspect_export_target, write_export_
 use terminal::export::{export_result_message, replace_export};
 use zeroize::{Zeroize, Zeroizing};
 
-use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext, Bounds, BoxShadow, Context,
-    CursorStyle, Decorations, Entity, FocusHandle, Focusable, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, ResizeEdge, ScrollDelta, ScrollEvent, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, TextRun, Tiling, TitlebarOptions, WeakEntity,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations,
-    WindowHandle, WindowKind, WindowOptions, canvas, div, fill, linear_color_stop, linear_gradient,
-    point, prelude::FluentBuilder, px, relative, size,
-};
-use term_core::serial::{
-    SerialDataBits, SerialFlowControl, SerialParity, SerialSettings, SerialStopBits,
-};
-use term_core::{
-    ConnectionProfile, CredentialNotice, ProxySpec, SessionAuthPromptKind, SessionRuntimeState,
-    SshAuthPreference, TerminalSessionHandle, TransportKind,
-};
+use gpui::{Animation, AnimationExt as _, AnyElement, App, AppContext, Bounds, BoxShadow, Context, CursorStyle, Decorations, Entity, FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ResizeEdge, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TextRun, Tiling, TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowHandle, WindowKind, WindowOptions, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, relative, size};
+use term_core::serial::{SerialDataBits, SerialFlowControl, SerialParity, SerialSettings, SerialStopBits};
+use term_core::{ConnectionProfile, CredentialNotice, ProxySpec, SessionAuthPromptKind, SessionRuntimeState, SshAuthPreference, TerminalSessionHandle, TransportKind};
 pub(in crate::shell) use term_explorer::ExplorerTarget;
 use term_explorer::{ExplorerTree, FolderPickerRow};
-pub(in crate::shell) use term_files::{FILER_MENU_WIDTH, FilerMenuRow};
-use term_files::{filer_context_row, filer_menu_row};
+pub(in crate::shell) use term_filer::{FILER_MENU_WIDTH, FilerMenuRow};
+use term_filer::{filer_context_row, filer_menu_row};
 use term_i18n::{Language, i18n, i18n_args, set_language};
-use term_logging::{AppLogger, LogFormat, LogLevel, LogSettings};
+use term_log::{AppLogger, LogFormat, LogLevel, LogSettings};
 #[cfg(test)]
 pub(in crate::shell) use term_monitor::MonitorProcessTarget;
 pub(in crate::shell) use term_monitor::{MonitorProcessAction, ProcessSignal};
-use term_panel_api::PanelState;
-use term_terminal::{
-    BUNDLED_TERMINAL_FONT_FAMILY, DEFAULT_TERMINAL_FONT_LIGATURES, TerminalView,
-    register_bundled_terminal_fonts, resolve_monospace_font,
-};
+use term_core::panel_api::PanelState;
+use term_terminal::{DEFAULT_FONT_FAMILY, DEFAULT_TERMINAL_FONT_LIGATURES, TerminalView, register_bundled_terminal_fonts, resolve_monospace_font};
 use term_theme::{ColorRgba, MetroTheme, MetroThemeMode, TerminalScheme, UiTokens};
-use term_ui::{
-    CaretFocus, IconName, METRO_COMPACT_FORM_HEIGHT, METRO_INPUT_ICON_GAP, METRO_INPUT_INSET,
-    METRO_MENU_ROW_HEIGHT, METRO_MENU_SEPARATOR_HEIGHT, METRO_SELECT_GAP, PASSWORD_MASK,
-    SelectScrollState, create_checkbox, create_dialog_body, create_dialog_content,
-    create_dialog_danger_button, create_dialog_embedded_titlebar, create_dialog_footer,
-    create_dialog_padded_content, create_dialog_primary_button, create_dialog_scroll_content,
-    create_dialog_secondary_button, create_dialog_titlebar, create_drag_preview, create_form_field,
-    create_form_hint, create_form_label, create_form_preview, create_form_section,
-    create_form_text_input, create_icon, create_icon_button, create_input_icon_slot,
-    create_menu_row, create_menu_separator, create_number_field, create_number_step,
-    create_number_stepper, create_number_value_area, create_password_eye_slot,
-    create_scrollbar_geometry, create_segmented_group, create_segmented_option,
-    create_select_indicator, create_select_menu, create_select_menu_height_at_scale,
-    create_select_option, create_select_popup_rect_fit, create_select_scroll_area,
-    create_select_trigger, create_select_value, create_status_shortcut_badge, create_switch,
-    create_window_close_button, dialog_border, dialog_surface, dismiss_metro_tooltips,
-    masked_offset, masked_text, render_form_text, to_hsla, with_metro_tooltip,
-};
+use term_ui::{CaretFocus, IconName, METRO_COMPACT_FORM_HEIGHT, METRO_INPUT_ICON_GAP, METRO_INPUT_INSET, METRO_MENU_ROW_HEIGHT, METRO_MENU_SEPARATOR_HEIGHT, METRO_SELECT_GAP, PASSWORD_MASK, Select, SelectMenu, SelectOption, SelectScrollState, Slider, Checkbox, Dialog, DialogContent, Button, DialogFooter, DialogScrollContent, DragPreview, form_field_surface, passwd, FormField, FormHint, FormLabel, FormPreview, FormSection, create_icon, MenuRow, MenuSeparator, create_scrollbar_geometry, SegmentedGroup, SegmentedOption, select_indicator, select_menu_height_at_scale, select_option, select_popup_rect_fit, select_value, StatusShortcutBadge, Switch, dismiss_metro_tooltips, masked_offset, masked_text, to_hsla, with_tooltip};
 use term_vt::TerminalGridSize;
-use term_workspace::{
-    ActiveModal, DockPaneState, DockPanelView, DockWorkspacePanes, DockZone, SnippetEntry,
-    WorkbenchGeometry, WorkbenchLayoutState, default_snippets,
-};
+use term_workspace::{ActiveModal, DockPaneState, DockPanelView, DockWorkspacePanes, DockZone, SnippetEntry, WorkbenchGeometry, WorkbenchLayoutState, default_snippets};
 
-use crate::actions::{
-    ActivateNextTab, ActivatePrevTab, CloseActiveTab, CycleGutterMode, CycleTheme,
-    DecreaseFontSize, IncreaseFontSize, NewLocalShellTab, NextWindow, OpenNewConnectionModal,
-    PreviousWindow, QuitApp, ResetFontSize, SaveSessionAs, SaveTerminalOutput,
-    SaveTerminalSelection, SelectWindow1, SelectWindow2, SelectWindow3, SelectWindow4,
-    SelectWindow5, SelectWindow6, SelectWindow7, SelectWindow8, SelectWindow9,
-    SendSelectionToSender, ToggleCommandPalette, ToggleFilerSearch, ToggleFindInTerminal,
-    ToggleFocusMode, ToggleFooterSender, ToggleLeftPanel, ToggleRightPanel,
-    ToggleTerminalFullscreen, TriggerSenderDispatch,
-};
+use crate::actions::{ActivateNextTab, ActivatePrevTab, CloseActiveTab, CycleGutterMode, CycleTheme, DecreaseFontSize, IncreaseFontSize, NewLocalShellTab, NextWindow, OpenNewConnectionModal, PreviousWindow, QuitApp, ResetFontSize, SaveSessionAs, SaveTerminalOutput, SaveTerminalSelection, SelectWindow1, SelectWindow2, SelectWindow3, SelectWindow4, SelectWindow5, SelectWindow6, SelectWindow7, SelectWindow8, SelectWindow9, SendSelectionToSender, ToggleCommandPalette, ToggleFilerSearch, ToggleFindInTerminal, ToggleFocusMode, ToggleFooterSender, ToggleLeftPanel, ToggleRightPanel, ToggleTerminalFullscreen, TriggerSenderDispatch};
 
 // Transparent margin around every client-side window edge. It also hosts the
 // window shadow: the blur radius matches this value so the shadow diffuses
@@ -212,7 +157,7 @@ impl Render for DockPanelDrag {
         div()
             .pl(self.cursor_offset.x + px(12.0))
             .pt(self.cursor_offset.y + px(10.0))
-            .child(create_drag_preview(
+            .child(DragPreview::new(
                 self.label.clone(),
                 IconName::Layout,
                 &self.ui,
@@ -225,7 +170,7 @@ impl Render for TerminalTabDrag {
         div()
             .pl(self.cursor_offset.x + px(12.0))
             .pt(self.cursor_offset.y + px(10.0))
-            .child(create_drag_preview(self.label.clone(), self.icon, &self.ui))
+            .child(DragPreview::new(self.label.clone(), self.icon, &self.ui))
     }
 }
 
@@ -249,7 +194,7 @@ impl Render for JumpHopDrag {
         div()
             .pl(self.cursor_offset.x + px(12.0))
             .pt(self.cursor_offset.y + px(10.0))
-            .child(create_drag_preview(
+            .child(DragPreview::new(
                 self.label.clone(),
                 IconName::Server,
                 &self.ui,
@@ -340,6 +285,85 @@ impl ProxyKind {
     }
 }
 
+/// A value (non-text) control field with its own undo history: switches,
+/// selects, sliders, checkboxes, radios and segmented options across the
+/// settings/connection/proxy/lock/auth/focus/tunnel dialogs. The active
+/// value field is the one Ctrl+Z rolls back (see
+/// `Workbench::undo_active_value`); text/number fields never appear here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::shell) enum ValueField {
+    PrefOpacity,
+    PrefLigatures,
+    PrefCursorBlink,
+    PrefAgentSoundSwitch,
+    PrefAgentSoundSelect,
+    PrefTerminalScheme,
+    PrefTerminalFont,
+    PrefUiFont,
+    PrefLanguage,
+    PrefTheme,
+    PrefBold,
+    PrefTitlebar,
+    PrefCursorStyle,
+    PrefLockPrompt,
+    PrefMcpEnabled,
+    PrefMcpAllowWrite,
+    LogLevelSelect,
+    LogFormatSeg,
+    NsHostSelect,
+    NsTermSelect,
+    NsJumpAuthSelect,
+    NsAuthSelect,
+    NsProxyKindSelect,
+    NsProxyKindSeg,
+    NsTransportSeg,
+    NsSerialDeviceSeg,
+    NsSerialDataBits,
+    NsSerialParity,
+    NsSerialStopBits,
+    NsSerialFlow,
+    NsRememberProxyPassword,
+    NsLocalEcho,
+    NsSftpEnabled,
+    NsJumpProfileSelect,
+    NsFolderSelect,
+    GlobalProxyKindSeg,
+    GlobalProxyRemember,
+    LockSkipPrompt,
+    SshRemember,
+    FocusChoice(usize),
+    FocusShowDialog,
+    TunnelKindSeg,
+    TunnelAutoStart,
+    TunnelSessionSelect,
+}
+
+/// A value control's previous value, snapshotted at change time and
+/// written back verbatim by Ctrl+Z (see `Workbench::apply_value_undo`).
+#[derive(Clone)]
+pub(in crate::shell) enum ValueUndo {
+    Bool(bool),
+    U8(u8),
+    Text(String),
+    OptText(Option<String>),
+    Transport(TransportKind),
+    Language(Language),
+    Theme(MetroThemeMode),
+    LogLevel(LogLevel),
+    LogFormat(LogFormat),
+    AgentSound(crate::shell::agent::AgentSound),
+    AgentSoundPair(crate::shell::agent::AgentSound, crate::shell::agent::AgentSound),
+    ProxyKind(ProxyKind),
+    Auth(SshAuthPreference),
+    SerialBits(SerialDataBits),
+    SerialParity(SerialParity),
+    SerialStop(SerialStopBits),
+    SerialFlow(SerialFlowControl),
+    Profile(ConnectionProfile),
+    TunnelKind(term_tunnel::Kind),
+    FocusChoice(layout::focus::FocusChoice),
+}
+
 #[derive(Clone)]
 struct PreferencesDraft {
     mcp: term_mcp::McpConfig,
@@ -367,109 +391,6 @@ struct PreferencesDraft {
     scrollback_lines: u32,
     /// Terminal-area background opacity percent (50..=100).
     background_opacity: u8,
-}
-
-#[derive(Clone, Debug)]
-struct NumberDraft {
-    field: &'static str,
-    text: String,
-    cursor: usize,
-    anchor: usize,
-}
-
-impl NumberDraft {
-    fn new(field: &'static str, text: String) -> Self {
-        let cursor = text.len();
-        Self {
-            field,
-            text,
-            cursor,
-            anchor: cursor,
-        }
-    }
-    fn selection(&self) -> std::ops::Range<usize> {
-        self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
-    }
-    fn move_cursor(&mut self, key: &str, extend: bool) {
-        let selected = self.selection();
-        let next = match key {
-            "left" | "arrowleft" => {
-                if !extend && !selected.is_empty() {
-                    selected.start
-                } else {
-                    self.cursor.saturating_sub(1)
-                }
-            }
-            "right" | "arrowright" => {
-                if !extend && !selected.is_empty() {
-                    selected.end
-                } else {
-                    (self.cursor + 1).min(self.text.len())
-                }
-            }
-            "home" => 0,
-            "end" => self.text.len(),
-            _ => self.cursor,
-        };
-        self.cursor = next;
-        if !extend {
-            self.anchor = next;
-        }
-    }
-    fn edit(&mut self, key: &str, text: Option<&str>, allow_decimal: bool) {
-        let selected = self.selection();
-        match key {
-            "select-all" => {
-                self.anchor = 0;
-                self.cursor = self.text.len();
-            }
-            "left" | "arrowleft" | "right" | "arrowright" | "home" | "end" => {
-                self.move_cursor(key, false)
-            }
-            "backspace" | "delete" => {
-                let range = if !selected.is_empty() {
-                    selected
-                } else if key == "backspace" {
-                    self.cursor.saturating_sub(1)..self.cursor
-                } else {
-                    self.cursor..(self.cursor + 1).min(self.text.len())
-                };
-                self.cursor = range.start;
-                self.anchor = self.cursor;
-                self.text.replace_range(range, "");
-            }
-            "insert" => {
-                if let Some(input) = text {
-                    let unselected = format!(
-                        "{}{}",
-                        &self.text[..selected.start],
-                        &self.text[selected.end..]
-                    );
-                    let mut seen_dot = unselected.contains('.');
-                    let clean: String = input
-                        .chars()
-                        .filter(|c| {
-                            if c.is_ascii_digit() {
-                                true
-                            } else if *c == '.' && allow_decimal && !seen_dot {
-                                seen_dot = true;
-                                true
-                            } else {
-                                false
-                            }
-                        })
-                        .take(32)
-                        .collect();
-                    if !clean.is_empty() {
-                        self.text.replace_range(selected.clone(), &clean);
-                        self.cursor = selected.start + clean.len();
-                        self.anchor = self.cursor;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,13 +426,6 @@ enum SubMenuId {
     Log,
     Preferences,
     Zoom,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StepperHoverPart {
-    Box,
-    Up,
-    Down,
 }
 
 #[derive(Clone)]
@@ -949,7 +863,7 @@ struct SavedWorkspaces {
     settings: PersistedSettings,
 }
 
-/// Session-side persistence: `~/.metroterm/sessions.json`.
+/// Session-side persistence: `~/.termx.d/sessions.json`.
 #[derive(Serialize, Deserialize)]
 struct SavedSessions {
     version: u32,
@@ -968,7 +882,7 @@ fn default_settings_version() -> u32 {
     1
 }
 
-/// Settings-side persistence: `~/.metroterm/settings.json`, including the
+/// Settings-side persistence: `~/.termx.d/settings.json`, including the
 /// `lock`/`mcp`/`log` sections that used to live in standalone files.
 #[derive(Serialize, Deserialize)]
 struct SavedSettings {
@@ -1150,7 +1064,7 @@ pub struct Workbench {
     pub theme: MetroTheme,
     pub(in crate::shell) explorer_panel: Entity<term_explorer::Panel>,
     pub(in crate::shell) session_panel: Entity<term_session::Panel>,
-    pub(in crate::shell) files_panel: Entity<term_files::Panel>,
+    pub(in crate::shell) files_panel: Entity<term_filer::Panel>,
     pub(in crate::shell) sender_panel: Entity<term_sender::Panel>,
     pub(in crate::shell) monitor_panel: Entity<term_monitor::Panel>,
     pub snippets: Vec<SnippetEntry>,
@@ -1160,9 +1074,9 @@ pub struct Workbench {
     /// Plugin registry driving dock body dispatch, switchers and metadata.
     panel_registry: PanelRegistry,
     pub status_message: String,
-    pub palette_query: String,
-    pub snippet_draft_title: String,
-    pub snippet_draft_command: String,
+    pub palette_query: term_ui::TextField<'static>,
+    pub snippet_draft_title: term_ui::TextField<'static>,
+    pub snippet_draft_command: term_ui::TextField<'static>,
     /// Opt-in to store the per-session proxy password (not the global proxy one).
     pub draft_session_proxy_remember: bool,
     spawn_real_pty: bool,
@@ -1179,13 +1093,21 @@ pub struct Workbench {
     native_window_title: String,
     preferences_draft: PreferencesDraft,
     active_input: ActiveTextInput,
-    ime_field: ActiveTextInput,
-    ime_marked: Option<std::ops::Range<usize>>,
-    number_draft: Option<NumberDraft>,
+    /// Selection/IME state for fields whose text stays in host storage
+    /// (credentials, font names, log path, tunnel draft); ordinary draft
+    /// fields are resident `TextField`s in their state structs.
+    external_text_fields: RefCell<HashMap<ActiveTextInput, term_ui::TextField<'static>>>,
+    /// Resident numeric-field instances keyed by field id, created on
+    /// first edit and begun from the bound value via `set_text` at
+    /// every edit-session start.
+    number_fields: HashMap<&'static str, term_ui::NumberField<&'static str>>,
+    /// Value control currently holding focus (the Ctrl+Z target), set by
+    /// value-control interactions; text/number activity takes precedence
+    /// in key routing while it is active.
+    active_value: Option<ValueField>,
+    /// Per-field undo histories for value controls (`ValueField` keys).
+    value_histories: HashMap<ValueField, term_ui::ValueHistory<ValueUndo>>,
     mono_font_family: SharedString,
-    edit_field: ActiveTextInput,
-    edit_anchor: usize,
-    edit_cursor: usize,
     edit_dragging: bool,
     text_viewports: RefCell<HashMap<ActiveTextInput, term_ui::TextViewport>>,
     /// Shared input caret blink phase, advanced by the global 530ms tick.
@@ -1223,7 +1145,7 @@ pub struct Workbench {
     pending_export: Option<PendingExport>,
     pending_close_tabs: Vec<String>,
     pending_close_workspace: usize,
-    window_name_draft: String,
+    window_name_draft: term_ui::TextField<'static>,
     default_session: Option<ConnectionProfile>,
     default_ssh_port: u16,
     default_shell: String,
@@ -1301,22 +1223,6 @@ enum SessionPopup {
     Folder,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DialogSelectPopup {
-    Folder,
-    Shell,
-    Term,
-    LogLevel,
-    AgentSound,
-    TerminalColors,
-    TerminalFont,
-    UiFont,
-    TunnelSession,
-    AuthMethod,
-    ProxyKind,
-    JumpProfile,
-    JumpAuth,
-}
 
 #[derive(Clone)]
 struct TerminalThemeChoice {
@@ -1339,7 +1245,6 @@ pub struct MetroDialogWindow {
     scroll_handle: ScrollHandle,
     /// Whether the "add snippet" form overlay is open inside the Snippets dialog.
     snippet_add_open: bool,
-    hovered_stepper: Option<(&'static str, StepperHoverPart)>,
     log_folder_choosing: bool,
     session_popup: Option<SessionPopup>,
     session_shell_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1361,6 +1266,8 @@ pub struct MetroDialogWindow {
     font_select_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     ui_font_select_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     font_picker_fonts: Vec<String>,
+    /// Scroll state shared by the terminal/UI font selects (anchored popup).
+    font_select_scroll: SelectScrollState,
     /// Error is tied to the path checked, so editing a path does not show stale errors.
     scheme_error: Option<(String, String)>,
     /// Snapshot from the latest successful check; never applied without Save.
@@ -1429,10 +1336,3 @@ struct WorkbenchNativePopupWindow {
     select_scroll: SelectScrollState,
 }
 
-/// Native select popup: business state stays in its parent dialog; it is not clipped by that dialog.
-struct DialogSelectPopupWindow {
-    dialog: WeakEntity<MetroDialogWindow>,
-    last_natural_height: Pixels,
-    kind: DialogSelectPopup,
-    select_scroll: SelectScrollState,
-}

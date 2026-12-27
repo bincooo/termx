@@ -495,6 +495,16 @@ impl SshConnection {
         wait_success(channel, &mut pending)
             .await
             .context("SSH PTY request rejected")?;
+        // Mirror the local PTY environment so far-end programs pick the
+        // same color depth (truecolor) as in a local terminal. Servers
+        // may refuse env requests they do not accept (e.g. OpenSSH
+        // AcceptEnv), so no reply is requested and failures are ignored;
+        // the PTY's TERM value still advertises 256-color support.
+        let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
+        let _ = channel.set_env(false, "TERM_PROGRAM", "MetroTerm").await;
+        let _ = channel
+            .set_env(false, "TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
+            .await;
 
         // Identify the far shell on its own channel. A host that does not
         // answer, or whose shell has no hook to carry the integration, is left

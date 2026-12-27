@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(test)]
-use term_ui::create_select_menu_height;
+use term_ui::select_menu_height;
 
 #[test]
 fn floating_popups_clamp_into_the_desktop_work_area() {
@@ -731,7 +731,7 @@ fn compact_shadow_clicks_dismiss_only_outside_the_panel() {
 
 #[test]
 fn sender_target_popup_aligns_horizontally_and_opens_below_by_default() {
-    let menu_h = create_select_menu_height(term_sender::SenderTargetMode::ALL.len());
+    let menu_h = select_menu_height(term_sender::SenderTargetMode::ALL.len());
     // Standard workbench geometry (`win_h = 980`, sender toolbar at `y = 816`, `h = 24`):
     let (left, width, top, _, opens_down) =
         Workbench::resolve_sender_target_popup_rect(512.0, 816.0, 148.0, 24.0, menu_h, 980.0);
@@ -898,36 +898,6 @@ fn shortcut_commands_recognize_only_supported_followups() {
     assert!(is_tmux_command("%", &modifiers));
 }
 
-#[test]
-fn dialog_select_popups_keep_natural_height_without_parent_limits() {
-    assert_eq!(
-        dialog_select_popup_row_count(DialogSelectPopup::Folder, 100, 3, 0, 0),
-        100
-    );
-    assert_eq!(
-        dialog_select_popup_row_count(DialogSelectPopup::Shell, 100, 3, 0, 0),
-        4
-    );
-    assert_eq!(
-        dialog_select_popup_row_count(DialogSelectPopup::Term, 100, 3, 0, 0),
-        TERM_CHOICES.len() + 1,
-        "TERM popup offers the default plus preset terminal types"
-    );
-    assert_eq!(
-        dialog_select_popup_row_count(DialogSelectPopup::LogLevel, 100, 3, 0, 0),
-        LogLevel::ALL.len()
-    );
-    assert_eq!(
-        dialog_select_popup_row_count(DialogSelectPopup::TerminalFont, 100, 3, 0, 0),
-        1,
-        "font popup always offers the automatic entry"
-    );
-    assert_eq!(
-        dialog_select_popup_row_count(DialogSelectPopup::TerminalFont, 100, 3, 7, 0),
-        8
-    );
-    assert!(create_select_menu_height(100) > create_select_menu_height(4));
-}
 
 #[test]
 fn pane_settings_popup_right_aligns_to_sliders_button_and_clamps_inside_window() {

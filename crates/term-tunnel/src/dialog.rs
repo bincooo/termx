@@ -1,20 +1,12 @@
 //! Tunnel configuration dialog content exported for the application dialog window.
 use crate::model::{Draft, Kind, draft_auto_name};
 use gpui::prelude::FluentBuilder;
-use gpui::{
-    AnyElement, App, Bounds, Context, InteractiveElement, IntoElement, ParentElement, Pixels,
-    ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas, div, px,
-};
+use gpui::{AnyElement, App, Bounds, Context, IntoElement, ParentElement, Pixels, ScrollHandle, Styled, Window, div, px};
 use std::cell::Cell;
 use std::rc::Rc;
 use term_i18n::i18n;
 use term_theme::UiTokens;
-use term_ui::{
-    IconName, create_checkbox, create_dialog_body, create_dialog_content, create_dialog_footer,
-    create_dialog_primary_button, create_dialog_scroll_content, create_dialog_secondary_button,
-    create_form_label, create_icon, create_segmented_group, create_segmented_option,
-    create_select_indicator, create_select_trigger, create_select_value, to_hsla, ui_text_size,
-};
+use term_ui::{IconName, Checkbox, Dialog, DialogFooter, Button, FormField, SegmentedGroup, SegmentedOption, Select, SelectOption, to_hsla, ui_text_size};
 
 /// Editable text field identities inside the tunnel dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +43,7 @@ pub trait DialogHost: Sized + 'static {
     fn on_kind(&mut self, kind: Kind, cx: &mut Context<Self>);
     fn on_auto_start_toggled(&mut self, cx: &mut Context<Self>);
     fn on_session_trigger(&mut self, window: &mut Window, cx: &mut Context<Self>);
+    fn on_session_selected(&mut self, id: String, cx: &mut Context<Self>);
     fn on_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn on_save(&mut self, cx: &mut Context<Self>);
     fn dismiss_select_popups(&mut self, cx: &mut Context<Self>);
@@ -101,17 +94,15 @@ pub fn render_tunnel_dialog_body<H: DialogHost>(host: &H, cx: &mut Context<H>) -
         Kind::Dynamic => ". Applications on this computer use the port above as a SOCKS proxy.",
     })
     .to_string();
-    create_dialog_body()
-        .child(
-            create_dialog_content().child(
-                create_dialog_scroll_content("tunnels-scroll")
+    Dialog::new(&ui)
+        .scroll("tunnels-scroll")
                     .track_scroll(&scroll_handle)
                     .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
                         this.dismiss_select_popups(cx);
                     }))
                     .gap(px(12.0))
                     .child(
-                        create_segmented_group(&ui).children(
+                        SegmentedGroup::new(&ui).children(
                             [
                                 (Kind::Local, "Local", "-L"),
                                 (Kind::Remote, "Remote", "-R"),
@@ -120,7 +111,7 @@ pub fn render_tunnel_dialog_body<H: DialogHost>(host: &H, cx: &mut Context<H>) -
                             .into_iter()
                             .enumerate()
                             .map(|(i, (choice, label, flag))| {
-                                create_segmented_option(
+                                SegmentedOption::new(
                                     ("tunnel-kind", i),
                                     kind == choice,
                                     true,
@@ -144,18 +135,15 @@ pub fn render_tunnel_dialog_body<H: DialogHost>(host: &H, cx: &mut Context<H>) -
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.0))
-                                    .child(create_form_label(
-                                        i18n("Name (optional)").to_uppercase(),
-                                        &ui,
-                                    ))
-                                    .child(host.render_text_field(
-                                        "tunnel-name",
+                                    .child(FormField::new(&ui).label(i18n("Name (optional)").to_uppercase())
+                                        .child(host.render_text_field(
+                                            "tunnel-name",
                                         TunnelField::Name,
                                         draft.name.clone(),
                                         &name_placeholder,
                                         &ui,
                                         cx,
-                                    )),
+                                    ))),
                             )
                             .child(
                                 div()
@@ -163,49 +151,48 @@ pub fn render_tunnel_dialog_body<H: DialogHost>(host: &H, cx: &mut Context<H>) -
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.0))
-                                    .child(create_form_label(
-                                        i18n("SSH session").to_uppercase(),
-                                        &ui,
-                                    ))
-                                    .child({
-                                        let trigger = create_select_trigger(
+                                    .child(FormField::new(&ui).label(i18n("SSH session").to_uppercase())
+                                        .child({
+                                        let highlight = selected_id
+                                            .as_ref()
+                                            .and_then(|sid| {
+                                                ssh_tabs.iter().position(|(id, _)| id == sid)
+                                            })
+                                            .unwrap_or(0);
+                                        let dlg = cx.entity();
+                                        let mut select = Select::new(
                                             "tunnel-session-select",
+                                            session_value,
                                             &ui,
-                                            select_open,
                                         )
-                                        .relative()
-                                        .child(
-                                            canvas(
-                                                move |bounds, _, _| {
-                                                    select_bounds.set(Some(bounds));
-                                                },
-                                                |_, (), _, _| {},
-                                            )
-                                            .absolute()
-                                            .top_0()
-                                            .left_0()
-                                            .size_full(),
+                                        .open(select_open)
+                                        .bounds_sink(select_bounds)
+                                        .options(
+                                            ssh_tabs
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i, (id, title))| {
+                                                    SelectOption::new(id.clone(), title.clone())
+                                                        .highlighted(i == highlight)
+                                                })
+                                                .collect(),
                                         )
-                                        .child(create_select_value(session_value))
-                                        .child(create_select_indicator(
-                                            if select_open {
-                                                IconName::ChevronUp
-                                            } else {
-                                                IconName::ChevronDown
-                                            },
-                                            14.0,
-                                            to_hsla(ui.muted),
-                                        ));
-                                        if editing || ssh_tabs.is_empty() {
-                                            trigger
-                                        } else {
-                                            trigger.on_click(cx.listener(
+                                        .selected_opt(selected_id.clone())
+                                        .on_select(move |id: &String, _, cx| {
+                                            let id = id.clone();
+                                            dlg.update(cx, |host, dcx| {
+                                                host.on_session_selected(id, dcx);
+                                            });
+                                        });
+                                        if !(editing || ssh_tabs.is_empty()) {
+                                            select = select.on_trigger_click(cx.listener(
                                                 move |this, _, window, cx| {
                                                     this.on_session_trigger(window, cx);
                                                 },
-                                            ))
+                                            ));
                                         }
-                                    }),
+                                        select
+                                    })),
                             ),
                     )
                     .child(
@@ -219,18 +206,15 @@ pub fn render_tunnel_dialog_body<H: DialogHost>(host: &H, cx: &mut Context<H>) -
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.0))
-                                    .child(create_form_label(
-                                        i18n("Listen on this computer").to_uppercase(),
-                                        &ui,
-                                    ))
-                                    .child(host.render_text_field(
-                                        "tunnel-bind",
+                                    .child(FormField::new(&ui).label(i18n("Listen on this computer").to_uppercase())
+                                        .child(host.render_text_field(
+                                            "tunnel-bind",
                                         TunnelField::Bind,
                                         draft.bind_host.clone(),
                                         "127.0.0.1",
                                         &ui,
                                         cx,
-                                    )),
+                                    ))),
                             )
                             .child(
                                 div()
@@ -238,15 +222,15 @@ pub fn render_tunnel_dialog_body<H: DialogHost>(host: &H, cx: &mut Context<H>) -
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.0))
-                                    .child(create_form_label(i18n("Port").to_uppercase(), &ui))
-                                    .child(host.render_text_field(
-                                        "tunnel-bind-port",
+                                    .child(FormField::new(&ui).label(i18n("Port").to_uppercase())
+                                        .child(host.render_text_field(
+                                            "tunnel-bind-port",
                                         TunnelField::BindPort,
                                         draft.bind_port.clone(),
                                         "auto",
                                         &ui,
                                         cx,
-                                    )),
+                                    ))),
                             ),
                     )
                     .when(kind != Kind::Dynamic, |el| {
@@ -261,19 +245,15 @@ pub fn render_tunnel_dialog_body<H: DialogHost>(host: &H, cx: &mut Context<H>) -
                                         .flex()
                                         .flex_col()
                                         .gap(px(6.0))
-                                        .child(create_form_label(
-                                            i18n("Destination (as seen from the server)")
-                                                .to_uppercase(),
-                                            &ui,
-                                        ))
-                                        .child(host.render_text_field(
-                                            "tunnel-target",
+                                        .child(FormField::new(&ui).label(i18n("Destination (as seen from the server)").to_uppercase())
+                                            .child(host.render_text_field(
+                                                "tunnel-target",
                                             TunnelField::Target,
                                             draft.target_host.clone(),
                                             "localhost",
                                             &ui,
                                             cx,
-                                        )),
+                                        ))),
                                 )
                                 .child(
                                     div()
@@ -281,20 +261,20 @@ pub fn render_tunnel_dialog_body<H: DialogHost>(host: &H, cx: &mut Context<H>) -
                                         .flex()
                                         .flex_col()
                                         .gap(px(6.0))
-                                        .child(create_form_label(i18n("Port").to_uppercase(), &ui))
-                                        .child(host.render_text_field(
-                                            "tunnel-target-port",
+                                        .child(FormField::new(&ui).label(i18n("Port").to_uppercase())
+                                            .child(host.render_text_field(
+                                                "tunnel-target-port",
                                             TunnelField::TargetPort,
                                             draft.target_port.clone(),
                                             "",
                                             &ui,
                                             cx,
-                                        )),
+                                        ))),
                                 ),
                         )
                     })
                     .child(
-                        create_checkbox(
+                        Checkbox::new(
                             "tunnel-auto",
                             draft.auto_start,
                             i18n("Start when MetroTerm starts"),
@@ -340,29 +320,27 @@ pub fn render_tunnel_dialog_body<H: DialogHost>(host: &H, cx: &mut Context<H>) -
                                 .text_color(to_hsla(ui.ink))
                                 .child(error),
                         )
-                    }),
-            ),
-        )
-        .child(
-            create_dialog_footer(&ui)
+                    })
+        .footer(
+            DialogFooter::new(&ui)
                 .child(
-                    create_dialog_secondary_button("tunnel-cancel", &ui)
+                    Button::secondary("tunnel-cancel", &ui)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.on_cancel(window, cx);
                         }))
                         .child(i18n("Cancel")),
                 )
                 .child(
-                    create_dialog_primary_button("tunnel-save", &ui)
+                    Button::primary("tunnel-save", &ui)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.on_save(cx);
                         }))
                         .child(i18n("Save"))
-                        .child(create_icon(
+                        .trailing_icon(
                             IconName::ArrowRight,
                             14.0,
                             to_hsla(ui.primary_button_ink),
-                        )),
+                        ),
                 ),
         )
 }

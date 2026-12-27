@@ -13,6 +13,7 @@ pub mod render;
 
 mod highlight;
 mod history;
+mod find_bar;
 mod ime;
 pub use term_util::path_drop;
 mod prompt;
@@ -39,22 +40,18 @@ use term_core::{TerminalSessionHandle, TransportKind};
 use term_i18n::i18n;
 use term_theme::GutterMode;
 use term_theme::{ColorRgba, MetroTheme, MetroThemeMode};
-use term_vt::{
-    ScrollCommand, TerminalSnapshot, VtCursorShape, VtKeyAction, VtKeyInput, VtLink, VtModifiers,
-    VtMouseAction, VtMouseButton, VtMouseInput, VtSearchMatch, VtSearchState, VtStyleRun,
-};
+use term_vt::{ScrollCommand, TerminalSnapshot, VtCursorShape, VtKeyAction, VtKeyInput, VtLink, VtModifiers, VtMouseAction, VtMouseButton, VtMouseInput, VtSearchMatch, VtSearchState, VtStyleRun};
 
 pub use metrics::{
-    BUNDLED_NERD_FONT_FAMILY, BUNDLED_TERMINAL_FONT_FAMILY, CellMetrics,
+    ALTERNATIVE_FONT_FAMILY, BUNDLED_NERD_FONT_FAMILY, BUNDLED_TERMINAL_FONT_FAMILY, CellMetrics,
+    DEFAULT_FONT_FAMILY,
     DEFAULT_TERMINAL_FONT_LIGATURES, aligned_run_position_y, build_terminal_fallback_list,
-    enumerate_terminal_fonts, measure_terminal_cell_metrics, pixel_snap_bounds,
-    register_bundled_terminal_fonts, resolve_monospace_font, resolve_terminal_font_stack,
+    bundled_default_font_faces, enumerate_terminal_fonts, load_user_fonts,
+    measure_terminal_cell_metrics, pixel_snap_bounds, register_bundled_terminal_fonts,
+    resolve_monospace_font, resolve_terminal_font_stack, seed_default_fonts_in,
     snap_line_height_to_device_pixel, terminal_font_features,
 };
-use term_ui::{
-    FORM_CARET_HEIGHT, FORM_CARET_WIDTH, IconName, create_icon, render_form_text, to_hsla,
-    with_metro_tooltip,
-};
+use term_ui::{Button, FORM_CARET_HEIGHT, FORM_CARET_WIDTH, IconName, to_hsla, with_tooltip};
 
 const CURSOR_BLINK_PERIOD_MS: u32 = 528;
 const TERMINAL_PAD_X: f32 = 5.0;
@@ -453,8 +450,10 @@ pub struct TerminalView {
     find_caret_active: bool,
     pub find_open: bool,
     pub find_query: String,
-    find_cursor: usize,
-    find_anchor: usize,
+    /// Resident selection state for the find field; the query text itself
+    /// stays in `find_query` (public domain state the IME preedit composes
+    /// around), and the instance's text slot is unused.
+    find_field: term_ui::TextField<'static>,
     find_dragging: bool,
     find_viewport: term_ui::TextViewport,
     ime_preedit: String,
@@ -692,7 +691,7 @@ impl TerminalView {
             context_line_row: None,
             context_line_frame: None,
             theme,
-            font_family: SharedString::from(BUNDLED_TERMINAL_FONT_FAMILY),
+            font_family: SharedString::from(DEFAULT_FONT_FAMILY),
             font_family_override: None,
             font_fallbacks: None,
             font_size_px,
@@ -734,8 +733,7 @@ impl TerminalView {
             find_caret_active: false,
             find_open: false,
             find_query: String::new(),
-            find_cursor: 0,
-            find_anchor: 0,
+            find_field: term_ui::TextField::default(),
             find_dragging: false,
             find_viewport: term_ui::TextViewport::default(),
             ime_preedit: String::new(),
@@ -862,74 +860,6 @@ impl TerminalView {
         self.blink_elapsed_ms = 0;
     }
 
-    /// An activity event on the find bar (focus, typing, navigation, paste,
-    /// IME edit, click positioning, drag-select, programmatic rewrite): show
-    /// the find caret and restart its blink phase. Does not touch the terminal
-    /// cursor, whose blink is driven by its own 528ms pump.
-    fn reset_find_caret(&mut self) {
-        self.find_caret_blink.reset();
-    }
-
-    /// Clear find-input sub-focus; returns whether it was set.
-    fn clear_find_focus(&mut self) -> bool {
-        let had_focus = self.find_focused || self.find_caret_active;
-        self.find_focused = false;
-        self.find_caret_active = false;
-        had_focus
-    }
-
-    /// Close the find bar and drop its search highlight.
-    fn close_find_bar(&mut self) {
-        self.find_open = false;
-        self.clear_find_focus();
-        self.session.set_search(String::new());
-    }
-
-    /// Move keyboard sub-focus from the find input back to the terminal grid:
-    /// the caret and selection highlight hide and typing reaches the shell.
-    fn leave_find_input(&mut self, cx: &mut Context<Self>) {
-        if self.find_open && self.clear_find_focus() {
-            cx.notify();
-        }
-    }
-
-    /// One global-tick step for the find-bar caret; flips the phase only while
-    /// the find bar is open and truly focused in an active window, so an
-    /// unfocused or inactive surface never toggles or notifies. Called from
-    /// the single 530ms tick in the application shell, never from a private
-    /// timer.
-    pub fn tick_caret(&mut self, cx: &mut Context<Self>) {
-        if self.find_open && self.find_caret_active {
-            self.find_caret_blink.tick();
-            cx.notify();
-        }
-    }
-
-    /// Whether the find-bar caret should be painted: the find bar is open and
-    /// focused, the window is OS-active, the selection is collapsed and the
-    /// blink phase is visible. Render-time focus facts are the source of
-    /// truth, and the terminal cursor's blink state is irrelevant here.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn find_caret_paintable(&self, focus: term_ui::CaretFocus) -> bool {
-        let (anchor, cursor) = self.find_selection();
-        let selection = term_ui::selection_range(anchor, cursor);
-        focus.caret_paintable(
-            self.find_open && self.find_focused,
-            selection,
-            self.find_caret_blink.visible(),
-        )
-    }
-
-    /// The find field's selection as `(anchor, cursor)` byte offsets, clamped
-    /// to the query. The data is always kept, blurred or not.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn find_selection(&self) -> (usize, usize) {
-        let len = self.find_query.len();
-        (self.find_anchor.min(len), self.find_cursor.min(len))
-    }
-
     /// Whether the terminal cursor itself is painted this frame: visible in
     /// the VT snapshot and either the 528ms cursor phase is on or blinking is
     /// disabled. Independent of the find-bar caret.
@@ -1013,44 +943,6 @@ impl TerminalView {
         self.last_cell_metrics = None;
         self.metrics_key = None;
         cx.notify();
-    }
-
-    pub fn toggle_find(&mut self, cx: &mut Context<Self>) {
-        self.ime_preedit.clear();
-        if !self.find_open
-            && self.all_selection.is_none()
-            && let Some(selection) = self.selected_text()
-            && !selection.contains(['\r', '\n'])
-            && selection.chars().count() <= 200
-        {
-            self.find_query = selection;
-        }
-        self.find_open = !self.find_open;
-        self.find_focused = self.find_open;
-        self.find_caret_active = self.find_open;
-        self.find_cursor = self.find_query.len();
-        self.find_anchor = self.find_cursor;
-        // Opening/closing the find bar is an activity event: a freshly focused
-        // find bar shows its caret immediately.
-        self.reset_find_caret();
-        self.session.set_search(if self.find_open {
-            self.find_query.clone()
-        } else {
-            String::new()
-        });
-        cx.notify();
-    }
-
-    fn insert_find_text(&mut self, lo: usize, hi: usize, text: &str) {
-        let room = 1024usize.saturating_sub(self.find_query.len() - (hi - lo));
-        let mut end = text.len().min(room);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.find_query.replace_range(lo..hi, &text[..end]);
-        self.find_cursor = lo + end;
-        self.find_anchor = self.find_cursor;
-        self.reset_find_caret();
     }
 
     fn report_selection_capture_failure(&self, cx: &mut Context<Self>) {
@@ -2115,16 +2007,10 @@ impl TerminalView {
         if self.find_open && self.find_focused {
             let old_query = self.find_query.clone();
             let len = self.find_query.len();
-            self.find_cursor = self.find_cursor.min(len);
-            self.find_anchor = self.find_anchor.min(len);
-            while !self.find_query.is_char_boundary(self.find_cursor) {
-                self.find_cursor -= 1;
-            }
-            while !self.find_query.is_char_boundary(self.find_anchor) {
-                self.find_anchor -= 1;
-            }
-            let lo = self.find_cursor.min(self.find_anchor);
-            let hi = self.find_cursor.max(self.find_anchor);
+            let (anchor, cursor) = self.find_field.selection_for(&self.find_query);
+            self.find_field.set_selection(anchor, cursor);
+            let lo = anchor.min(cursor);
+            let hi = anchor.max(cursor);
             let command = ctrl || super_key;
             let name = ks.key.to_ascii_lowercase();
             match name.as_str() {
@@ -2137,8 +2023,7 @@ impl TerminalView {
                     }
                 }
                 "a" if command => {
-                    self.find_anchor = 0;
-                    self.find_cursor = len;
+                    self.find_field.set_selection(0, len);
                 }
                 "c" | "x" if command => {
                     if lo != hi {
@@ -2146,14 +2031,14 @@ impl TerminalView {
                             self.find_query[lo..hi].to_owned(),
                         ));
                         if name == "x" {
+                            self.find_field.record_edit(&old_query, None);
                             self.find_query.replace_range(lo..hi, "");
-                            self.find_cursor = lo;
-                            self.find_anchor = lo;
+                            self.find_field.set_selection(lo, lo);
                         }
                     }
                 }
                 "left" | "arrowleft" | "right" | "arrowright" | "home" | "end" => {
-                    let cursor = self.find_cursor;
+                    let cursor = term_ui::TextField::cursor(&self.find_field);
                     let next = match name.as_str() {
                         "home" => 0,
                         "end" => len,
@@ -2180,9 +2065,9 @@ impl TerminalView {
                             }
                         }
                     };
-                    self.find_cursor = next;
+                    self.find_field.set_cursor(next);
                     if !shift {
-                        self.find_anchor = next;
+                        self.find_field.set_anchor(next);
                     }
                 }
                 "backspace" | "delete" => {
@@ -2201,9 +2086,29 @@ impl TerminalView {
                             term_ui::next_grapheme(&self.find_query, lo)
                         })
                     };
-                    self.find_cursor = range.start;
-                    self.find_anchor = range.start;
+                    let start = range.start;
+                    if !range.is_empty() {
+                        self.find_field.record_edit(
+                            &old_query,
+                            if command {
+                                None
+                            } else if name == "backspace" {
+                                Some(term_ui::EditRun::Backspace)
+                            } else {
+                                Some(term_ui::EditRun::Delete)
+                            },
+                        );
+                    }
+                    self.find_field.set_selection(start, start);
                     self.find_query.replace_range(range, "");
+                }
+                _ if term_ui::event::is_undo_key(ks) => {
+                    let mut engine = self.find_field.engine_with_text(&mut self.find_query);
+                    engine.undo();
+                }
+                _ if term_ui::event::is_redo_key(ks) => {
+                    let mut engine = self.find_field.engine_with_text(&mut self.find_query);
+                    engine.redo();
                 }
                 _ => {
                     let inserted = if command && name == "v" {
@@ -2215,7 +2120,7 @@ impl TerminalView {
                     };
                     if let Some(inserted) = inserted {
                         let clean = inserted.lines().next().unwrap_or("");
-                        self.insert_find_text(lo, hi, clean);
+                        self.insert_find_text(lo, hi, clean, term_ui::edit_run_for_key(ks));
                     }
                 }
             }
@@ -2552,282 +2457,6 @@ impl TerminalView {
         }
     }
 
-    fn render_find_bar(
-        &self,
-        focus: term_ui::CaretFocus,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let ui = &self.theme.ui;
-        let hit_label = if self.find_query.is_empty() {
-            String::new()
-        } else if self.snapshot.search.query.as_ref() != self.find_query
-            || self.snapshot.search.pending
-        {
-            i18n("Searching...").to_owned()
-        } else if self.snapshot.search.failed {
-            i18n("Search failed").to_owned()
-        } else if self.snapshot.search.total == 0 {
-            i18n("No matches").to_owned()
-        } else {
-            format!(
-                "{}/{}",
-                self.snapshot.search.selected.map_or(0, |i| i + 1),
-                self.snapshot.search.total
-            )
-        };
-        let query_display = if self.find_query.is_empty() && self.ime_preedit.is_empty() {
-            i18n("Find").to_owned()
-        } else {
-            format!("{}{}", self.find_query, self.ime_preedit)
-        };
-        let (anchor, cursor) = self.find_selection();
-        let preedit_len = self.ime_preedit.len();
-        let displayed = format!(
-            "{}{}{}",
-            &self.find_query[..cursor],
-            self.ime_preedit,
-            &self.find_query[cursor..]
-        );
-        let caret_visible = self.find_caret_paintable(focus);
-        let visible_content = if displayed.is_empty() {
-            div().child(query_display)
-        } else {
-            let selection = term_ui::selection_range(anchor, cursor);
-            render_form_text(
-                displayed.clone(),
-                cursor + preedit_len,
-                focus.visible_selection(self.find_open && self.find_focused, selection),
-                caret_visible,
-                to_hsla(ui.ink),
-                to_hsla(ui.caret),
-                to_hsla(ui.control_focus),
-            )
-        };
-        let entity = cx.entity();
-        let drag_entity = entity.clone();
-        let up_entity = entity.clone();
-        let input_focus = self.focus_handle.clone();
-        let to_query_index = move |pos: usize| {
-            if pos <= cursor {
-                pos
-            } else {
-                pos.saturating_sub(preedit_len).max(cursor)
-            }
-        };
-        let input = term_ui::create_scrolling_text_hitbox(
-            "terminal-find-text",
-            displayed,
-            visible_content,
-            false,
-            self.find_viewport.clone(),
-            Some(cursor + preedit_len),
-            move |pos, ev, window, cx| {
-                window.focus(&input_focus, cx);
-                entity.update(cx, |this, cx| {
-                    let pos = to_query_index(pos).min(this.find_query.len());
-                    if !ev.modifiers.shift {
-                        this.find_anchor = pos;
-                    }
-                    this.find_cursor = pos;
-                    if ev.click_count >= 2 {
-                        this.find_anchor = 0;
-                        this.find_cursor = this.find_query.len();
-                    }
-                    this.find_dragging = ev.click_count < 2;
-                    this.ime_preedit.clear();
-                    // Clicking the find input focuses the find field and is an
-                    // activity event: show the caret immediately.
-                    this.find_focused = true;
-                    this.find_caret_active = true;
-                    this.reset_find_caret();
-                    cx.notify();
-                });
-            },
-            move |pos, cx| {
-                drag_entity.update(cx, |this, cx| {
-                    if this.find_dragging {
-                        this.find_cursor = to_query_index(pos).min(this.find_query.len());
-                        this.reset_find_caret();
-                        cx.notify();
-                    }
-                });
-            },
-            move |cx| {
-                up_entity.update(cx, |this, _| this.find_dragging = false);
-            },
-        );
-        div()
-            .occlude()
-            .absolute()
-            .top_0()
-            .right(px(14.0))
-            .h(px(40.0))
-            .bg(to_hsla(ui.panel))
-            .border_1()
-            .border_color(to_hsla(ui.line))
-            .px(px(7.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(2.0))
-            .child(
-                div().flex().items_center().gap(px(0.0)).child(
-                    div()
-                        .id("terminal-find-input")
-                        .relative()
-                        .cursor_text()
-                        .child(ime::anchor(cx.entity(), self.focus_handle.clone()))
-                        .w(px(250.0))
-                        .h(px(26.0))
-                        .px(px(6.0))
-                        .bg(to_hsla(ui.control_bg))
-                        .border_1()
-                        .border_color(to_hsla(
-                            if self.theme.mode == term_theme::MetroThemeMode::Dark && !focus.focused
-                            {
-                                ui.control_line
-                            } else {
-                                ui.control_focus
-                            },
-                        ))
-                        .hover(|s| {
-                            s.border_color(to_hsla(ui.control_focus))
-                                .bg(to_hsla(ui.control_hover))
-                        })
-                        .flex()
-                        .items_center()
-                        .text_size(px(12.0))
-                        .text_color(if self.find_query.is_empty() {
-                            to_hsla(ui.muted)
-                        } else {
-                            to_hsla(ui.ink)
-                        })
-                        .child(input)
-                        .when(
-                            caret_visible
-                                && self.find_query.is_empty()
-                                && self.ime_preedit.is_empty(),
-                            |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(6.0))
-                                        .top(px(5.0))
-                                        .w(px(FORM_CARET_WIDTH))
-                                        .h(px(FORM_CARET_HEIGHT))
-                                        .bg(to_hsla(ui.caret)),
-                                )
-                            },
-                        )
-                        .when(!hit_label.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .right(px(5.0))
-                                    .px(px(2.0))
-                                    .bg(to_hsla(ui.control_bg))
-                                    .text_size(px(11.0))
-                                    .text_color(to_hsla(ui.muted))
-                                    .child(hit_label),
-                            )
-                        }),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(with_metro_tooltip(
-                        div()
-                            .id("find-prev")
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(to_hsla(ui.hover)))
-                            .active(|s| s.bg(to_hsla(ui.active)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.snapshot.search.query.as_ref() == this.find_query
-                                    && !this.snapshot.search.pending
-                                {
-                                    this.session.navigate_search(true);
-                                    cx.notify();
-                                }
-                            }))
-                            .child(create_icon(IconName::ArrowUp, 14.0, to_hsla(ui.muted))),
-                        i18n("Previous match (Shift+Enter)"),
-                        ui,
-                    ))
-                    .child(with_metro_tooltip(
-                        div()
-                            .id("find-next")
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(to_hsla(ui.hover)))
-                            .active(|s| s.bg(to_hsla(ui.active)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.snapshot.search.query.as_ref() == this.find_query
-                                    && !this.snapshot.search.pending
-                                {
-                                    this.session.navigate_search(false);
-                                    cx.notify();
-                                }
-                            }))
-                            .child(create_icon(IconName::ArrowDown, 14.0, to_hsla(ui.muted))),
-                        i18n("Next match (Enter)"),
-                        ui,
-                    ))
-                    .child(with_metro_tooltip(
-                        div()
-                            .id("find-all")
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(if self.find_all {
-                                to_hsla(ui.active)
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .hover(|s| s.bg(to_hsla(ui.active)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.find_all = !this.find_all;
-                                cx.notify();
-                            }))
-                            .child(create_icon(IconName::List, 14.0, to_hsla(ui.muted))),
-                        i18n("Toggle highlighting all matches"),
-                        ui,
-                    ))
-                    .child(with_metro_tooltip(
-                        div()
-                            .id("find-close")
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(to_hsla(ui.hover)))
-                            .active(|s| s.bg(to_hsla(ui.active)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_find_bar();
-                                cx.notify();
-                            }))
-                            .child(create_icon(IconName::Close, 14.0, to_hsla(ui.muted))),
-                        i18n("Close find bar (Esc)"),
-                        ui,
-                    )),
-            )
-    }
 }
 
 impl Focusable for TerminalView {
@@ -3038,7 +2667,7 @@ impl Render for TerminalView {
                                 }
                             }))
                             .when_some(self.hovered_link.as_ref(), |el, link| {
-                                with_metro_tooltip(el, link.url.clone(), &ui)
+                                with_tooltip(el, link.url.clone(), &ui)
                             })
                             .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
                                 let windows_local = cfg!(windows)

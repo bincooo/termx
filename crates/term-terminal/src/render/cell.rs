@@ -127,6 +127,9 @@ pub fn build_grid(
     buf.resize(rows * cols, RenderCell::default());
 
     let content = term.renderable_content();
+    // The configured theme palette is authoritative: OSC 4 dynamic entries
+    // set by the remote program are deliberately ignored, so a custom
+    // scheme governs local and remote sessions alike.
     let display_offset = content.display_offset as i32;
     let history_size = term.grid().history_size();
     let mut any_selected = false;
@@ -383,6 +386,27 @@ mod tests {
         assert!(snap.any_selected);
         assert!(snap.any_selection_match);
         assert!(snap.any_match);
+    }
+
+    #[test]
+    fn osc4_dynamic_palette_does_not_override_theme() {
+        let colors = dark_colors();
+        let mut emu = emu(4, 1);
+        emu.feed_bytes(b"\x1b]4;1;rgb:ff/00/80\x07\x1b[31mX\x1b[0mY");
+        let term = emu.term_handle();
+        let mut buf = Vec::new();
+        build_grid(&term, &colors.palette, &colors, 1, 4, &[], None, &mut buf, true).unwrap();
+        assert_eq!(buf[0].c, 'X');
+        assert_eq!(
+            buf[0].fg,
+            rgb_to_hsla(colors.palette[1]),
+            "the configured palette slot 1 must win over OSC 4"
+        );
+        assert_eq!(buf[1].c, 'Y');
+        assert_eq!(
+            buf[1].fg, colors.default_fg,
+            "default foreground stays themed"
+        );
     }
 
     #[test]

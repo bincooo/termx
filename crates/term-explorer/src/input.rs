@@ -1,8 +1,15 @@
-//! Keyboard and IME editing for the Explorer filter input and inline dialog name.
+//! Explorer filter input and inline dialog name.
+//!
+//! The generic key pipeline lives in `term_ui::event` ([`TextFieldHost`]):
+//! the guard, the editing tail and the IME commit are provided there. This
+//! module only maps the active field onto the editor and intercepts the
+//! business keys (dialog cancel/submit, filter escape).
 use crate::{ActiveField, Panel};
-use gpui::{Context, Window};
+use gpui::{Context, Keystroke, Window};
 use std::ops::Range;
-use term_ui::{ImeTextField, TextEdit};
+use term_ui::ImeTextField;
+use term_ui::TextField;
+use term_ui::event::{Outcome, TextFieldHost};
 
 impl Panel {
     pub(crate) fn field_text(&self) -> Option<&str> {
@@ -13,78 +20,67 @@ impl Panel {
         }
     }
 
-    fn field_text_mut(&mut self) -> Option<&mut String> {
+    #[must_use]
+    pub fn edit_selection(&self, field: ActiveField, text: &str) -> (usize, usize) {
+        match field {
+            ActiveField::Filter => self.state.filter.selection_for(text),
+            ActiveField::DialogName => self.state.name_draft.selection_for(text),
+            ActiveField::None => (text.len(), text.len()),
+        }
+    }
+
+    pub(crate) fn active_selection(&self, text: &str) -> (usize, usize) {
+        self.edit_selection(self.active_field, text)
+    }
+}
+
+impl TextFieldHost for Panel {
+    fn registrar_mut(&mut self) -> &mut term_ui::event::EventRegistrar {
+        &mut self.events
+    }
+
+    fn active_text_field(&mut self) -> Option<TextField<'_>> {
         match self.active_field {
-            ActiveField::Filter => Some(&mut self.state.filter),
-            ActiveField::DialogName => Some(&mut self.state.name_draft),
+            ActiveField::Filter => Some(self.state.filter.engine()),
+            ActiveField::DialogName => Some(self.state.name_draft.engine()),
             ActiveField::None => None,
         }
     }
 
-    #[must_use]
-    pub fn edit_selection(&self, text: &str) -> (usize, usize) {
-        term_ui::clamp_selection(text, self.edit_anchor, self.edit_cursor)
+    fn text_field_focused(&self) -> bool {
+        self.active_field != ActiveField::None
     }
 
-    pub(crate) fn edit_field_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) {
-        let Some(mut text) = self.field_text().map(str::to_owned) else {
-            return;
-        };
-        TextEdit::new(&mut text, &mut self.edit_anchor, &mut self.edit_cursor)
-            .apply_single_line_key(ks, cx);
-        if let Some(target) = self.field_text_mut() {
-            *target = text;
-        }
-        self.ime_marked = None;
+    fn restart_caret(&mut self) {
         self.reset_caret();
-        cx.stop_propagation();
-        cx.notify();
     }
 
-    pub(crate) fn on_key_down(
+    fn business_text_key(
         &mut self,
-        event: &gpui::KeyDownEvent,
+        ks: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let ks = &event.keystroke;
-        if self.active_field != ActiveField::None
-            && ks.key_char.is_some()
-            && !ks.modifiers.control
-            && !ks.modifiers.alt
-            && !ks.modifiers.platform
-        {
-            cx.stop_propagation();
-        }
+    ) -> Option<Outcome> {
         if self.state.dialog.is_some() {
-            match ks.key.as_str() {
-                "escape" => {
-                    self.cancel_dialog(window, cx);
-                    cx.stop_propagation();
-                }
-                "enter" | "return" => {
-                    self.submit_dialog(window, cx);
-                    cx.stop_propagation();
-                }
-                _ => {
-                    if self.active_field == ActiveField::DialogName {
-                        self.edit_field_key(ks, cx);
-                    }
-                }
+            if term_ui::event::is_escape_key(ks) {
+                self.cancel_dialog(window, cx);
+                cx.stop_propagation();
+            } else if term_ui::event::is_enter_key(ks) {
+                self.submit_dialog(window, cx);
+                cx.stop_propagation();
+            } else if self.active_field == ActiveField::DialogName {
+                return None;
             }
-            return;
+            return Some(Outcome::Handled);
         }
-        if self.active_field == ActiveField::Filter {
-            if ks.key == "escape" {
-                self.active_field = ActiveField::None;
-                self.ime_marked = None;
-                self.host.focus_terminal(window, &mut *cx);
-                cx.notify();
-                return;
-            }
-            self.reset_caret();
-            self.edit_field_key(ks, cx);
+        if self.active_field == ActiveField::Filter && term_ui::event::is_escape_key(ks) {
+            self.active_field = ActiveField::None;
+            self.state.filter.clear_marked();
+            self.host.focus_terminal(window, &mut *cx);
+            cx.notify();
+            return Some(Outcome::Handled);
         }
+        None
     }
 }
 
@@ -94,18 +90,23 @@ impl ImeTextField for Panel {
     }
 
     fn ime_selection(&self, text: &str) -> (usize, usize) {
-        self.edit_selection(text)
+        self.active_selection(text)
     }
 
     fn ime_marked_range(&self) -> Option<Range<usize>> {
-        if self.ime_field != self.active_field {
-            return None;
+        match self.active_field {
+            ActiveField::Filter => self.state.filter.marked().clone(),
+            ActiveField::DialogName => self.state.name_draft.marked().clone(),
+            ActiveField::None => None,
         }
-        self.ime_marked.clone()
     }
 
     fn ime_unmark(&mut self) {
-        self.ime_marked = None;
+        match self.active_field {
+            ActiveField::Filter => self.state.filter.clear_marked(),
+            ActiveField::DialogName => self.state.name_draft.clear_marked(),
+            ActiveField::None => {}
+        }
     }
 
     fn ime_replace(
@@ -116,27 +117,8 @@ impl ImeTextField for Panel {
         new_selection: Option<Range<usize>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(current) = self.field_text() else {
-            return;
-        };
-        let marked = (self.ime_field == self.active_field)
-            .then(|| self.ime_marked.clone())
-            .flatten();
-        let replace =
-            term_ui::ime_replacement_range(current, range, marked, self.edit_selection(current));
-        let line = replacement.lines().next().unwrap_or("");
-        let Some(text) = self.field_text_mut() else {
-            return;
-        };
-        let Some(edit) = term_ui::commit_ime_edit(text, replace, line, mark, new_selection) else {
-            return;
-        };
-        self.edit_anchor = edit.anchor;
-        self.edit_cursor = edit.cursor;
-        self.ime_field = self.active_field;
-        self.ime_marked = edit.marked;
-        self.reset_caret();
-        cx.notify();
+        let marked = self.ime_marked_range();
+        self.ime_replace_ungated(marked, range, replacement, mark, new_selection, cx);
     }
 }
 

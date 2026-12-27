@@ -68,7 +68,7 @@ fn ssh_pending_prompts_are_cleared_on_lock_and_tab_close() {
                     }) =>
                     {
                         let home = dirs::home_dir().ok_or("missing HOME")?;
-                        if home.join(".metroterm/ssh/known_hosts").exists() {
+                        if home.join(".termx.d/ssh/known_hosts").exists() {
                             return Err("locking approved an untrusted host".into());
                         }
                         wb.lock_state.lock_view = None;

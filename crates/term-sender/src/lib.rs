@@ -20,13 +20,12 @@ use gpui::{App, Context, FocusHandle, Focusable, ScrollHandle, SharedString, Win
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use term_i18n::i18n;
-use term_panel_api::{PANEL_STATE_WORKSPACE, PanelState};
+use term_core::panel_api::{PANEL_STATE_WORKSPACE, PanelState};
 use term_theme::MetroTheme;
 
 /// Summary of an open terminal tab exposed to the panel through [`Host`].
@@ -84,97 +83,22 @@ impl NumberField {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StepperHoverPart {
-    Box,
-    Up,
-    Down,
+/// A value (non-text) control field with its own undo history: the
+/// granularity radios and the per-tab target-picker checkboxes. The
+/// active value field is the Ctrl+Z target while no text/number field
+/// is active.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SenderValueField {
+    Granularity,
+    PickTab(String),
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct NumberDraft {
-    pub field: NumberField,
-    pub text: String,
-    pub cursor: usize,
-    pub anchor: usize,
-}
-
-impl NumberDraft {
-    pub(crate) fn new(field: NumberField, text: String) -> Self {
-        let cursor = text.len();
-        Self {
-            field,
-            text,
-            cursor,
-            anchor: cursor,
-        }
-    }
-
-    pub(crate) fn selection(&self) -> Range<usize> {
-        let lo = self.anchor.min(self.cursor).min(self.text.len());
-        let hi = self.anchor.max(self.cursor).min(self.text.len());
-        lo..hi
-    }
-
-    pub(crate) fn move_cursor(&mut self, key: &str, shift: bool) {
-        let next = match key {
-            "left" | "arrowleft" => term_ui::previous_grapheme(&self.text, self.cursor),
-            "right" | "arrowright" => term_ui::next_grapheme(&self.text, self.cursor),
-            "home" => 0,
-            "end" => self.text.len(),
-            _ => self.cursor,
-        };
-        if !shift {
-            self.anchor = next;
-        }
-        self.cursor = next;
-    }
-
-    pub(crate) fn edit(&mut self, action: &str, insert: Option<&str>, decimal: bool) {
-        let range = self.selection();
-        let lo = range.start;
-        let hi = range.end;
-        match action {
-            "select-all" => {
-                self.anchor = 0;
-                self.cursor = self.text.len();
-            }
-            "delete" | "backspace" => {
-                let delete = if lo != hi {
-                    lo..hi
-                } else if action == "backspace" {
-                    term_ui::previous_grapheme(&self.text, self.cursor)..self.cursor
-                } else {
-                    self.cursor..term_ui::next_grapheme(&self.text, self.cursor)
-                };
-                self.text.replace_range(delete.clone(), "");
-                self.cursor = delete.start;
-                self.anchor = delete.start;
-            }
-            "insert" => {
-                let Some(raw) = insert else { return };
-                let filtered: String = raw
-                    .chars()
-                    .filter(|ch| {
-                        if ch.is_ascii_digit() {
-                            true
-                        } else if *ch == '.' && decimal {
-                            !self.text[..lo].contains('.') && !self.text[hi..].contains('.')
-                        } else {
-                            false
-                        }
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    return;
-                }
-                self.text.replace_range(lo..hi, &filtered);
-                self.cursor = lo + filtered.len();
-                self.anchor = self.cursor;
-            }
-            _ => {}
-        }
-    }
+/// A sender value control's previous state, restored verbatim by Ctrl+Z.
+#[derive(Clone)]
+pub(crate) enum SenderUndo {
+    Granularity(SendGranularity),
+    /// Whether `tab` was in the target selection before the toggle.
+    Membership { tab: String, was_present: bool },
 }
 
 /// Standalone Sender panel component. Owned by the application as a GPUI entity.
@@ -184,35 +108,47 @@ pub struct Panel {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) scroll_handle: ScrollHandle,
     pub(crate) active_field: ActiveField,
-    pub(crate) edit_anchor: usize,
     pub(crate) edit_dragging: bool,
-    pub(crate) ime_marked: Option<Range<usize>>,
-    pub(crate) ime_field: ActiveField,
+    /// Anchor/IME state for the editor buffer (its text and caret stay in
+    /// the persisted document state).
+    pub(crate) editor_field: term_ui::TextField<'static>,
     /// Shared caret blink phase, advanced by the single global 530ms tick.
     pub(crate) caret_blink: term_ui::CaretBlink,
-    pub(crate) number_draft: Option<NumberDraft>,
-    pub(crate) hovered_stepper: Option<(NumberField, StepperHoverPart)>,
+    /// Resident numeric-field instances, one per [`NumberField`],
+    /// created on first edit and begun from the bound value via
+    /// `set_text` at every edit-session start.
+    pub(crate) number_fields: HashMap<NumberField, term_ui::NumberField<NumberField>>,
+    /// Value control currently holding focus (the Ctrl+Z target).
+    pub(crate) active_value: Option<SenderValueField>,
+    /// Per-field undo histories for value controls.
+    pub(crate) value_histories: HashMap<SenderValueField, term_ui::ValueHistory<SenderUndo>>,
     pub(crate) text_viewports: RefCell<HashMap<&'static str, term_ui::TextViewport>>,
+    /// Registrar routing this panel's native events (key dispatch).
+    pub(crate) events: term_ui::event::EventRegistrar,
 }
 
 impl Panel {
     #[must_use]
     pub fn new(host: Rc<dyn Host>, cx: &mut Context<Self>) -> Self {
-        Self {
+        let panel = Self {
             state: State::new(),
             host,
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
             active_field: ActiveField::None,
-            edit_anchor: 0,
             edit_dragging: false,
-            ime_marked: None,
-            ime_field: ActiveField::None,
+            editor_field: term_ui::TextField::default(),
             caret_blink: term_ui::CaretBlink::new(),
-            number_draft: None,
-            hovered_stepper: None,
+            number_fields: HashMap::new(),
+            active_value: None,
+            value_histories: HashMap::new(),
             text_viewports: RefCell::new(HashMap::new()),
-        }
+            events: term_ui::event::EventRegistrar::new(),
+        };
+        panel.events.register_for::<Self, gpui::KeyDownEvent, _>(|panel, event, window, cx| {
+            term_ui::event::TextFieldHost::dispatch_text_key(panel, event, window, cx)
+        });
+        panel
     }
 
     #[must_use]
@@ -254,16 +190,12 @@ impl Panel {
     /// is active, so an idle panel never toggles. Called from the single
     /// 530ms tick in the application shell, never from a private timer.
     pub fn tick_caret(&mut self, cx: &mut Context<Self>) {
-        if self.active_field != ActiveField::None {
-            self.caret_blink.tick();
-            cx.notify();
-        }
+        self.caret_blink
+            .tick_notify(self.active_field != ActiveField::None, cx);
     }
 
-    /// Whether the caret of `field` should be painted: focused field, active
-    /// window, collapsed selection and a visible blink phase. Render-time
-    /// focus facts are the source of truth, so stale active-field flags can
-    /// never keep a caret on screen.
+    /// Whether the caret of `field` should be painted (see
+    /// [`term_ui::CaretBlink::paintable`]).
     #[doc(hidden)]
     #[must_use]
     pub fn caret_paintable(
@@ -272,20 +204,102 @@ impl Panel {
         focus: term_ui::CaretFocus,
         selection: Option<(usize, usize)>,
     ) -> bool {
-        focus.caret_paintable(
-            self.active_field == field,
-            selection,
-            self.caret_blink.visible(),
-        )
+        self.caret_blink
+            .paintable(focus, self.active_field == field, selection)
     }
 
     /// Drop stale input focus after the panel loses focus. Text and selection
     /// data stay intact so refocusing restores them.
     pub fn clear_stale_field(&mut self) -> bool {
         if self.active_field == ActiveField::None {
+            self.active_value = None;
             return false;
         }
         self.active_field = ActiveField::None;
+        self.active_value = None;
+        true
+    }
+
+    /// Records `previous` as the undo step for `field` and marks it
+    /// focused. Value-control handlers call this with the state they
+    /// are about to replace.
+    pub(crate) fn record_value_change(
+        &mut self,
+        field: SenderValueField,
+        previous: SenderUndo,
+    ) {
+        self.active_value = Some(field.clone());
+        self.value_histories.entry(field).or_default().record(previous);
+    }
+
+    /// Snapshot of `field`'s current state, for redo bookkeeping.
+    fn current_value_undo(&self, field: &SenderValueField) -> SenderUndo {
+        match field {
+            SenderValueField::Granularity => SenderUndo::Granularity(self.state.granularity),
+            SenderValueField::PickTab(tab) => SenderUndo::Membership {
+                tab: tab.clone(),
+                was_present: self.state.selected_tab_ids.contains(tab),
+            },
+        }
+    }
+
+    /// Applies a restored sender value state.
+    fn apply_value_undo(&mut self, previous: SenderUndo) {
+        match previous {
+            SenderUndo::Granularity(g) => self.state.granularity = g,
+            SenderUndo::Membership { tab, was_present } => {
+                let present = self.state.selected_tab_ids.contains(&tab);
+                if was_present && !present {
+                    self.state.selected_tab_ids.push(tab);
+                } else if !was_present && present {
+                    if let Some(pos) = self.state.selected_tab_ids.iter().position(|x| x == &tab) {
+                        self.state.selected_tab_ids.remove(pos);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ctrl+Z for value controls: pops the focused field's last
+    /// recorded previous state, remembers the current state for redo,
+    /// and restores it. Returns whether a step ran.
+    pub(crate) fn undo_active_value(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(field) = self.active_value.clone() else {
+            return false;
+        };
+        let stepped = {
+            let Some(history) = self.value_histories.get(&field) else {
+                return false;
+            };
+            let Some(restored) = history.undo() else {
+                return false;
+            };
+            history.push_future(self.current_value_undo(&field));
+            restored
+        };
+        self.apply_value_undo(stepped);
+        cx.notify();
+        true
+    }
+
+    /// Ctrl+Shift+Z counterpart of
+    /// [`undo_active_value`](Panel::undo_active_value).
+    pub(crate) fn redo_active_value(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(field) = self.active_value.clone() else {
+            return false;
+        };
+        let stepped = {
+            let Some(history) = self.value_histories.get(&field) else {
+                return false;
+            };
+            let Some(restored) = history.redo() else {
+                return false;
+            };
+            history.push_past(self.current_value_undo(&field));
+            restored
+        };
+        self.apply_value_undo(stepped);
+        cx.notify();
         true
     }
 
@@ -293,17 +307,16 @@ impl Panel {
     #[doc(hidden)]
     #[must_use]
     pub fn edit_selection(&self, text: &str) -> (usize, usize) {
-        term_ui::clamp_selection(text, self.edit_anchor, self.state.cursor)
+        term_ui::event::clamped_selection(text, self.editor_field.anchor(), self.state.cursor)
     }
 
-    /// Non-empty selection of the number draft for `field`, if any.
+    /// Non-empty selection of the resident number field `field`, if any.
+    /// The selection is the instance's own state: it survives blur (and
+    /// commit) until the next edit session begins over the bound value.
     #[doc(hidden)]
     #[must_use]
     pub fn number_selection(&self, field: NumberField) -> Option<(usize, usize)> {
-        let draft = self
-            .number_draft
-            .as_ref()
-            .filter(|draft| draft.field == field)?;
+        let draft = self.number_fields.get(&field)?;
         let range = draft.selection();
         (range.start != range.end).then_some((range.start, range.end))
     }
@@ -311,8 +324,10 @@ impl Panel {
     pub fn activate_editor(&mut self, cx: &mut Context<Self>) {
         self.commit_number_edit(cx);
         self.active_field = ActiveField::Editor;
-        self.edit_anchor = self.state.cursor.min(self.state.buffer.len());
-        self.ime_marked = None;
+        self.active_value = None;
+        self.editor_field
+            .set_anchor(self.state.cursor.min(self.state.buffer.len()));
+        self.editor_field.clear_marked();
         self.reset_caret();
         cx.notify();
     }
@@ -326,7 +341,7 @@ impl Panel {
             }
             n
         };
-        self.edit_anchor = clamp(anchor);
+        self.editor_field.set_anchor(clamp(anchor));
         self.state.cursor = clamp(cursor);
         self.reset_caret();
     }
@@ -360,12 +375,12 @@ impl Panel {
     pub fn restore(&mut self, state: &PanelState) {
         self.state.restore(state);
         self.active_field = ActiveField::None;
-        self.edit_anchor = self.state.cursor;
+        self.editor_field.set_anchor(self.state.cursor);
         self.edit_dragging = false;
-        self.ime_marked = None;
-        self.ime_field = ActiveField::None;
-        self.number_draft = None;
-        self.hovered_stepper = None;
+        self.editor_field.clear_marked();
+        self.number_fields.clear();
+        self.value_histories.clear();
+        self.active_value = None;
         self.reset_caret();
     }
 
@@ -518,9 +533,9 @@ impl Panel {
         }
         self.state.buffer.replace_range(lo..hi, quoted);
         self.state.cursor = lo + quoted.len();
-        self.edit_anchor = self.state.cursor;
+        self.editor_field.set_anchor(self.state.cursor);
         self.active_field = ActiveField::Editor;
-        self.ime_marked = None;
+        self.editor_field.clear_marked();
         self.reset_caret();
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -544,7 +559,7 @@ impl Panel {
         }
         self.state.append_line(text);
         self.state.cursor = self.state.buffer.len();
-        self.edit_anchor = self.state.cursor;
+        self.editor_field.set_anchor(self.state.cursor);
         self.reset_caret();
         cx.notify();
         true
@@ -556,10 +571,13 @@ impl Panel {
     }
 
     pub(crate) fn commit_number_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = self.number_draft.take() else {
+        let ActiveField::Number(field) = self.active_field else {
             return;
         };
-        if let Ok(value) = draft.text.parse::<f64>() {
+        let Some(draft) = self.number_fields.get(&field).cloned() else {
+            return;
+        };
+        if let Ok(value) = draft.text().parse::<f64>() {
             if value.is_finite() && value >= 0.0 {
                 match draft.field {
                     NumberField::Count => {
@@ -569,25 +587,44 @@ impl Panel {
                 }
             }
         }
-        if matches!(self.active_field, ActiveField::Number(field) if field == draft.field) {
-            self.active_field = ActiveField::None;
-        }
+        self.active_field = ActiveField::None;
         cx.notify();
+    }
+
+    /// Resident instance for `field`, created from its bound value on
+    /// first use.
+    pub(crate) fn number_field_mut(
+        &mut self,
+        field: NumberField,
+    ) -> &mut term_ui::NumberField<NumberField> {
+        if !self.number_fields.contains_key(&field) {
+            let text = self.number_value_text(field);
+            self.number_fields
+                .insert(field, term_ui::NumberField::new(field, text));
+        }
+        self.number_fields
+            .get_mut(&field)
+            .expect("number field just inserted")
+    }
+
+    /// Render-ready field for `field`: the resident instance's snapshot
+    /// while it is being edited, otherwise a fresh instance over the
+    /// bound value's text.
+    pub(crate) fn number_snapshot(&self, field: NumberField) -> term_ui::NumberField<NumberField> {
+        if self.active_field == ActiveField::Number(field)
+            && let Some(draft) = self.number_fields.get(&field)
+        {
+            return draft.snapshot();
+        }
+        term_ui::NumberField::new(field, self.number_value_text(field))
     }
 
     #[doc(hidden)]
     pub fn start_number_edit(&mut self, field: NumberField, cx: &mut Context<Self>) {
-        if self
-            .number_draft
-            .as_ref()
-            .is_none_or(|draft| draft.field != field)
-        {
+        if self.active_field != ActiveField::Number(field) {
             self.commit_number_edit(cx);
-            let text = match field {
-                NumberField::Count => self.state.repeat_count.to_string(),
-                NumberField::Interval => self.state.interval_value_and_unit().0,
-            };
-            self.number_draft = Some(NumberDraft::new(field, text));
+            let text = self.number_value_text(field);
+            self.number_field_mut(field).set_text(text);
         }
         self.active_field = ActiveField::Number(field);
         self.reset_caret();
@@ -600,25 +637,6 @@ impl Panel {
         }
     }
 
-    pub(crate) fn number_display_parts(
-        &self,
-        field: NumberField,
-        value: String,
-        focused: bool,
-    ) -> (String, String, Option<(usize, usize)>) {
-        if focused {
-            if let Some(draft) = self.number_draft.as_ref().filter(|d| d.field == field) {
-                let cursor = draft.cursor.min(draft.text.len());
-                let selection = draft.selection();
-                return (
-                    draft.text[..cursor].to_string(),
-                    draft.text[cursor..].to_string(),
-                    (!selection.is_empty()).then_some((selection.start, selection.end)),
-                );
-            }
-        }
-        (value, String::new(), None)
-    }
 }
 
 impl Focusable for Panel {

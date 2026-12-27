@@ -7,7 +7,9 @@ use gpui::{
 use std::{cell::RefCell, time::Duration};
 use term_theme::UiTokens;
 
-const BUNDLED_TERMINAL_FONT_FAMILY: &str = "DejaVu Sans Mono";
+/// Default tooltip face when no UI font override is set; `Maple Mono` is embedded
+/// by `term-terminal` so this name is always registered in the full app.
+const DEFAULT_TOOLTIP_FONT_FAMILY: &str = "Maple Mono";
 /// Delay before showing an icon or metadata tooltip.
 pub const METRO_TOOLTIP_DELAY: Duration = Duration::from_millis(1500);
 /// Transparent margin for the compact tooltip and floating menu shadow.
@@ -76,12 +78,12 @@ impl Render for MetroTooltip {
         {
             "Microsoft YaHei"
         } else {
-            BUNDLED_TERMINAL_FONT_FAMILY
+            DEFAULT_TOOLTIP_FONT_FAMILY
         };
         #[cfg(not(target_os = "windows"))]
         let tooltip_font = {
             let _ = window;
-            BUNDLED_TERMINAL_FONT_FAMILY
+            DEFAULT_TOOLTIP_FONT_FAMILY
         };
         let family = crate::resolve_ui_font_override(window).unwrap_or_else(|| tooltip_font.into());
         // Measure the actual labels with the same font and size as the tooltip.
@@ -148,7 +150,7 @@ impl Render for MetroTooltip {
     }
 }
 /// Attach a delayed plain-text tooltip and dismiss it on pointer press.
-pub fn with_metro_tooltip<E: StatefulInteractiveElement>(
+pub fn with_tooltip<E: StatefulInteractiveElement>(
     el: E,
     tip: impl Into<SharedString>,
     ui: &UiTokens,

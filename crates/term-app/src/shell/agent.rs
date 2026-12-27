@@ -65,6 +65,85 @@ impl AgentSound {
 static PLAYING: AtomicBool = AtomicBool::new(false);
 static LAST_ALERT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
+
+/// Plays an in-memory WAV through the platform's system audio player
+/// (paplay/pw-play/aplay on Linux, afplay on macOS, SoundPlayer via
+/// PowerShell on Windows). This replaces the previous rodio/cpal in-process
+/// playback so the cpal/ALSA subtree leaves the build graph.
+fn play_wav_with_system_player(data: &[u8]) -> Result<(), String> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        return Err("Sound data is invalid.".into());
+    }
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "metroterm-sound-{}-{}-{}.wav",
+        std::process::id(),
+        nanos,
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&path, data).map_err(|_| "Audio output is unavailable.".to_owned())?;
+    let result = run_system_player(&path);
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn run_system_player(path: &std::path::Path) -> Result<(), String> {
+    for program in ["paplay", "pw-play", "aplay"] {
+        let spawned = std::process::Command::new(program)
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match spawned {
+            Ok(status) if status.success() => return Ok(()),
+            _ => continue,
+        }
+    }
+    Err("Audio output is unavailable.".into())
+}
+
+#[cfg(target_os = "macos")]
+fn run_system_player(path: &std::path::Path) -> Result<(), String> {
+    match std::process::Command::new("afplay")
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err("Audio output is unavailable.".into()),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_system_player(path: &std::path::Path) -> Result<(), String> {
+    match std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(New-Object System.Media.SoundPlayer($env:METROTERM_SOUND)).PlaySync()",
+        ])
+        .env("METROTERM_SOUND", path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err("Audio output is unavailable.".into()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn run_system_player(_path: &std::path::Path) -> Result<(), String> {
+    Err("Audio output is unavailable.".into())
+}
+
 /// Preview and agent notifications return a bounded result. Errors don't include terminal data.
 pub fn play(sound: AgentSound, preview: bool) -> async_channel::Receiver<Result<(), String>> {
     let (tx, rx) = async_channel::bounded(1);
@@ -98,17 +177,7 @@ pub fn play(sound: AgentSound, preview: bool) -> async_channel::Receiver<Result<
                 }
             }
             let _guard = Guard;
-            let result = (|| {
-                let (_stream, handle) = rodio::OutputStream::try_default()
-                    .map_err(|_| "Audio output is unavailable.".to_owned())?;
-                let sink = rodio::Sink::try_new(&handle)
-                    .map_err(|_| "Audio output is unavailable.".to_owned())?;
-                let source = rodio::Decoder::new(std::io::Cursor::new(data))
-                    .map_err(|_| "Sound data is invalid.".to_owned())?;
-                sink.append(source);
-                sink.sleep_until_end();
-                Ok(())
-            })();
+            let result = play_wav_with_system_player(data);
             drop(_guard);
             let _ = result_tx.try_send(result);
         })
@@ -135,11 +204,12 @@ mod tests {
         );
     }
     #[test]
-    fn bundled_audio_decodes_and_off_has_no_data() {
+    fn bundled_audio_is_wav_and_off_has_no_data() {
         assert!(AgentSound::Off.data().is_none());
         for sound in AgentSound::ALL.into_iter().skip(1) {
+            let data = sound.data().unwrap();
             assert!(
-                rodio::Decoder::new(std::io::Cursor::new(sound.data().unwrap())).is_ok(),
+                data.len() > 44 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE",
                 "{}",
                 sound.label()
             );

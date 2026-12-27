@@ -1,26 +1,12 @@
 //! GPUI rendering for the Sender panel entity.
-use crate::{ActiveField, NumberField, Panel, SendGranularity, SenderTargetMode, StepperHoverPart};
-use gpui::AnimationExt as _;
+use crate::{ActiveField, NumberField, Panel, SendGranularity, SenderTargetMode};
 use gpui::prelude::FluentBuilder;
-use gpui::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, canvas,
-    div, px,
-};
+use gpui::{AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, canvas, div, px};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
 use term_i18n::i18n;
 use term_theme::{MetroMetrics, UiTokens};
-use term_ui::{
-    CaretFocus, IconName, TextViewport, create_checkbox, create_icon, create_icon_button,
-    create_ime_anchor, create_number_field, create_number_step, create_number_stepper,
-    create_number_value_area, create_positioned_select_menu, create_radio,
-    create_scrolling_text_hitbox, create_select_indicator, create_select_option,
-    create_select_scroll_area, create_select_trigger, create_select_value,
-    number_stepper_arrow_color, number_stepper_colors, render_form_text, render_number_value,
-    to_hsla, with_metro_tooltip,
-};
+use term_ui::{CaretFocus, IconName, TextViewport, Checkbox, create_icon, ImeAnchor, Radio, ScrollingTextHitbox, select_indicator, SelectMenu, select_option, select_trigger_shell, select_value, render_form_text, to_hsla, with_tooltip, Button};
 
 impl Panel {
     #[allow(clippy::too_many_arguments)]
@@ -36,41 +22,9 @@ impl Panel {
         ui: &UiTokens,
         _m: &MetroMetrics,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> impl gpui::IntoElement {
         let field_focused = self.active_field == ActiveField::Number(field) && panel_focus.focused;
-        let value_text = self.number_value_text(field);
-        let (value_before, value_after, value_selected) =
-            self.number_display_parts(field, value_text, field_focused);
-        let hover_part = self
-            .hovered_stepper
-            .and_then(|(hovered, part)| (hovered == field).then_some(part));
-        let box_hovered = hover_part.is_some();
-        let up_hovered = hover_part == Some(StepperHoverPart::Up) && !at_max;
-        let dn_hovered = hover_part == Some(StepperHoverPart::Down) && !at_min;
         let dark = self.host.theme(&*cx).mode == term_theme::MetroThemeMode::Dark;
-        let colors = number_stepper_colors(ui, dark, field_focused, box_hovered);
-        let line_col = colors.line;
-        let focus_col = colors.focus;
-        let bg_col = colors.background;
-        let hover_bg = colors.hover_background;
-        let btn_hover_bg = colors.button_hover_background;
-        let text_col = colors.text;
-        let up_col = to_hsla(number_stepper_arrow_color(
-            ui,
-            dark,
-            at_max,
-            field_focused,
-            box_hovered,
-            up_hovered,
-        ));
-        let dn_col = to_hsla(number_stepper_arrow_color(
-            ui,
-            dark,
-            at_min,
-            field_focused,
-            box_hovered,
-            dn_hovered,
-        ));
         let id_base = field.id();
         let focus = self.focus_handle.clone();
         let entity = cx.entity();
@@ -80,263 +34,125 @@ impl Panel {
             .entry(id_base)
             .or_default()
             .clone();
-        let cursor = if field_focused {
-            self.number_draft.as_ref().map(|draft| draft.cursor)
-        } else {
-            None
-        };
+        let draft = self.number_snapshot(field);
+        let selection = draft.selection();
+        let value_selected = (!selection.is_empty()).then_some((selection.start, selection.end));
+        let caret_visible =
+            self.caret_paintable(ActiveField::Number(field), panel_focus, value_selected);
         let down_entity = entity.clone();
         let drag_entity = entity.clone();
         let up_entity = entity.clone();
         let focus_down = focus.clone();
-        let value_area = create_number_value_area()
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .text_size(term_ui::ui_text_size(12.0))
-                    .child(create_scrolling_text_hitbox(
-                        SharedString::from(format!("sender-number-{id_base}")),
-                        format!("{value_before}{value_after}"),
-                        render_number_value(
-                            value_before,
-                            value_after,
-                            term_ui::visible_selection(
-                                field_focused,
-                                panel_focus.window_active,
-                                value_selected,
-                            ),
-                            self.caret_paintable(
-                                ActiveField::Number(field),
-                                panel_focus,
-                                value_selected,
-                            ),
-                            text_col,
-                            to_hsla(ui.caret),
-                            to_hsla(ui.control_focus),
-                        ),
-                        true,
-                        viewport,
-                        cursor,
-                        move |pos, ev, window, app| {
-                            window.focus(&focus_down, app);
-                            down_entity.update(app, |panel, cx| {
-                                let previous = panel
-                                    .number_draft
-                                    .as_ref()
-                                    .is_some_and(|draft| draft.field == field);
-                                panel.start_number_edit(field, cx);
-                                if let Some(draft) = panel.number_draft.as_mut() {
-                                    let cursor = pos.min(draft.text.len());
-                                    if !ev.modifiers.shift || !previous {
-                                        draft.anchor = cursor;
-                                    }
-                                    draft.cursor = cursor;
-                                    if ev.click_count >= 2 {
-                                        draft.anchor = 0;
-                                        draft.cursor = draft.text.len();
-                                    }
-                                }
-                                panel.active_field = ActiveField::Number(field);
-                                panel.ime_marked = None;
-                                panel.edit_dragging = ev.click_count < 2;
-                                panel.reset_caret();
-                                cx.notify();
-                            });
-                        },
-                        move |pos, app| {
-                            drag_entity.update(app, |panel, cx| {
-                                if panel.edit_dragging
-                                    && panel.active_field == ActiveField::Number(field)
-                                {
-                                    if let Some(draft) = panel.number_draft.as_mut() {
-                                        draft.cursor = pos.min(draft.text.len());
-                                    }
-                                    panel.reset_caret();
-                                    cx.notify();
-                                }
-                            });
-                        },
-                        move |app| {
-                            up_entity.update(app, |panel, _| panel.edit_dragging = false);
-                        },
-                    )),
-            )
-            .when_some(unit_suffix, |el, unit| {
-                el.child(
-                    div()
-                        .text_size(term_ui::ui_text_size(11.0))
-                        .text_color(to_hsla(ui.muted))
-                        .child(unit),
-                )
-            });
-
-        let field_for_step = field;
-        create_number_field(
-            SharedString::from(format!("{id_base}-box")),
-            width,
-            height,
-            bg_col,
-            line_col,
-            focus_col,
-            hover_bg,
+        let probe = match field {
+            NumberField::Count => self.state.number_bounds[0].clone(),
+            NumberField::Interval => self.state.number_bounds[1].clone(),
+        };
+        let overlay = canvas(
+            move |bounds, _, _| {
+                bounds_probe(probe.clone(), bounds);
+            },
+            |_, (), _, _| {},
         )
-        .relative()
-        .child({
-            let probe = match field {
-                NumberField::Count => self.state.number_bounds[0].clone(),
-                NumberField::Interval => self.state.number_bounds[1].clone(),
-            };
-            canvas(
-                move |bounds, _, _| {
-                    bounds_probe(probe.clone(), bounds);
-                },
-                |_, (), _, _| {},
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-        })
-        .border_color(if field_focused || box_hovered {
-            focus_col
-        } else {
-            line_col
-        })
-        .on_hover(cx.listener(move |panel, hovered: &bool, _, cx| {
-            if *hovered {
-                if panel.hovered_stepper.map(|(f, _)| f) != Some(field) {
-                    panel.hovered_stepper = Some((field, StepperHoverPart::Box));
-                    cx.notify();
-                }
-            } else if panel.hovered_stepper.map(|(f, _)| f) == Some(field) {
-                panel.hovered_stepper = None;
-                cx.notify();
-            }
-        }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |panel, _: &MouseDownEvent, window, cx| {
-                window.focus(&panel.focus_handle, cx);
-                panel.start_number_edit(field, cx);
-                cx.stop_propagation();
-                cx.notify();
-            }),
-        )
-        .on_scroll(cx.listener(move |panel, ev: &ScrollEvent, window, cx| {
-            if panel.active_field != ActiveField::Number(field)
-                || !panel.focus_handle.is_focused(window)
-                || !window.is_window_active()
-            {
-                return;
-            }
-            let raw = match ev.delta {
-                gpui::ScrollDelta::Lines(pt) => pt.y,
-                gpui::ScrollDelta::Pixels(pt) => pt.y / px(16.0),
-            };
-            if raw.abs() < 0.05 {
-                return;
-            }
-            let mult = if ev.modifiers.shift { 10 } else { 1 };
-            panel.commit_number_edit(cx);
-            if raw > 0.0 && !at_max {
-                panel.step_number(field_for_step, mult, cx);
-            } else if raw < 0.0 && !at_min {
-                panel.step_number(field_for_step, -mult, cx);
-            }
-            panel.start_number_edit(field, cx);
-            cx.stop_propagation();
-        }))
-        .flex()
-        .items_center()
-        .child(value_area)
-        .child(
-            create_number_stepper(
-                if dark { 16.0 } else { 18.0 },
-                line_col,
-                if dark {
-                    gpui::transparent_black()
-                } else {
-                    to_hsla(ui.control_hover)
-                },
-            )
-            .child(with_metro_tooltip(
-                create_number_step(SharedString::from(format!("{id_base}-up")))
-                    .bg(if up_hovered {
-                        btn_hover_bg
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .when(!at_max, |el| {
-                        el.cursor_pointer()
-                            .hover(move |s| s.bg(btn_hover_bg))
-                            .on_hover(cx.listener(move |panel, hovered: &bool, _, cx| {
-                                if *hovered {
-                                    panel.hovered_stepper = Some((field, StepperHoverPart::Up));
-                                    cx.notify();
-                                } else if panel.hovered_stepper
-                                    == Some((field, StepperHoverPart::Up))
-                                {
-                                    panel.hovered_stepper = Some((field, StepperHoverPart::Box));
-                                    cx.notify();
-                                }
-                            }))
-                            .on_click(cx.listener(
-                                move |panel, ev: &gpui::ClickEvent, window, cx| {
-                                    window.focus(&panel.focus_handle, cx);
-                                    panel.commit_number_edit(cx);
-                                    let mult = if ev.modifiers().shift { 10 } else { 1 };
-                                    panel.step_number(field, mult, cx);
-                                    panel.start_number_edit(field, cx);
-                                },
-                            ))
-                    })
-                    .when(at_max, |el| el.cursor_default())
-                    .child(create_icon(IconName::StepperUp, 9.0, up_col)),
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element();
+        let press_entity = entity.clone();
+        let step_entity = entity.clone();
+        let wheel_entity = entity;
+        draft
+            .theme(ui, dark)
+            .id_base(id_base)
+            .value_id(format!("sender-number-{id_base}"))
+            .viewport(viewport)
+            .size(width, height)
+            .focused(field_focused)
+            .window_active(panel_focus.window_active)
+            .caret_visible(caret_visible)
+            .limits(at_min, at_max)
+            .unit_suffix(unit_suffix)
+            .step_tooltips(Some((
                 i18n("Increase (hold Shift ×10)"),
-                ui,
-            ))
-            .child(div().w_full().h(px(1.0)).bg(line_col))
-            .child(with_metro_tooltip(
-                create_number_step(SharedString::from(format!("{id_base}-dn")))
-                    .bg(if dn_hovered {
-                        btn_hover_bg
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .when(!at_min, |el| {
-                        el.cursor_pointer()
-                            .hover(move |s| s.bg(btn_hover_bg))
-                            .on_hover(cx.listener(move |panel, hovered: &bool, _, cx| {
-                                if *hovered {
-                                    panel.hovered_stepper = Some((field, StepperHoverPart::Down));
-                                    cx.notify();
-                                } else if panel.hovered_stepper
-                                    == Some((field, StepperHoverPart::Down))
-                                {
-                                    panel.hovered_stepper = Some((field, StepperHoverPart::Box));
-                                    cx.notify();
-                                }
-                            }))
-                            .on_click(cx.listener(
-                                move |panel, ev: &gpui::ClickEvent, window, cx| {
-                                    window.focus(&panel.focus_handle, cx);
-                                    panel.commit_number_edit(cx);
-                                    let mult = if ev.modifiers().shift { 10 } else { 1 };
-                                    panel.step_number(field, -mult, cx);
-                                    panel.start_number_edit(field, cx);
-                                },
-                            ))
-                    })
-                    .when(at_min, |el| el.cursor_default())
-                    .child(create_icon(IconName::StepperDown, 9.0, dn_col)),
                 i18n("Decrease (hold Shift ×10)"),
-                ui,
-            )),
-        )
+            )))
+            .overlay(Some(overlay))
+            .on_down(move |pos, ev, window, app| {
+                window.focus(&focus_down, app);
+                down_entity.update(app, |panel, cx| {
+                    let previous = panel.active_field == ActiveField::Number(field);
+                    panel.start_number_edit(field, cx);
+                    let draft = panel.number_field_mut(field);
+                    let cursor = pos.min(draft.text().len());
+                    if ev.click_count >= 2 {
+                        let len = draft.text().len();
+                        draft.set_selection(0, len);
+                    } else {
+                        if !ev.modifiers.shift || !previous {
+                            draft.set_anchor(cursor);
+                        }
+                        draft.set_cursor(cursor);
+                    }
+                    panel.active_field = ActiveField::Number(field);
+                    panel.editor_field.clear_marked();
+                    panel.edit_dragging = ev.click_count < 2;
+                    panel.reset_caret();
+                    cx.notify();
+                });
+            })
+            .on_drag(move |pos, app| {
+                drag_entity.update(app, |panel, cx| {
+                    if panel.edit_dragging
+                        && panel.active_field == ActiveField::Number(field)
+                        && let Some(draft) = panel.number_fields.get_mut(&field)
+                    {
+                        draft.set_cursor(pos.min(draft.text().len()));
+                        panel.reset_caret();
+                        cx.notify();
+                    }
+                });
+            })
+            .on_up(move |app| {
+                up_entity.update(app, |panel, _| panel.edit_dragging = false);
+            })
+            .on_press(move |window, app| {
+                press_entity.update(app, |panel, cx| {
+                    window.focus(&panel.focus_handle, cx);
+                    panel.start_number_edit(field, cx);
+                    cx.notify();
+                });
+            })
+            .on_step(move |up, shift, window, app| {
+                let mult = if shift { 10 } else { 1 };
+                step_entity.update(app, |panel, cx| {
+                    window.focus(&panel.focus_handle, cx);
+                    panel.commit_number_edit(cx);
+                    panel.step_number(field, if up { mult } else { -mult }, cx);
+                    panel.start_number_edit(field, cx);
+                });
+            })
+            .on_wheel(move |raw, shift, window, app| {
+                let mut handled = false;
+                wheel_entity.update(app, |panel, cx| {
+                    if panel.active_field != ActiveField::Number(field)
+                        || !panel.focus_handle.is_focused(window)
+                        || !window.is_window_active()
+                        || raw.abs() < 0.05
+                    {
+                        return;
+                    }
+                    handled = true;
+                    let mult = if shift { 10 } else { 1 };
+                    panel.commit_number_edit(cx);
+                    if raw > 0.0 && !at_max {
+                        panel.step_number(field, mult, cx);
+                    } else if raw < 0.0 && !at_min {
+                        panel.step_number(field, -mult, cx);
+                    }
+                    panel.start_number_edit(field, cx);
+                });
+                handled
+            })
     }
 
     pub(crate) fn step_number(&mut self, field: NumberField, delta: i32, cx: &mut Context<Self>) {
@@ -372,14 +188,13 @@ impl Panel {
             term_ui::visible_selection(field_focused, panel_focus.window_active, raw_selection),
             self.caret_paintable(ActiveField::Editor, panel_focus, full_selection)
                 && is_cursor_line,
-            to_hsla(ui.ink),
-            to_hsla(ui.caret),
-            to_hsla(ui.control_focus),
+            term_ui::FormTextColors::from_ui(ui),
         )
     }
 
     fn render_scrollbar(&self, ui: &UiTokens, cx: &mut Context<Self>) -> AnyElement {
-        term_ui::create_panel_scrollbar(&self.scroll_handle, to_hsla(ui.sb_thumb), cx)
+        term_ui::PanelScrollbar::new(&self.scroll_handle, to_hsla(ui.sb_thumb), cx.entity().downgrade())
+            .into_any_element()
     }
 
     /// Build the in-window target dropdown menu for the app's popover layer.
@@ -400,34 +215,25 @@ impl Panel {
             .into_iter()
             .enumerate()
             .map(|(i, mode)| {
-                create_select_option(("pop-st-mode", i), ui, self.state.target_mode == mode)
+                select_option(("pop-st-mode", i), ui, self.state.target_mode == mode)
                     .on_click(cx.listener(move |panel, _, _, cx| {
                         panel.state.target_mode = mode;
                         panel.host.close_popovers(&mut *cx);
                         cx.notify();
                     }))
-                    .child(create_select_value(i18n(mode.label())))
+                    .child(select_value(i18n(mode.label())))
                     .into_any_element()
             })
             .collect();
-        create_positioned_select_menu("popover-sender-target", ui, left, top, width, actual_h)
+        SelectMenu::positioned("popover-sender-target", ui, left, top, width, actual_h)
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(create_select_scroll_area(
+            .scroll_rows(
                 "sender-select-list",
                 rows,
                 &self.state.select_scroll,
-                ui,
                 menu_h > actual_h + 0.5,
-            ))
-            .with_animation(
-                ("pop-st-anim", anim_seq),
-                gpui::Animation::new(Duration::from_millis(135))
-                    .with_easing(|t| 1.0 - (1.0 - t).powi(4)),
-                move |el, delta| {
-                    el.opacity(0.18 + 0.82 * delta)
-                        .top(px(top + slide_dir * (1.0 - delta)))
-                },
             )
+            .slide_animation(("pop-st-anim", anim_seq), slide_dir, top)
             .into_any_element()
     }
 
@@ -495,7 +301,7 @@ impl Render for Panel {
                 window.focus(&panel.focus_handle, cx);
             }))
             .on_key_down(cx.listener(|panel, ev, window, cx| {
-                panel.on_key_down(ev, window, cx);
+                term_ui::event::TextFieldHost::on_text_key_down(panel, ev, window, cx);
             }))
             .flex_1()
             .w_full()
@@ -523,17 +329,7 @@ impl Render for Panel {
                             .items_center()
                             .gap(px(2.0))
                             .child(
-                                create_icon_button(
-                                    "sender-play",
-                                    IconName::Play,
-                                    15.0,
-                                    26.0,
-                                    24.0,
-                                    to_hsla(ui.sender_play),
-                                    to_hsla(ui.hover),
-                                    i18n("Send now (Ctrl+Enter)"),
-                                    ui,
-                                )
+                                Button::new("sender-play", gpui::transparent_black(), to_hsla(ui.sender_play), to_hsla(ui.hover), to_hsla(ui.hover)).w(px(26.0)).h(px(24.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Send now (Ctrl+Enter)"), ui).leading_icon(IconName::Play, 15.0, to_hsla(ui.sender_play))
                                 .on_click(cx.listener(
                                     |panel, _, _, cx| {
                                         panel.dispatch(cx);
@@ -541,23 +337,13 @@ impl Render for Panel {
                                 )),
                             )
                             .child(if self.state.is_running {
-                                create_icon_button(
-                                    "sender-stop",
-                                    IconName::Stop,
-                                    14.0,
-                                    26.0,
-                                    24.0,
-                                    to_hsla(ui.sender_stop),
-                                    to_hsla(ui.hover),
-                                    i18n("Stop sending"),
-                                    ui,
-                                )
+                                Button::new("sender-stop", gpui::transparent_black(), to_hsla(ui.sender_stop), to_hsla(ui.hover), to_hsla(ui.hover)).w(px(26.0)).h(px(24.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Stop sending"), ui).leading_icon(IconName::Stop, 14.0, to_hsla(ui.sender_stop))
                                 .on_click(cx.listener(|panel, _, _, cx| {
                                     panel.stop_run(cx);
                                 }))
                                 .into_any_element()
                             } else {
-                                with_metro_tooltip(
+                                with_tooltip(
                                     div()
                                         .id("sender-stop-idle")
                                         .w(px(26.0))
@@ -593,26 +379,32 @@ impl Render for Panel {
                                     .line_height(px(24.0))
                                     .child(i18n("By:")),
                             )
-                            .child(with_metro_tooltip(
-                                create_radio("sender-gran-line", is_line, i18n("Line"), ui)
+                            .child(
+                                Radio::new("sender-gran-line", is_line, i18n("Line"), ui)
                                     .on_click(cx.listener(|panel, _, _, cx| {
                                         panel.commit_number_edit(cx);
+                                        let old = panel.state.granularity;
+                                        if old != SendGranularity::Line {
+                                            panel.record_value_change(crate::SenderValueField::Granularity, crate::SenderUndo::Granularity(old));
+                                        }
                                         panel.state.granularity = SendGranularity::Line;
                                         cx.notify();
-                                    })),
-                                i18n("Send by line (append Enter)"),
-                                ui,
-                            ))
-                            .child(with_metro_tooltip(
-                                create_radio("sender-gran-char", !is_line, i18n("Char"), ui)
+                                    }))
+                                    .tooltip(i18n("Send by line (append Enter)"), ui),
+                            )
+                            .child(
+                                Radio::new("sender-gran-char", !is_line, i18n("Char"), ui)
                                     .on_click(cx.listener(|panel, _, _, cx| {
                                         panel.commit_number_edit(cx);
+                                        let old = panel.state.granularity;
+                                        if old != SendGranularity::Char {
+                                            panel.record_value_change(crate::SenderValueField::Granularity, crate::SenderUndo::Granularity(old));
+                                        }
                                         panel.state.granularity = SendGranularity::Char;
                                         cx.notify();
-                                    })),
-                                i18n("Send character by character"),
-                                ui,
-                            )),
+                                    }))
+                                    .tooltip(i18n("Send character by character"), ui),
+                            ),
                     )
                     .child(
                         div()
@@ -698,7 +490,7 @@ impl Render for Panel {
                                         .size_full(),
                                     )
                                     .child(
-                                        create_select_trigger(
+                                        select_trigger_shell(
                                             "sender-target-select",
                                             ui,
                                             target_open,
@@ -722,7 +514,7 @@ impl Render for Panel {
                                                 .child(i18n(self.state.target_mode.label())),
                                         )
                                         .child(
-                                            create_select_indicator(
+                                            select_indicator(
                                                 if target_open {
                                                     IconName::ChevronUp
                                                 } else {
@@ -764,7 +556,7 @@ impl Render for Panel {
                                     ))
                                     .relative()
                                     .when(is_editor_focused, |el| {
-                                        el.child(create_ime_anchor(
+                                        el.child(ImeAnchor::new(
                                             cx.entity(),
                                             self.focus_handle.clone(),
                                         ))
@@ -783,8 +575,8 @@ impl Render for Panel {
                                         panel.commit_number_edit(cx);
                                         panel.active_field = ActiveField::Editor;
                                         panel.state.cursor = panel.state.buffer.len();
-                                        panel.edit_anchor = panel.state.cursor;
-                                        panel.ime_marked = None;
+                                        panel.editor_field.set_anchor(panel.state.cursor);
+                                        panel.editor_field.clear_marked();
                                         panel.reset_caret();
                                         cx.notify();
                                     }))
@@ -832,7 +624,7 @@ impl Render for Panel {
                                             let drag_entity = entity.clone();
                                             let up_entity = entity.clone();
                                             let focus_down = self.focus_handle.clone();
-                                            let hitbox = create_scrolling_text_hitbox(
+                                            let hitbox = ScrollingTextHitbox::new(
                                                 SharedString::from(format!(
                                                     "sender-line-{line_start}"
                                                 )),
@@ -840,29 +632,29 @@ impl Render for Panel {
                                                 content,
                                                 false,
                                                 TextViewport::default(),
-                                                None,
-                                                move |pos, ev, window, app| {
+                                                None)
+                                                .on_down(move |pos, ev, window, app| {
                                                     window.focus(&focus_down, app);
                                                     down_entity.update(app, |panel, cx| {
                                                         panel.commit_number_edit(cx);
                                                         panel.active_field = ActiveField::Editor;
                                                         let cursor = line_start + pos;
                                                         if !ev.modifiers.shift {
-                                                            panel.edit_anchor = cursor;
+                                                            panel.editor_field.set_anchor(cursor);
                                                         }
                                                         panel.state.cursor = cursor;
                                                         if ev.click_count >= 2 {
-                                                            panel.edit_anchor = 0;
+                                                            panel.editor_field.set_anchor(0);
                                                             panel.state.cursor =
                                                                 panel.state.buffer.len();
                                                         }
-                                                        panel.ime_marked = None;
+                                                        panel.editor_field.clear_marked();
                                                         panel.edit_dragging = ev.click_count < 2;
                                                         panel.reset_caret();
                                                         cx.notify();
                                                     });
-                                                },
-                                                move |pos, app| {
+                                                })
+                                                .on_drag(move |pos, app| {
                                                     drag_entity.update(app, |panel, cx| {
                                                         if panel.edit_dragging
                                                             && panel.active_field
@@ -873,12 +665,12 @@ impl Render for Panel {
                                                             cx.notify();
                                                         }
                                                     });
-                                                },
-                                                move |app| {
+                                                })
+                                                .on_up(move |app| {
                                                     up_entity.update(app, |panel, _| {
                                                         panel.edit_dragging = false;
                                                     });
-                                                },
+                                                }
                                             );
                                             div()
                                                 .w_full()
@@ -974,7 +766,7 @@ impl Render for Panel {
                                 .children(tabs.into_iter().enumerate().map(|(i, tab)| {
                                     let tid = tab.id.clone();
                                     let checked = self.state.selected_tab_ids.contains(&tid);
-                                    create_checkbox(("sender-pick-tab", i), checked, "", ui)
+                                    Checkbox::new(("sender-pick-tab", i), checked, "", ui)
                                         .px(px(10.0))
                                         .h(px(24.0))
                                         .child(
@@ -984,6 +776,11 @@ impl Render for Panel {
                                                 .child(tab.title),
                                         )
                                         .on_click(cx.listener(move |panel, _, _, cx| {
+                                            let was_present = panel.state.selected_tab_ids.contains(&tid);
+                                            panel.record_value_change(
+                                                crate::SenderValueField::PickTab(tid.clone()),
+                                                crate::SenderUndo::Membership { tab: tid.clone(), was_present },
+                                            );
                                             if let Some(pos) = panel
                                                 .state
                                                 .selected_tab_ids

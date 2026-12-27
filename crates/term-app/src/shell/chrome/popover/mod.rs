@@ -15,8 +15,8 @@ fn positioned_menu_panel(
     x: f32,
     y: f32,
     width: f32,
-) -> gpui::Stateful<gpui::Div> {
-    term_ui::create_positioned_menu_panel(id, ui, x, y, width)
+) -> term_ui::MenuPanel {
+    term_ui::MenuPanel::positioned(id, ui, x, y, width)
 }
 
 /// Row of the workspace window menu; callers add padding and the click handler.
@@ -25,8 +25,8 @@ pub(in crate::shell) fn window_menu_row(
     idx: usize,
     (label, action, enabled, icon): WindowMenuItem,
     ui: &UiTokens,
-) -> gpui::Stateful<gpui::Div> {
-    create_menu_row((id, action), gpui::transparent_black())
+) -> MenuRow {
+    MenuRow::new((id, action), gpui::transparent_black())
         .gap(px(8.0))
         .text_size(term_ui::ui_text_size(11.5))
         .text_color(to_hsla(if enabled { ui.ink } else { ui.muted }))
@@ -58,8 +58,8 @@ pub(in crate::shell) fn pane_split_row(
     id: &'static str,
     can_split: bool,
     ui: &UiTokens,
-) -> gpui::Stateful<gpui::Div> {
-    create_menu_row(id, gpui::transparent_black())
+) -> MenuRow {
+    MenuRow::new(id, gpui::transparent_black())
         .gap(px(8.0))
         .text_size(term_ui::ui_text_size(11.5))
         .text_color(to_hsla(if can_split { ui.ink } else { ui.faint }))
@@ -245,7 +245,7 @@ impl Workbench {
             FloatingPopover::SenderTarget => (
                 self.sender_panel.read(&*cx).target_bounds(),
                 None,
-                create_select_menu_height_at_scale(
+                select_menu_height_at_scale(
                     term_sender::SenderTargetMode::ALL.len(),
                     window.scale_factor(),
                 ),
@@ -254,7 +254,7 @@ impl Workbench {
             FloatingPopover::MonitorInterval => (
                 self.monitor_panel.read(&*cx).interval_bounds(),
                 None,
-                create_select_menu_height_at_scale(3, window.scale_factor()),
+                select_menu_height_at_scale(3, window.scale_factor()),
                 METRO_SELECT_GAP,
             ),
             FloatingPopover::MonitorProcessContext => {
@@ -432,14 +432,28 @@ impl Workbench {
         );
         let mut height = px(height);
         let mut width = width.unwrap_or(anchor.size.width);
-        let mut origin = native_popup_origin(window.bounds().origin, anchor, gap, at_point);
+        // In fullscreen the window fills its display, so the display origin is
+        // authoritative screen space. Window-local anchors converted through a
+        // stale window origin (e.g. X11 pre-fix bounds, or a windowed rect left
+        // over from before the fullscreen transition) would shift every native
+        // popup by that leftover offset.
+        let parent_origin = window_screen_origin(window, cx);
+        let mut origin = native_popup_origin(parent_origin, anchor, gap, at_point);
         if kind == FloatingPopover::TerminalTextContext
             && let Some(display) = window.display(cx)
         {
             // Keep the full menu surface (including its shadow) inside the
             // usable work area so system panels never cover menu actions; on
             // short displays the panel scrolls instead of hiding lower actions.
-            let screen = display.visible_bounds();
+            // Fullscreen windows cover the whole display (system panels are
+            // auto-hidden), so clamp against the full display bounds there:
+            // the work area would otherwise pull popups away from edges the
+            // user can actually see and click.
+            let screen = if window.is_fullscreen() {
+                display.bounds()
+            } else {
+                display.visible_bounds()
+            };
             let inset = px(term_ui::METRO_COMPACT_SHADOW_INSET);
             width = width.min((screen.size.width - inset * 2.0).max(px(1.0)));
             height = height.min((screen.size.height - inset * 2.0).max(px(1.0)));
@@ -449,7 +463,7 @@ impl Workbench {
             let bottom = (screen.origin.y + screen.size.height - inset - height).max(top);
             origin.x = origin.x.clamp(left, right);
             origin.y = origin.y.clamp(top, bottom);
-            anchor.origin = origin - window.bounds().origin;
+            anchor.origin = origin - parent_origin;
         }
         if align_right {
             origin.x += anchor.size.width - width;
@@ -458,11 +472,17 @@ impl Workbench {
         if matches!(
             kind,
             FloatingPopover::SenderTarget | FloatingPopover::MonitorInterval
-        ) && let Some(screen) = window.display(cx).map(|display| display.visible_bounds())
+        ) && let Some(screen) = window.display(cx).map(|display| {
+            if window.is_fullscreen() {
+                display.bounds()
+            } else {
+                display.visible_bounds()
+            }
+        })
         {
-            let (_, _, top, actual, below) = create_select_popup_rect_fit(
+            let (_, _, top, actual, below) = select_popup_rect_fit(
                 f32::from(origin.x - screen.origin.x),
-                f32::from(window.bounds().origin.y + anchor.origin.y - screen.origin.y),
+                f32::from(parent_origin.y + anchor.origin.y - screen.origin.y),
                 f32::from(width),
                 f32::from(anchor.size.height),
                 f32::from(height),

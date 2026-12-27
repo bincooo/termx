@@ -21,7 +21,6 @@ impl Workbench {
         }
         if self.active_input == ActiveTextInput::NewSessionPassword {
             self.active_input = ActiveTextInput::None;
-            self.edit_field = ActiveTextInput::None;
         }
     }
 
@@ -275,11 +274,11 @@ impl Workbench {
             return;
         }
         self.draft_state.editing_jump_index = Some(index);
-        self.draft_state.jump_user = hop.username;
-        self.draft_state.jump_host = hop.host;
-        self.draft_state.jump_port = hop.port.to_string();
+        self.draft_state.jump_user.set_text(hop.username);
+        self.draft_state.jump_host.set_text(hop.host);
+        self.draft_state.jump_port.set_text(hop.port.to_string());
         self.draft_state.jump_auth = hop.auth;
-        self.draft_state.jump_identity_file = hop.identity_file.unwrap_or_default();
+        self.draft_state.jump_identity_file.set_text(hop.identity_file.unwrap_or_default());
         self.draft_state.jump_remember_password = hop.remember_password;
         self.draft_state.jump_password.zeroize();
     }
@@ -312,20 +311,20 @@ impl Workbench {
         self.proxy_state.global_proxy_save_seq =
             self.proxy_state.global_proxy_save_seq.wrapping_add(1);
         self.proxy_state.global_proxy_saving = false;
-        self.draft_state.draft_session_name = i18n("New session").to_owned();
+        self.draft_state.draft_session_name.set_text(i18n("New session").to_owned());
         self.draft_state.draft_session_host.clear();
         self.draft_state.draft_session_term.clear();
-        self.draft_state.draft_session_user = std::env::var("USER").unwrap_or_default();
+        self.draft_state.draft_session_user.set_text(std::env::var("USER").unwrap_or_default());
         self.draft_state.draft_ssh_jumps.clear();
         self.draft_state.draft_jump_passwords.clear();
         self.draft_state.draft_identity_file.clear();
         self.draft_state.draft_ssh_password.zeroize();
         self.draft_state.draft_ssh_remember_password = false;
-        self.draft_state.jump_user = std::env::var("USER").unwrap_or_default();
+        self.draft_state.jump_user.set_text(std::env::var("USER").unwrap_or_default());
         self.draft_state.jump_host.clear();
         self.draft_state.jump_port = "22".into();
         self.draft_state.jump_password.zeroize();
-        self.draft_state.draft_default_shell = self.default_shell.clone();
+        self.draft_state.draft_default_shell.set_text(self.default_shell.clone());
         self.draft_state.draft_default_ssh_port = self.default_ssh_port;
         self.draft_state.draft_session_port = self.default_ssh_port;
         self.draft_state.draft_local_echo = false;
@@ -363,7 +362,7 @@ impl Workbench {
         self.draft_state.editing_profile_id = None;
         self.draft_state.editing_defaults = false;
         self.populate_session_draft(&profile);
-        self.draft_state.draft_session_name = format!("{} {}", profile.name, i18n("Copy"));
+        self.draft_state.draft_session_name.set_text(format!("{} {}", profile.name, i18n("Copy")));
         self.draft_state.saving_as_profile = Some(profile);
         self.status_message.clear();
         self.open_modal_window(ActiveModal::NewSession, cx);
@@ -385,6 +384,57 @@ impl Workbench {
             return;
         }
         self.open_modal_window(ActiveModal::JumpHost, cx);
+    }
+
+    /// Persist passwords typed in the form on save-only paths (edit /
+    /// save-as) to the OS credential store, keyed by the trusted host-key
+    /// fingerprint when one is known (else the empty-fingerprint fallback
+    /// slot that connection-time reads also try). Best-effort, background.
+    fn store_typed_passwords(
+        &mut self,
+        profile: &ConnectionProfile,
+        password: Option<Zeroizing<String>>,
+        jumps: Vec<term_core::SshJumpPassword>,
+        cx: &mut Context<Self>,
+    ) {
+        if password.is_none() && jumps.is_empty() {
+            return;
+        }
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let trust = home.join(term_core::PERSISTENCE_DIR_NAME).join("ssh");
+        let mut jobs: Vec<(String, u16, String, Zeroizing<String>)> = Vec::new();
+        if let Some(password) = password {
+            jobs.push((
+                profile.host.clone(),
+                profile.port,
+                profile.username.clone(),
+                password,
+            ));
+        }
+        for jump in jumps {
+            jobs.push((jump.host, jump.port, jump.username, jump.password));
+        }
+        cx.background_executor()
+            .spawn(async move {
+                let store = term_core::known_hosts::KnownHosts::new(trust);
+                for (host, port, username, password) in &jobs {
+                    let fingerprint = store
+                        .fingerprint_for(host, *port)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let _ = term_core::save_stored_ssh_password(
+                        host,
+                        *port,
+                        username,
+                        &fingerprint,
+                        password,
+                    );
+                }
+            })
+            .detach();
     }
 
     pub(in crate::shell) fn submit_new_session_draft(&mut self, cx: &mut Context<Self>) {
@@ -539,16 +589,21 @@ impl Workbench {
                 None
             },
             ssh_jumps,
-            ssh_remember_password: self.draft_state.draft_ssh_remember_password
-                && self.draft_state.draft_ssh_auth == SshAuthPreference::Password
+            // Typing a password in the form counts as setting it on the
+            // config: a successful login stores it in the keyring (never in
+            // the profile), so later opens authenticate without a prompt.
+            ssh_remember_password: (self.draft_state.draft_ssh_remember_password
+                || !self.draft_state.draft_ssh_password.is_empty())
                 && self.draft_state.draft_transport == TransportKind::Ssh,
             serial: self.draft_state.draft_serial.clone(),
         };
-        // The draft password is consumed only for a new, immediately connecting
-        // SSH session; a Save-As copy or an edit never carries it forward.
-        let initial_password = if self.draft_state.draft_transport == TransportKind::Ssh
+        // A password typed in the form counts as set on the config. It is
+        // never serialized into the profile: a new session that connects
+        // immediately answers its first prompt with it, and a save-only
+        // path (edit / save-as) stores it in the keyring instead of
+        // dropping it when the dialog closes.
+        let typed_password = if self.draft_state.draft_transport == TransportKind::Ssh
             && self.draft_state.draft_ssh_auth == SshAuthPreference::Password
-            && self.draft_state.saving_as_profile.is_none()
             && !self.draft_state.draft_ssh_password.is_empty()
         {
             Some(Zeroizing::new(
@@ -557,8 +612,17 @@ impl Workbench {
         } else {
             None
         };
-        // Ephemeral hop passwords follow the same rule: used only for a new
-        // session that connects immediately, then dropped.
+        let initial_password = if self.draft_state.saving_as_profile.is_none() {
+            typed_password.clone()
+        } else {
+            None
+        };
+        // Hop passwords follow the same rule as the main password.
+        let typed_jump_passwords = if self.draft_state.draft_transport == TransportKind::Ssh {
+            self.draft_state.draft_jump_passwords.clone()
+        } else {
+            Vec::new()
+        };
         let jump_passwords = if self.draft_state.draft_transport == TransportKind::Ssh
             && self.draft_state.saving_as_profile.is_none()
         {
@@ -568,6 +632,16 @@ impl Workbench {
             Vec::new()
         };
         self.draft_state.draft_ssh_password.zeroize();
+        // Save-only paths (editing an existing config, save-as copy) never
+        // connect now, so persist the typed passwords to the keyring here.
+        if editing.is_some() || self.draft_state.saving_as_profile.is_some() {
+            self.store_typed_passwords(
+                &profile,
+                typed_password,
+                typed_jump_passwords,
+                cx,
+            );
+        }
 
         // Opt-in per-session proxy password storage. When the checkbox is on and a
         // password was typed, persist it in the OS credential store first; only then

@@ -5,7 +5,7 @@ use gpui::{Bounds, Pixels};
 use serde_json::{Map, Value};
 use std::cell::Cell;
 use std::rc::Rc;
-use term_panel_api::{PANEL_STATE_WORKSPACE, PanelState};
+use term_core::panel_api::{PANEL_STATE_WORKSPACE, PanelState};
 use term_ui::SelectScrollState;
 
 /// Sender panel state. Owned by the Sender `Panel` entity; the domain handle

@@ -24,10 +24,9 @@ pub use term_core::monitor::RemoteProcessAction;
 pub use view_widgets::context_menu_rows;
 
 use gpui::{App, Context, FocusHandle, Focusable, ScrollHandle, Window};
-use std::ops::Range;
 use std::rc::Rc;
 use term_core::SharedSshLease;
-use term_panel_api::PanelState;
+use term_core::panel_api::PanelState;
 use term_theme::MetroTheme;
 
 /// Fixed slot after each process column label so a sort chevron appearing or
@@ -102,31 +101,32 @@ pub struct Panel {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) scroll_handle: ScrollHandle,
     pub(crate) search_focused: bool,
-    pub(crate) edit_anchor: usize,
-    pub(crate) edit_cursor: usize,
-    pub(crate) ime_marked: Option<Range<usize>>,
     pub(crate) edit_dragging: bool,
     /// Shared caret blink phase, advanced by the single global 530ms tick.
     pub(crate) caret_blink: term_ui::CaretBlink,
     pub(crate) text_viewport: std::cell::RefCell<term_ui::TextViewport>,
+    /// Registrar routing this panel's native events (key dispatch).
+    pub(crate) events: term_ui::event::EventRegistrar,
 }
 
 impl Panel {
     #[must_use]
     pub fn new(host: Rc<dyn Host>, cx: &mut Context<Self>) -> Self {
-        Self {
+        let panel = Self {
             state: State::new(),
             host,
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
             search_focused: false,
-            edit_anchor: 0,
-            edit_cursor: 0,
-            ime_marked: None,
             edit_dragging: false,
             caret_blink: term_ui::CaretBlink::new(),
             text_viewport: std::cell::RefCell::new(term_ui::TextViewport::default()),
-        }
+            events: term_ui::event::EventRegistrar::new(),
+        };
+        panel.events.register_for::<Self, gpui::KeyDownEvent, _>(|panel, event, window, cx| {
+            term_ui::event::TextFieldHost::dispatch_text_key(panel, event, window, cx)
+        });
+        panel
     }
 
     #[must_use]
@@ -192,9 +192,8 @@ impl Panel {
     pub fn restore(&mut self, state: &PanelState) {
         self.state.restore(state);
         self.search_focused = false;
-        self.edit_anchor = 0;
-        self.edit_cursor = 0;
-        self.ime_marked = None;
+        self.state.query.set_selection(0, 0);
+        self.state.query.clear_marked();
         self.reset_caret();
     }
 
@@ -214,16 +213,11 @@ impl Panel {
     /// is active, so an idle panel never toggles. Called from the single
     /// 530ms tick in the application shell, never from a private timer.
     pub fn tick_caret(&mut self, cx: &mut Context<Self>) {
-        if self.search_focused {
-            self.caret_blink.tick();
-            cx.notify();
-        }
+        self.caret_blink.tick_notify(self.search_focused, cx);
     }
 
-    /// Whether the search caret should be painted: search field focused, active
-    /// window, collapsed selection and a visible blink phase. Render-time
-    /// focus facts are the source of truth, so a stale `search_focused` flag
-    /// can never keep a caret on screen.
+    /// Whether the search caret should be painted (see
+    /// [`term_ui::CaretBlink::paintable`]).
     #[doc(hidden)]
     #[must_use]
     pub fn caret_paintable(
@@ -231,7 +225,7 @@ impl Panel {
         focus: term_ui::CaretFocus,
         selection: Option<(usize, usize)>,
     ) -> bool {
-        focus.caret_paintable(self.search_focused, selection, self.caret_blink.visible())
+        self.caret_blink.paintable(focus, self.search_focused, selection)
     }
 
     /// Drop stale search focus after the panel loses focus. Query text and
@@ -249,9 +243,8 @@ impl Panel {
     pub fn activate_search(&mut self, cx: &mut Context<Self>) {
         self.state.search_open = true;
         self.search_focused = true;
-        self.edit_cursor = self.state.query.len();
-        self.edit_anchor = self.edit_cursor;
-        self.ime_marked = None;
+        self.state.query.move_to_end();
+        self.state.query.clear_marked();
         self.reset_caret();
         cx.notify();
     }

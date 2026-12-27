@@ -133,7 +133,7 @@ impl PanelRegistry {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::shell) fn builtins(
         explorer: Entity<term_explorer::Panel>,
-        files: Entity<term_files::Panel>,
+        files: Entity<term_filer::Panel>,
         sender: Entity<term_sender::Panel>,
         session: Entity<term_session::Panel>,
         monitor: Entity<term_monitor::Panel>,

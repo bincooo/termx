@@ -9,7 +9,7 @@
 # counts as running while its signature or one of its own on-screen rules matches; three seconds
 # without either (or the end of a full-screen agent's alternate screen) and it is gone.
 #
-# Override: ~/.metroterm/agents/identify.toml (same format).
+# Override: ~/.termx.d/agents/identify.toml (same format).
 
 # Claude Code: the prompt box (❯ between two horizontal rules) with Claude's footer hints.
 [[signatures]]

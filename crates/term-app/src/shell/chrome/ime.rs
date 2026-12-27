@@ -3,13 +3,15 @@
 use super::*;
 use gpui::{EntityInputHandler, UTF16Selection};
 use std::ops::Range;
-use term_ui::{
-    byte_to_utf16, clamped_caret_bounds, commit_ime_edit, estimated_text_width,
-    ime_replacement_range, utf16_range, utf16_to_byte,
-};
+use term_ui::{byte_to_utf16, clamped_caret_bounds, commit_ime_edit, estimated_text_width, ime_replacement_range, utf16_range, utf16_to_byte};
 use zeroize::Zeroize as _;
 
-pub(in crate::shell) use term_ui::create_ime_anchor as anchor;
+pub(in crate::shell) fn anchor<V: EntityInputHandler>(
+    view: gpui::Entity<V>,
+    focus: gpui::FocusHandle,
+) -> term_ui::ImeAnchor<V> {
+    term_ui::ImeAnchor::new(view, focus)
+}
 
 impl ActiveTextInput {
     /// Session and proxy credentials: held in `Zeroizing` buffers, wiped before
@@ -51,29 +53,29 @@ impl ActiveTextInput {
 macro_rules! ime_text_match {
     ($this:ident, $field:ident, $($ref:tt)*) => {
         match $field {
-            ActiveTextInput::PaletteSearch => Some($($ref)* $this.palette_query),
-            ActiveTextInput::NewSessionName => Some($($ref)* $this.draft_state.draft_session_name),
-            ActiveTextInput::SnippetTitle => Some($($ref)* $this.snippet_draft_title),
-            ActiveTextInput::SnippetCommand => Some($($ref)* $this.snippet_draft_command),
-            ActiveTextInput::NewSessionHost => Some($($ref)* $this.draft_state.draft_session_host),
-            ActiveTextInput::NewSessionTerm => Some($($ref)* $this.draft_state.draft_session_term),
-            ActiveTextInput::NewSessionUser => Some($($ref)* $this.draft_state.draft_session_user),
-            ActiveTextInput::NewSessionIdentityFile => Some($($ref)* $this.draft_state.draft_identity_file),
-            ActiveTextInput::NewSessionDefaultShell => Some($($ref)* $this.draft_state.draft_default_shell),
-            ActiveTextInput::NewSessionProxyHost => Some($($ref)* $this.proxy_state.draft_proxy_host),
-            ActiveTextInput::NewSessionProxyUser => Some($($ref)* $this.proxy_state.draft_proxy_username),
+            ActiveTextInput::PaletteSearch => Some($($ref)* *$this.palette_query),
+            ActiveTextInput::NewSessionName => Some($($ref)* *$this.draft_state.draft_session_name),
+            ActiveTextInput::SnippetTitle => Some($($ref)* *$this.snippet_draft_title),
+            ActiveTextInput::SnippetCommand => Some($($ref)* *$this.snippet_draft_command),
+            ActiveTextInput::NewSessionHost => Some($($ref)* *$this.draft_state.draft_session_host),
+            ActiveTextInput::NewSessionTerm => Some($($ref)* *$this.draft_state.draft_session_term),
+            ActiveTextInput::NewSessionUser => Some($($ref)* *$this.draft_state.draft_session_user),
+            ActiveTextInput::NewSessionIdentityFile => Some($($ref)* *$this.draft_state.draft_identity_file),
+            ActiveTextInput::NewSessionDefaultShell => Some($($ref)* *$this.draft_state.draft_default_shell),
+            ActiveTextInput::NewSessionProxyHost => Some($($ref)* *$this.proxy_state.draft_proxy_host),
+            ActiveTextInput::NewSessionProxyUser => Some($($ref)* *$this.proxy_state.draft_proxy_username),
             ActiveTextInput::NewSessionPassword => Some($($ref)* *$this.draft_state.draft_ssh_password),
-            ActiveTextInput::JumpHostHost => Some($($ref)* $this.draft_state.jump_host),
-            ActiveTextInput::JumpHostUser => Some($($ref)* $this.draft_state.jump_user),
-            ActiveTextInput::JumpHostPort => Some($($ref)* $this.draft_state.jump_port),
+            ActiveTextInput::JumpHostHost => Some($($ref)* *$this.draft_state.jump_host),
+            ActiveTextInput::JumpHostUser => Some($($ref)* *$this.draft_state.jump_user),
+            ActiveTextInput::JumpHostPort => Some($($ref)* *$this.draft_state.jump_port),
             ActiveTextInput::JumpHostPassword => Some($($ref)* *$this.draft_state.jump_password),
-            ActiveTextInput::JumpHostIdentityFile => Some($($ref)* $this.draft_state.jump_identity_file),
+            ActiveTextInput::JumpHostIdentityFile => Some($($ref)* *$this.draft_state.jump_identity_file),
             ActiveTextInput::ProxyTestPassword => Some($($ref)* *$this.proxy_state.proxy_test_password),
-            ActiveTextInput::GlobalProxyTestTarget => Some($($ref)* $this.proxy_state.global_proxy_test_target),
-            ActiveTextInput::WindowName => Some($($ref)* $this.window_name_draft),
-            ActiveTextInput::LockPassword => Some($($ref)* $this.lock_state.lock_password),
-            ActiveTextInput::LockConfirm => Some($($ref)* $this.lock_state.lock_confirm),
-            ActiveTextInput::LockCurrent => Some($($ref)* $this.lock_state.lock_current),
+            ActiveTextInput::GlobalProxyTestTarget => Some($($ref)* *$this.proxy_state.global_proxy_test_target),
+            ActiveTextInput::WindowName => Some($($ref)* *$this.window_name_draft),
+            ActiveTextInput::LockPassword => Some($($ref)* *$this.lock_state.lock_password),
+            ActiveTextInput::LockConfirm => Some($($ref)* *$this.lock_state.lock_confirm),
+            ActiveTextInput::LockCurrent => Some($($ref)* *$this.lock_state.lock_current),
             ActiveTextInput::SshPassword => Some($($ref)* *$this.ssh_password),
             ActiveTextInput::LogPath => Some($($ref)* $this.log_draft.path),
             _ => None,
@@ -181,11 +183,8 @@ impl Workbench {
         }
     }
     fn ime_marked_utf16(&self, cx: &App) -> Option<Range<usize>> {
-        if self.ime_field != self.active_input {
-            return None;
-        }
         let text = self.ime_text(cx)?;
-        let r = self.ime_marked.as_ref()?;
+        let r = self.field_marked(self.active_input)?;
         Some(byte_to_utf16(&text, r.start)..byte_to_utf16(&text, r.end))
     }
     fn ime_replace(
@@ -200,9 +199,7 @@ impl Workbench {
             return;
         };
         let field = self.active_input;
-        let marked_range = (self.ime_field == field)
-            .then(|| self.ime_marked.clone())
-            .flatten();
+        let marked_range = self.field_marked(field);
         let replace = ime_replacement_range(
             &current,
             range,
@@ -213,17 +210,20 @@ impl Workbench {
         if !field.accepts_edit(current.len(), replace.end - replace.start, clean) {
             return;
         }
-        let mut updated = current;
+        let mut updated = current.clone();
         let Some(edit) = commit_ime_edit(&mut updated, replace, clean, marked, new_selection)
         else {
             return;
         };
+        let _ = self.with_text_field_mut(field, |inst| {
+            inst.record_ime_edit(&current, marked);
+        });
         self.ime_set_text(cx, updated);
-        self.edit_field = field;
-        self.edit_cursor = edit.cursor;
-        self.edit_anchor = edit.anchor;
-        self.ime_field = field;
-        self.ime_marked = edit.marked;
+        let _ = self.with_text_field_mut(field, |inst| {
+            inst.set_anchor(edit.anchor);
+            inst.set_cursor(edit.cursor);
+            inst.set_marked(edit.marked.clone());
+        });
         self.reset_caret();
         cx.notify();
     }
@@ -263,7 +263,7 @@ impl EntityInputHandler for Workbench {
         self.ime_marked_utf16(&*cx)
     }
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.ime_marked = None;
+        self.clear_field_marked(self.active_input);
         cx.notify();
     }
     fn replace_text_in_range(

@@ -26,9 +26,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.active_input = field;
-        self.ime_marked = None;
         self.reset_caret();
-        self.init_edit_selection(&*cx);
+        self.reset_field_selection(field, &*cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -232,7 +231,6 @@ impl Workbench {
         self.lock_state.lock_current.clear();
         self.lock_state.lock_error.clear();
         self.active_input = ActiveTextInput::None;
-        self.ime_marked = None;
         if let Some(tab) = self.tabs.get(self.active_tab_idx) {
             let focus = tab.primary_view.read(cx).focus_handle.clone();
             window.focus(&focus, cx);
@@ -250,7 +248,6 @@ impl Workbench {
                 .verify(&self.lock_state.lock_password)
         {
             self.lock_state.lock_password.clear();
-            self.edit_field = ActiveTextInput::None;
             self.lock_state.lock_error = "Wrong password".into();
             self.focus_lock_field(ActiveTextInput::LockPassword, window, cx);
             return;
@@ -274,24 +271,23 @@ impl Workbench {
         self.status_message = "Unlocked".into();
     }
     fn lock_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let name = ev.keystroke.key.to_ascii_lowercase();
         if self.dialog_state.native_confirmation_open {
             cx.stop_propagation();
             return;
         }
         if matches!(self.dialog_state.window_dialog, Some(WindowDialog::Exit)) {
-            match name.as_str() {
-                "escape" => self.cancel_window_dialog(window, cx),
-                "enter" | "return" => self.submit_window_dialog(window, cx),
+            match () {
+                _ if term_ui::event::is_escape_key(&ev.keystroke) => self.cancel_window_dialog(window, cx),
+                _ if term_ui::event::is_enter_key(&ev.keystroke) => self.submit_window_dialog(window, cx),
                 _ => {}
             }
             cx.stop_propagation();
             return;
         }
         match self.lock_state.lock_view {
-            Some(LockView::Setup) => match name.as_str() {
-                "escape" => self.close_lock_setup(window, cx),
-                "tab" => {
+            Some(LockView::Setup) => match () {
+                _ if term_ui::event::is_escape_key(&ev.keystroke) => self.close_lock_setup(window, cx),
+                _ if term_ui::event::is_tab_key(&ev.keystroke) => {
                     let next = match self.active_input {
                         ActiveTextInput::LockCurrent => ActiveTextInput::LockPassword,
                         ActiveTextInput::LockPassword => ActiveTextInput::LockConfirm,
@@ -302,7 +298,7 @@ impl Workbench {
                     };
                     self.focus_lock_field(next, window, cx);
                 }
-                "enter" | "return" => match self.active_input {
+                _ if term_ui::event::is_enter_key(&ev.keystroke) => match self.active_input {
                     ActiveTextInput::LockCurrent => {
                         self.focus_lock_field(ActiveTextInput::LockPassword, window, cx)
                     }
@@ -316,8 +312,8 @@ impl Workbench {
                     self.edit_field_key(&ev.keystroke, cx);
                 }
             },
-            Some(LockView::Locked) => match name.as_str() {
-                "enter" | "return" => self.unlock_screen(window, cx),
+            Some(LockView::Locked) => match () {
+                _ if term_ui::event::is_enter_key(&ev.keystroke) => self.unlock_screen(window, cx),
                 _ if self.lock_state.lock_settings.has_password()
                     && !self.lock_state.lock_broken =>
                 {
@@ -339,14 +335,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ui = &self.theme.ui;
-        let value = match field {
-            ActiveTextInput::LockPassword => &self.lock_state.lock_password,
-            ActiveTextInput::LockConfirm => &self.lock_state.lock_confirm,
+        let value: &str = match field {
+            ActiveTextInput::LockPassword => self.lock_state.lock_password.text(),
+            ActiveTextInput::LockConfirm => self.lock_state.lock_confirm.text(),
             ActiveTextInput::SshPassword => &self.ssh_password,
-            _ => &self.lock_state.lock_current,
+            _ => self.lock_state.lock_current.text(),
         };
         let field_focused = self.field_focused(focus, field);
-        let (anchor, cursor) = self.edit_selection(field, value);
         let show_path = field == ActiveTextInput::SshPassword
             && self
                 .ssh_password_prompt
@@ -354,21 +349,6 @@ impl Workbench {
                 .is_some_and(|(_, _, prompt)| {
                     matches!(prompt.kind, SessionAuthPromptKind::PrivateKeyPath)
                 });
-        let to_mask = |i: usize| {
-            if show_path {
-                i
-            } else {
-                masked_offset(value, i)
-            }
-        };
-        let raw_selection = term_ui::selection_range(anchor, cursor);
-        let selection = raw_selection.map(|(lo, hi)| (to_mask(lo), to_mask(hi)));
-        let caret_visible = self.caret_paintable(focus, field, raw_selection);
-        let mask = if show_path {
-            value.to_string()
-        } else {
-            masked_text(value)
-        };
         let index = match field {
             ActiveTextInput::LockCurrent => 0,
             ActiveTextInput::LockPassword => 1,
@@ -402,8 +382,11 @@ impl Workbench {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     this.focus_lock_field(field, window, cx);
                     if ev.click_count >= 2 {
-                        this.edit_anchor = 0;
-                        this.edit_cursor = this.ime_text(&*cx).map_or(0, |text| text.len());
+                        this.set_field_selection(
+                            field,
+                            0,
+                            this.ime_text(&*cx).map_or(0, |text| text.len()),
+                        );
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -412,47 +395,26 @@ impl Workbench {
             .child({
                 // A private-key path prompt is not a secret, so it is shown in clear.
                 let revealed = visible && !show_path;
-                let content = if value.is_empty() && !field_focused {
-                    div().text_color(to_hsla(ui.placeholder)).child(hint)
-                } else if revealed {
-                    render_form_text(
-                        value.to_string(),
-                        cursor,
-                        term_ui::visible_selection(
-                            field_focused,
-                            focus.window_active,
-                            raw_selection,
-                        ),
-                        caret_visible,
-                        to_hsla(ui.ink),
-                        to_hsla(ui.caret),
-                        to_hsla(ui.control_focus),
-                    )
-                } else {
-                    render_form_text(
-                        mask,
-                        to_mask(cursor),
-                        term_ui::visible_selection(field_focused, focus.window_active, selection),
-                        caret_visible,
-                        to_hsla(ui.ink),
-                        to_hsla(ui.caret),
-                        to_hsla(ui.control_focus),
-                    )
-                };
                 let edit = if show_path || revealed {
-                    self.interactive_edit_value(
+                    self.text_field(
+                        focus,
                         field,
                         value.to_string(),
+                        if value.is_empty() && !field_focused {
+                            hint.to_string()
+                        } else {
+                            value.to_string()
+                        },
                         0,
-                        content,
                         cx.entity(),
                         self.focus_handle.clone(),
                     )
                 } else {
-                    self.interactive_masked_value(
+                    self.masked_text_field(
+                        focus,
                         field,
                         value,
-                        content,
+                        hint,
                         cx.entity(),
                         self.focus_handle.clone(),
                     )
@@ -461,8 +423,7 @@ impl Workbench {
             })
             .when(!show_path, |el| {
                 el.child(
-                    create_input_icon_slot()
-                        .id(("lock-field-eye", index))
+                    Button::new(("lock-field-eye", index), gpui::transparent_black(), gpui::transparent_black(), gpui::transparent_black(), gpui::transparent_black()).tab_stop(false).px(px(0.0)).w(px(term_ui::METRO_INPUT_ICON_BOX)).h_full().flex_shrink_0().flex().items_center().justify_end()
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, dcx| {
@@ -471,7 +432,7 @@ impl Workbench {
                             dcx.notify();
                             dcx.stop_propagation();
                         }))
-                        .child(create_icon(
+                        .leading_icon(
                             if visible {
                                 IconName::Eye
                             } else {
@@ -479,7 +440,7 @@ impl Workbench {
                             },
                             14.0,
                             to_hsla(if visible { ui.ink } else { ui.muted }),
-                        )),
+                        ),
                 )
             })
     }
@@ -537,20 +498,19 @@ impl Workbench {
             }))
             .child(match view {
                 LockView::Setup => dialog::modal_card(ui, 480.0)
-                    .child(create_dialog_embedded_titlebar(ui, i18n("Preferences"), i18n(if protected { "Change lock password" } else { "SET LOCK PASSWORD" }),
-                        div()))
-                    .child(create_dialog_padded_content()
-                        .child(create_form_hint(i18n("A password is required to unlock if set. Without one, click to unlock. This is not an operating system lock."), ui))
-                        .when(protected, |el| el.child(create_form_section().child(create_form_label(i18n("CURRENT PASSWORD"), ui)).child(self.lock_password_field("lock-current-password", ActiveTextInput::LockCurrent, i18n("CURRENT PASSWORD"), focus, cx))))
-                        .child(create_form_section().child(create_form_label(i18n("NEW PASSWORD"), ui)).child(self.lock_password_field("lock-new-password", ActiveTextInput::LockPassword, i18n("NEW PASSWORD"), focus, cx)))
-                        .child(create_form_section().child(create_form_label(i18n("CONFIRM PASSWORD"), ui)).child(self.lock_password_field("lock-confirm-password", ActiveTextInput::LockConfirm, i18n("CONFIRM PASSWORD"), focus, cx)))
-                        .child(create_checkbox("lock-skip-prompt", self.lock_state.lock_skip_prompt, i18n("Do not ask again"), ui).on_click(cx.listener(|this, _, _, cx| { this.lock_state.lock_skip_prompt = !this.lock_state.lock_skip_prompt; cx.notify(); })))
-                        .when(!self.lock_state.lock_error.is_empty(), |el| el.child(div().text_size(term_ui::ui_text_size(12.0)).text_color(to_hsla(ui.status_connecting)).child(i18n(&self.lock_state.lock_error).to_owned()))))
-                    .child(create_dialog_footer(ui)
-                        .child(create_dialog_secondary_button("lock-cancel", ui).child(i18n("Cancel")).on_click(cx.listener(|this, _, window, cx| this.close_lock_setup(window, cx))))
-                        .when(!protected, |el| el.child(create_dialog_secondary_button("lock-skip", ui).child(i18n("Skip and lock")).on_click(cx.listener(|this, _, window, cx| this.skip_and_lock(window, cx)))) )
-                        .when(protected, |el| el.child(create_dialog_secondary_button("lock-remove", ui).child(i18n("REMOVE PASSWORD")).on_click(cx.listener(|this, _, window, cx| this.remove_lock_password(window, cx)))) )
-                        .child(create_dialog_primary_button("lock-set", ui).child(i18n("Set and lock")).on_click(cx.listener(|this, _, window, cx| this.setup_and_lock(window, cx)))))
+                    .child(Dialog::embedded(ui, i18n("Preferences"), i18n(if protected { "Change lock password" } else { "SET LOCK PASSWORD" }))
+                        .padded()
+                        .child(FormHint::new(i18n("A password is required to unlock if set. Without one, click to unlock. This is not an operating system lock."), ui))
+                        .when(protected, |el| el.child(FormField::new(ui).label(i18n("CURRENT PASSWORD")).child(self.lock_password_field("lock-current-password", ActiveTextInput::LockCurrent, i18n("CURRENT PASSWORD"), focus, cx))))
+                        .child(FormField::new(ui).label(i18n("NEW PASSWORD")).child(self.lock_password_field("lock-new-password", ActiveTextInput::LockPassword, i18n("NEW PASSWORD"), focus, cx)))
+                        .child(FormField::new(ui).label(i18n("CONFIRM PASSWORD")).child(self.lock_password_field("lock-confirm-password", ActiveTextInput::LockConfirm, i18n("CONFIRM PASSWORD"), focus, cx)))
+                        .child(Checkbox::new("lock-skip-prompt", self.lock_state.lock_skip_prompt, i18n("Do not ask again"), ui).on_click(cx.listener(|this, _, _, cx| { let old = this.lock_state.lock_skip_prompt; this.record_value_change(ValueField::LockSkipPrompt, ValueUndo::Bool(old)); this.lock_state.lock_skip_prompt = !old; cx.notify(); })))
+                        .when(!self.lock_state.lock_error.is_empty(), |el| el.child(div().text_size(term_ui::ui_text_size(12.0)).text_color(to_hsla(ui.status_connecting)).child(i18n(&self.lock_state.lock_error).to_owned())))
+                    .footer(DialogFooter::new(ui)
+                        .child(Button::secondary("lock-cancel", ui).child(i18n("Cancel")).on_click(cx.listener(|this, _, window, cx| this.close_lock_setup(window, cx))))
+                        .when(!protected, |el| el.child(Button::secondary("lock-skip", ui).child(i18n("Skip and lock")).on_click(cx.listener(|this, _, window, cx| this.skip_and_lock(window, cx)))) )
+                        .when(protected, |el| el.child(Button::secondary("lock-remove", ui).child(i18n("REMOVE PASSWORD")).on_click(cx.listener(|this, _, window, cx| this.remove_lock_password(window, cx)))) )
+                        .child(Button::primary("lock-set", ui).child(i18n("Set and lock")).on_click(cx.listener(|this, _, window, cx| this.setup_and_lock(window, cx))))))
                     .into_any_element(),
                 LockView::Locked => div().w(px(340.0)).max_w_full().flex().flex_col().items_center()
                     .child(div().size(px(56.0)).border_1().border_color(to_hsla(ui.line)).flex().items_center().justify_center().child(create_icon(IconName::Lock, 28.0, to_hsla(ui.muted))))
@@ -558,7 +518,7 @@ impl Workbench {
                     .child(div().mt(px(10.0)).text_size(term_ui::ui_text_size(13.0)).text_color(to_hsla(ui.muted)).child(now.format(if self.language == Language::English { "%B %d, %Y %A" } else { "%Y年%m月%d日 %A" }).to_string()))
                     .child(div().mt(px(30.0)).mb(px(14.0)).text_size(term_ui::ui_text_size(12.0)).text_color(to_hsla(ui.muted)).child(i18n("MetroTerm is locked")))
                     .when(protected && !self.lock_state.lock_broken, |el| el.child(self.lock_password_field("lock-unlock-password", ActiveTextInput::LockPassword, i18n("Lock password"), focus, cx)))
-                    .when(!self.lock_state.lock_broken, |el| el.child(create_dialog_primary_button("lock-unlock", ui).mt(px(10.0)).child(i18n("UNLOCK")).on_click(cx.listener(|this, _, window, cx| this.unlock_screen(window, cx)))))
+                    .when(!self.lock_state.lock_broken, |el| el.child(Button::primary("lock-unlock", ui).mt(px(10.0)).child(i18n("UNLOCK")).on_click(cx.listener(|this, _, window, cx| this.unlock_screen(window, cx)))))
                     .child(div().mt(px(10.0)).text_size(term_ui::ui_text_size(12.0)).text_color(to_hsla(ui.status_connecting)).child(i18n(&self.lock_state.lock_error).to_owned()))
                     .when(!protected && !self.lock_state.lock_broken, |el| el.child(div().mt(px(14.0)).text_size(term_ui::ui_text_size(11.0)).text_color(to_hsla(ui.muted)).child(i18n("No password set. Click anywhere or press Enter to unlock."))))
                     .into_any_element(),
@@ -580,12 +540,13 @@ impl MetroDialogWindow {
             wb.lock_state.lock_password.zeroize();
             wb.lock_state.lock_confirm.zeroize();
             wb.lock_state.lock_current.zeroize();
-            wb.active_input = if wb.lock_state.lock_settings.has_password() {
+            let field = if wb.lock_state.lock_settings.has_password() {
                 ActiveTextInput::LockCurrent
             } else {
                 ActiveTextInput::LockPassword
             };
-            wb.edit_field = ActiveTextInput::None;
+            wb.active_input = field;
+            wb.reset_field_selection(field, &*wcx);
             wb.reset_caret();
             wcx.notify();
         });
@@ -602,7 +563,6 @@ impl MetroDialogWindow {
             wb.lock_state.lock_confirm.zeroize();
             wb.lock_state.lock_current.zeroize();
             wb.active_input = ActiveTextInput::None;
-            wb.edit_field = ActiveTextInput::None;
             wcx.notify();
         });
         cx.notify();
@@ -659,68 +619,39 @@ impl MetroDialogWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let wb = self.workbench.read(cx);
-        let value = match field {
-            ActiveTextInput::LockCurrent => &wb.lock_state.lock_current,
-            ActiveTextInput::LockPassword => &wb.lock_state.lock_password,
-            _ => &wb.lock_state.lock_confirm,
+        let value: &str = match field {
+            ActiveTextInput::LockCurrent => wb.lock_state.lock_current.text(),
+            ActiveTextInput::LockPassword => wb.lock_state.lock_password.text(),
+            _ => wb.lock_state.lock_confirm.text(),
         };
         let field_focused = wb.field_focused(focus, field);
-        let (anchor, cursor) = wb.edit_selection(field, value);
-        let raw_selection = term_ui::selection_range(anchor, cursor);
-        let caret_visible = wb.caret_paintable(focus, field, raw_selection);
         let index = match field {
             ActiveTextInput::LockCurrent => 0,
             ActiveTextInput::LockPassword => 1,
             _ => 2,
         };
         let visible = self.settings_lock_visible[index];
-        let selected = (anchor != cursor).then(|| {
-            if visible {
-                (anchor.min(cursor), anchor.max(cursor))
-            } else {
-                (
-                    masked_offset(value, anchor.min(cursor)),
-                    masked_offset(value, anchor.max(cursor)),
-                )
-            }
-        });
-        let display = if visible {
-            value.to_owned()
-        } else {
-            masked_text(value)
-        };
-        let content = render_form_text(
-            display,
-            if visible {
-                cursor
-            } else {
-                masked_offset(value, cursor)
-            },
-            term_ui::visible_selection(field_focused, focus.window_active, selected),
-            caret_visible,
-            to_hsla(ui.ink),
-            to_hsla(ui.caret),
-            to_hsla(ui.control_focus),
-        );
         let edit = if visible {
-            wb.interactive_edit_value(
+            wb.text_field(
+                focus,
                 field,
                 value.to_owned(),
+                value.to_owned(),
                 0,
-                content,
                 self.workbench.clone(),
                 self.focus_handle.clone(),
             )
         } else {
-            wb.interactive_masked_value(
+            wb.masked_text_field(
+                focus,
                 field,
                 value,
-                content,
+                "",
                 self.workbench.clone(),
                 self.focus_handle.clone(),
             )
         };
-        create_form_field(
+        form_field_surface(
             div()
                 .id(id)
                 .relative()
@@ -743,7 +674,7 @@ impl MetroDialogWindow {
                 window.focus(&this.focus_handle, dcx);
                 this.workbench.update(dcx, |wb, wcx| {
                     wb.active_input = field;
-                    wb.edit_field = ActiveTextInput::None;
+                    wb.reset_field_selection(field, &*wcx);
                     wb.reset_caret();
                     wcx.notify();
                 });
@@ -752,8 +683,7 @@ impl MetroDialogWindow {
         )
         .child(edit)
         .child(
-            create_input_icon_slot()
-                .id(("settings-lock-visible", index))
+            Button::new(("settings-lock-visible", index), gpui::transparent_black(), gpui::transparent_black(), gpui::transparent_black(), gpui::transparent_black()).tab_stop(false).px(px(0.0)).w(px(term_ui::METRO_INPUT_ICON_BOX)).h_full().flex_shrink_0().flex().items_center().justify_end()
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -763,7 +693,7 @@ impl MetroDialogWindow {
                         dcx.stop_propagation();
                     }),
                 )
-                .child(create_icon(
+                .leading_icon(
                     if visible {
                         IconName::Eye
                     } else {
@@ -771,7 +701,7 @@ impl MetroDialogWindow {
                     },
                     14.0,
                     to_hsla(if visible { ui.ink } else { ui.muted }),
-                )),
+                ),
         )
     }
 
@@ -808,22 +738,21 @@ impl MetroDialogWindow {
                     .border_color(to_hsla(ui.window_border))
                     .flex()
                     .flex_col()
-                    .child(create_dialog_embedded_titlebar(
-                        ui,
-                        i18n("Lock screen"),
-                        i18n(if has_password {
-                            "Change lock password"
-                        } else {
-                            "Set lock password"
-                        }),
-                        div(),
-                    ))
                     .child(
-                        create_dialog_padded_content()
+                        Dialog::embedded(
+                            ui,
+                            i18n("Lock screen"),
+                            i18n(if has_password {
+                                "Change lock password"
+                            } else {
+                                "Set lock password"
+                            }),
+                        )
+                        .padded()
                             .when(has_password, |el| {
                                 el.child(
-                                    create_form_section()
-                                        .child(create_form_label(i18n("Current password"), ui))
+                                    FormField::new(ui)
+                                        .label(i18n("Current password"))
                                         .child(self.settings_lock_field(
                                             focus,
                                             "settings-lock-current",
@@ -834,8 +763,8 @@ impl MetroDialogWindow {
                                 )
                             })
                             .child(
-                                create_form_section()
-                                    .child(create_form_label(i18n("New password"), ui))
+                                FormField::new(ui)
+                                    .label(i18n("New password"))
                                     .child(self.settings_lock_field(
                                         focus,
                                         "settings-lock-new",
@@ -845,8 +774,9 @@ impl MetroDialogWindow {
                                     )),
                             )
                             .child(
-                                create_form_section()
-                                    .child(create_form_label(i18n("Confirm password"), ui))
+                                FormField::new(ui)
+                                    .label(i18n("Confirm password"))
+                                    .error(self.settings_lock_error.clone())
                                     .child(self.settings_lock_field(
                                         focus,
                                         "settings-lock-confirm",
@@ -855,14 +785,10 @@ impl MetroDialogWindow {
                                         cx,
                                     )),
                             )
-                            .when(!self.settings_lock_error.is_empty(), |el| {
-                                el.child(create_form_hint(self.settings_lock_error.clone(), ui))
-                            }),
-                    )
-                    .child(
-                        create_dialog_footer(ui)
+                    .footer(
+                        DialogFooter::new(ui)
                             .child(
-                                create_dialog_secondary_button("settings-lock-cancel", ui)
+                                Button::secondary("settings-lock-cancel", ui)
                                     .child(i18n("Cancel"))
                                     .on_click(cx.listener(|this, _, _, dcx| {
                                         this.close_settings_lock_setup(dcx)
@@ -870,7 +796,7 @@ impl MetroDialogWindow {
                             )
                             .when(has_password, |el| {
                                 el.child(
-                                    create_dialog_secondary_button("settings-lock-remove", ui)
+                                    Button::secondary("settings-lock-remove", ui)
                                         .child(i18n("Remove password"))
                                         .on_click(cx.listener(|this, _, _, dcx| {
                                             this.save_settings_lock_password(true, dcx)
@@ -878,13 +804,13 @@ impl MetroDialogWindow {
                                 )
                             })
                             .child(
-                                create_dialog_primary_button("settings-lock-save", ui)
+                                Button::primary("settings-lock-save", ui)
                                     .child(i18n("Save"))
                                     .on_click(cx.listener(|this, _, _, dcx| {
                                         this.save_settings_lock_password(false, dcx)
                                     })),
                             ),
-                    ),
+                    ))
             )
     }
 }

@@ -4,17 +4,12 @@ use gpui::AppContext;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, div,
+    ParentElement, Render, ScrollEvent, StatefulInteractiveElement, Styled, div,
     point, px,
 };
 use term_i18n::{i18n, i18n_args};
 use term_theme::{ColorRgba, MetroThemeMode, UiTokens};
-use term_ui::{
-    CaretFocus, EditableTextColors, IconName, create_drag_preview, create_icon, create_ime_anchor,
-    create_menu_row, create_menu_separator, create_panel_filter_bar, create_panel_filter_indicator,
-    create_panel_filter_input, create_positioned_menu_panel, create_scrolling_text_hitbox,
-    render_editable_text, shimmer_text, to_hsla, ui_text_size, with_metro_table_tooltip,
-};
+use term_ui::{CaretFocus, EditableTextColors, IconName, DragPreview, create_icon, ImeAnchor, MenuRow, MenuSeparator, PanelFilterBar, PanelFilterIndicator, PanelFilterInput, MenuPanel, shimmer_text, to_hsla, ui_text_size, with_metro_table_tooltip};
 
 /// Dragged Session list row preview.
 #[derive(Clone)]
@@ -31,7 +26,7 @@ impl Render for SessionDrag {
         div()
             .pl(self.cursor_offset.x + px(12.0))
             .pt(self.cursor_offset.y + px(10.0))
-            .child(create_drag_preview(self.label.clone(), self.icon, &self.ui))
+            .child(DragPreview::new(self.label.clone(), self.icon, &self.ui))
     }
 }
 
@@ -52,8 +47,8 @@ fn tab_menu_row(
     label: &'static str,
     hint: &'static str,
     ui: &UiTokens,
-) -> gpui::Stateful<gpui::Div> {
-    create_menu_row(id, gpui::transparent_black())
+) -> MenuRow {
+    MenuRow::new(id, gpui::transparent_black())
         .pr(px(10.0))
         .gap(px(8.0))
         .cursor_pointer()
@@ -102,71 +97,58 @@ impl Panel {
         };
         let (anchor, cursor) = self.edit_selection(&text);
         let selection = term_ui::selection_range(anchor, cursor);
-        let content = render_editable_text(
-            &text,
-            &display,
-            field_focused && panel_focus.window_active,
-            cursor,
-            term_ui::visible_selection(field_focused, panel_focus.window_active, selection),
-            self.caret_paintable(panel_focus, selection),
-            EditableTextColors {
-                text: to_hsla(ui.ink),
-                caret: to_hsla(ui.caret),
-                selection: to_hsla(ui.control_focus),
-                placeholder: to_hsla(ui.placeholder),
-            },
-        );
         let viewport = self.text_viewport.borrow().clone();
         let focus = self.focus_handle.clone();
         let entity = cx.entity();
         let down_entity = entity.clone();
         let drag_entity = entity.clone();
         let up_entity = entity;
-        let hitbox = create_scrolling_text_hitbox(
-            SharedString::from("session-filter-hitbox"),
-            text,
-            content,
-            false,
-            viewport,
-            field_focused.then_some(cursor),
-            move |pos, ev, window, app| {
+        let hitbox = self.state.filter.snapshot_with_text(text)
+            .id("session-filter-hitbox")
+            .display(display)
+            .focused(field_focused && panel_focus.window_active)
+            .paint_selection(term_ui::visible_selection(field_focused, panel_focus.window_active, selection))
+            .caret_visible(self.caret_paintable(panel_focus, selection))
+            .colors(EditableTextColors::from_ui(ui))
+            .viewport(viewport)
+            .hitbox_cursor(field_focused.then_some(cursor))
+            .on_down(move |pos, ev, window, app| {
                 window.focus(&focus, app);
                 down_entity.update(app, |panel, cx| {
                     panel.activate_filter(cx);
                     let len = panel.state.filter.len();
                     let cursor = pos.min(len);
-                    panel.edit_cursor = cursor;
+                    panel.state.filter.set_cursor(cursor);
                     if !ev.modifiers.shift {
-                        panel.edit_anchor = cursor;
+                        panel.state.filter.set_anchor(cursor);
                     }
                     if ev.click_count >= 2 {
-                        panel.edit_anchor = 0;
-                        panel.edit_cursor = len;
+                        panel.state.filter.set_selection(0, len);
                     }
                     panel.edit_dragging = ev.click_count < 2;
-                    panel.ime_marked = None;
+                    panel.state.filter.clear_marked();
                     panel.reset_caret();
                     cx.notify();
                 });
-            },
-            move |pos, app| {
+            })
+            .on_drag(move |pos, app| {
                 drag_entity.update(app, |panel, cx| {
                     if panel.edit_dragging && panel.filter_focused {
-                        panel.edit_cursor = pos.min(panel.state.filter.len());
+                        panel.state.filter.set_cursor(pos.min(panel.state.filter.len()));
                         panel.reset_caret();
                         cx.notify();
                     }
                 });
-            },
-            move |app| {
+            })
+            .on_up(move |app| {
                 up_entity.update(app, |panel, _| panel.edit_dragging = false);
-            },
+            }
         );
-        create_panel_filter_bar(ui)
+        PanelFilterBar::new(ui)
             .child(
-                create_panel_filter_input("session-filter-input", ui, field_focused)
+                PanelFilterInput::new("session-filter-input", ui, field_focused)
                     .when(field_focused, |el| {
-                        el.child(create_ime_anchor(cx.entity(), self.focus_handle.clone()))
+                        el.child(ImeAnchor::new(cx.entity(), self.focus_handle.clone()))
                     })
                     .on_click(cx.listener(|panel, _, window, cx| {
                         window.focus(&panel.focus_handle, cx);
@@ -182,7 +164,7 @@ impl Panel {
                             .text_color(to_hsla(ui.ink))
                             .child(hitbox),
                     )
-                    .child(create_panel_filter_indicator(
+                    .child(PanelFilterIndicator::new(
                         ui,
                         !self.state.filter.is_empty(),
                         to_hsla(ui.control_focus),
@@ -399,7 +381,8 @@ impl Panel {
     }
 
     fn render_scrollbar(&self, ui: &UiTokens, cx: &mut Context<Self>) -> AnyElement {
-        term_ui::create_panel_scrollbar(&self.scroll_handle, to_hsla(ui.sb_thumb), cx)
+        term_ui::PanelScrollbar::new(&self.scroll_handle, to_hsla(ui.sb_thumb), cx.entity().downgrade())
+            .into_any_element()
     }
 
     /// Render the in-window Session list context menu for the app popover layer.
@@ -414,7 +397,7 @@ impl Panel {
         let Some(target) = self.state.context_target.clone() else {
             return div().into_any_element();
         };
-        create_positioned_menu_panel("popover-session-list", ui, x, y, width)
+        MenuPanel::positioned("popover-session-list", ui, x, y, width)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -429,7 +412,7 @@ impl Panel {
                     div()
                         .flex()
                         .flex_col()
-                        .when(separator_before, |el| el.child(create_menu_separator(ui)))
+                        .when(separator_before, |el| el.child(MenuSeparator::new(ui)))
                         .child(row)
                 },
             ))
@@ -511,7 +494,7 @@ impl Render for Panel {
                 window.focus(&panel.focus_handle, cx);
             }))
             .on_key_down(cx.listener(|panel, ev, window, cx| {
-                panel.on_key_down(ev, window, cx);
+                term_ui::event::TextFieldHost::on_text_key_down(panel, ev, window, cx);
             }))
             .flex_1()
             .w_full()

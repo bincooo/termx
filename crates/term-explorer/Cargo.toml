@@ -17,7 +17,6 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [dependencies]
-term-panel-api.workspace = true
 gpui.workspace = true
 libc.workspace = true
 log.workspace = true

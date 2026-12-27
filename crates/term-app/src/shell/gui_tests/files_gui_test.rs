@@ -1,6 +1,6 @@
 //! Linux/X11 GUI regression for the Files panel crate integration.
 use super::*;
-use term_files::FilerOperation;
+use term_filer::FilerOperation;
 
 #[test]
 #[ignore = "requires isolated X11"]
@@ -57,7 +57,7 @@ fn files_gui_confirms_local_batch_without_overwriting() {
                             return Err("batch was not captured".into());
                         }
                         wb.files_panel.update(cx, |panel, _| {
-                            panel.state_mut().operation_text = dest.to_string_lossy().into_owned();
+                            panel.state_mut().operation_text.set_text(dest.to_string_lossy().into_owned());
                         });
                         wb.files_panel
                             .update(cx, |panel, pcx| panel.submit_filer_operation(pcx));
@@ -124,7 +124,7 @@ fn files_gui_confirms_local_batch_without_overwriting() {
                             panel.begin_filer_operation(FilerOperation::Copy, window, pcx)
                         });
                         wb.files_panel.update(cx, |panel, _| {
-                            panel.state_mut().operation_text = dest.to_string_lossy().into_owned();
+                            panel.state_mut().operation_text.set_text(dest.to_string_lossy().into_owned());
                         });
                         wb.files_panel
                             .update(cx, |panel, pcx| panel.submit_filer_operation(pcx));
@@ -152,8 +152,10 @@ fn files_gui_confirms_local_batch_without_overwriting() {
                             panel.begin_filer_operation(FilerOperation::Move, window, pcx)
                         });
                         wb.files_panel.update(cx, |panel, _| {
-                            panel.state_mut().operation_text =
-                                move_dir.to_string_lossy().into_owned();
+                            panel
+                                .state_mut()
+                                .operation_text
+                                .set_text(move_dir.to_string_lossy().into_owned());
                         });
                         wb.files_panel
                             .update(cx, |panel, pcx| panel.submit_filer_operation(pcx));

@@ -1,16 +1,10 @@
 //! GPUI rendering for the Monitor panel entity.
 use crate::{MonitorProcessTarget, Panel};
 use gpui::prelude::FluentBuilder;
-use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    ScrollEvent, StatefulInteractiveElement, Styled, canvas, div, px, relative,
-};
+use gpui::{Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, ScrollEvent, StatefulInteractiveElement, Styled, canvas, div, px, relative};
 use term_i18n::{i18n, i18n_args};
 use term_theme::UiTokens;
-use term_ui::{
-    CaretFocus, IconName, create_icon_button, create_select_indicator, create_select_trigger,
-    create_select_value, to_hsla,
-};
+use term_ui::{CaretFocus, IconName, select_indicator, select_trigger_shell, select_value, to_hsla, Button};
 
 fn monitor_stat_text(ui: &UiTokens, text: String) -> gpui::Div {
     div()
@@ -59,17 +53,7 @@ impl Panel {
                 .child(message)
                 .when(remote && self.state.sampler.paused, |el| {
                     el.child(
-                        create_icon_button(
-                            "mon-resume-empty",
-                            IconName::Play,
-                            14.0,
-                            24.0,
-                            24.0,
-                            to_hsla(ui.mon_cpu),
-                            to_hsla(ui.hover),
-                            i18n("Resume sampling"),
-                            ui,
-                        )
+                        Button::new("mon-resume-empty", gpui::transparent_black(), to_hsla(ui.mon_cpu), to_hsla(ui.hover), to_hsla(ui.hover)).w(px(24.0)).h(px(24.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Resume sampling"), ui).leading_icon(IconName::Play, 14.0, to_hsla(ui.mon_cpu))
                         .on_click(cx.listener(|panel, _, _, cx| {
                             panel.state.sampler.paused = false;
                             panel.poll(cx);
@@ -171,7 +155,7 @@ impl Panel {
                             )),
                     )
                     .child(
-                        create_select_trigger("monitor-interval-select", ui, interval_open)
+                        select_trigger_shell("monitor-interval-select", ui, interval_open)
                             .relative()
                             .w(px(70.0))
                             .h(px(24.0))
@@ -189,11 +173,11 @@ impl Panel {
                                 this.host.toggle_interval_popup(window, &mut *cx);
                                 cx.notify();
                             }))
-                            .child(create_select_value(i18n_args(
+                            .child(select_value(i18n_args(
                                 "{seconds} s",
                                 &[("seconds", &self.state.interval_secs.to_string())],
                             )))
-                            .child(create_select_indicator(
+                            .child(select_indicator(
                                 if interval_open {
                                     IconName::ChevronUp
                                 } else {
@@ -204,29 +188,23 @@ impl Panel {
                             )),
                     )
                     .child(
-                        create_icon_button(
-                            "mon-pause-btn",
-                            if self.state.sampler.paused {
-                                IconName::Play
-                            } else {
-                                IconName::Pause
-                            },
-                            14.0,
-                            24.0,
-                            24.0,
-                            if self.state.sampler.paused {
+                        Button::new("mon-pause-btn", gpui::transparent_black(), if self.state.sampler.paused {
                                 to_hsla(ui.mon_cpu)
                             } else {
                                 to_hsla(ui.ink)
-                            },
-                            to_hsla(ui.hover),
-                            i18n(if self.state.sampler.paused {
+                            }, to_hsla(ui.hover), to_hsla(ui.hover)).w(px(24.0)).h(px(24.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n(if self.state.sampler.paused {
                                 "Resume sampling"
                             } else {
                                 "Pause sampling"
-                            }),
-                            ui,
-                        )
+                            }), ui).leading_icon(if self.state.sampler.paused {
+                                IconName::Play
+                            } else {
+                                IconName::Pause
+                            }, 14.0, if self.state.sampler.paused {
+                                to_hsla(ui.mon_cpu)
+                            } else {
+                                to_hsla(ui.ink)
+                            })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.sampler.paused = !this.state.sampler.paused;
                             if !this.state.sampler.paused {
@@ -302,7 +280,7 @@ impl Panel {
                                         ),
                                         format!("{:.1}%", snap.cpu_percent),
                                     ))
-                                    .child(term_ui::create_meter(snap.cpu_percent, ui.mon_cpu, ui))
+                                    .child(term_ui::Meter::new(snap.cpu_percent, ui.mon_cpu, ui))
                                     .child(Self::monitor_graph(
                                         cpu_history,
                                         vec![],
@@ -355,7 +333,7 @@ impl Panel {
                                         ),
                                         format!("{:.1}%", snap.mem_percent()),
                                     ))
-                                    .child(term_ui::create_meter(
+                                    .child(term_ui::Meter::new(
                                         snap.mem_percent(),
                                         ui.mon_mem,
                                         ui,
@@ -393,7 +371,7 @@ impl Panel {
                                         },
                                     ))
                                     .when(snap.swap_available, |el| {
-                                        el.child(term_ui::create_meter(
+                                        el.child(term_ui::Meter::new(
                                             snap.swap_percent(),
                                             ui.mon_mem,
                                             ui,
@@ -505,7 +483,7 @@ impl Panel {
                                                     .child(disk.mount.clone()),
                                             )
                                             .child(div().flex_1().min_w(px(18.0)).child(
-                                                term_ui::create_meter(
+                                                term_ui::Meter::new(
                                                     pct,
                                                     if pct >= 90.0 {
                                                         ui.mon_hot
@@ -567,10 +545,10 @@ impl Panel {
         &self,
         ui: &UiTokens,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> term_ui::TableHeader {
         let sort_memory = self.state.sort_memory;
         let columns = Self::monitor_process_columns(sort_memory);
-        term_ui::create_table_header("monitor-process-header", ui)
+        term_ui::TableHeader::new("monitor-process-header", ui)
             .h(px(24.0))
             .px(px(6.0))
             .gap(px(4.0))
@@ -578,7 +556,7 @@ impl Panel {
             .text_color(to_hsla(ui.muted))
             .children(columns.into_iter().enumerate().map(|(i, column)| {
                 let sortable = column.sortable;
-                term_ui::create_table_header_cell(
+                term_ui::TableHeaderCell::new(
                     ("monitor-col", i),
                     &column,
                     ui,
@@ -652,17 +630,7 @@ impl Panel {
                                         )
                                     }))
                                     .child(
-                                        create_icon_button(
-                                            "monitor-search-toggle",
-                                            IconName::Search,
-                                            14.0,
-                                            22.0,
-                                            22.0,
-                                            to_hsla(ui.muted),
-                                            to_hsla(ui.hover),
-                                            i18n("Filter processes"),
-                                            ui,
-                                        )
+                                        Button::new("monitor-search-toggle", gpui::transparent_black(), to_hsla(ui.muted), to_hsla(ui.hover), to_hsla(ui.hover)).w(px(22.0)).h(px(22.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Filter processes"), ui).leading_icon(IconName::Search, 14.0, to_hsla(ui.muted))
                                         .on_click(
                                             cx.listener(|this, _, window, cx| {
                                                 this.state.search_open = !this.state.search_open;
@@ -729,7 +697,7 @@ impl Panel {
                             start_ticks: p.start_ticks,
                             name: p.name.clone(),
                         };
-                        term_ui::create_table_row(("proc-row", pid as usize), 23.0, 4.0)
+                        term_ui::TableRow::new(("proc-row", pid as usize), 23.0, 4.0)
                             .w_full()
                             // Keep cells aligned with the header's 6px inset
                             // while the row background spans the full width.
@@ -759,7 +727,7 @@ impl Panel {
                                 }),
                             )
                             .child(
-                                term_ui::create_table_cell(
+                                term_ui::TableCell::new(
                                     &Self::monitor_process_columns(false)[0],
                                     term_ui::ui_text_size(11.0),
                                 )
@@ -767,7 +735,7 @@ impl Panel {
                                 .child(pid.to_string()),
                             )
                             .child(
-                                term_ui::create_table_cell(
+                                term_ui::TableCell::new(
                                     &Self::monitor_process_columns(false)[1],
                                     term_ui::ui_text_size(11.0),
                                 )
@@ -775,7 +743,7 @@ impl Panel {
                                 .child(p.name.clone()),
                             )
                             .child(
-                                term_ui::create_table_cell(
+                                term_ui::TableCell::new(
                                     &Self::monitor_process_columns(false)[2],
                                     term_ui::ui_text_size(11.0),
                                 )
@@ -783,7 +751,7 @@ impl Panel {
                                 .child(p.user.clone()),
                             )
                             .child(
-                                term_ui::create_table_cell(
+                                term_ui::TableCell::new(
                                     &Self::monitor_process_columns(false)[3],
                                     term_ui::ui_text_size(11.0),
                                 )
@@ -795,7 +763,7 @@ impl Panel {
                                 .child(format!("{:.1}", p.cpu_percent)),
                             )
                             .child(
-                                term_ui::create_table_cell(
+                                term_ui::TableCell::new(
                                     &Self::monitor_process_columns(false)[4],
                                     term_ui::ui_text_size(11.0),
                                 )

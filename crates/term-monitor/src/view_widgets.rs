@@ -1,18 +1,10 @@
 //! Shared Monitor widgets: search field, context menus, scrollbar and root render.
 use crate::{MonitorProcessAction, Panel};
 use gpui::prelude::FluentBuilder;
-use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, div, px,
-};
+use gpui::{AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, div, px};
 use term_i18n::i18n;
 use term_theme::UiTokens;
-use term_ui::{
-    CaretFocus, EditableTextColors, IconName, create_form_field, create_icon, create_icon_button,
-    create_ime_anchor, create_menu_row, create_positioned_menu_panel,
-    create_positioned_select_menu, create_scrolling_text_hitbox, create_select_option,
-    create_select_scroll_area, create_select_value, render_editable_text, to_hsla, ui_text_size,
-};
+use term_ui::{CaretFocus, EditableTextColors, IconName, form_field_surface, create_icon, ImeAnchor, MenuRow, MenuPanel, SelectMenu, select_option, select_value, to_hsla, ui_text_size, Button};
 
 impl Panel {
     pub(crate) fn render_search_field(
@@ -30,68 +22,55 @@ impl Panel {
         };
         let (anchor, cursor) = self.edit_selection(&text);
         let selection = term_ui::selection_range(anchor, cursor);
-        let content = render_editable_text(
-            &text,
-            &display,
-            field_focused && panel_focus.window_active,
-            cursor,
-            term_ui::visible_selection(field_focused, panel_focus.window_active, selection),
-            self.caret_paintable(panel_focus, selection),
-            EditableTextColors {
-                text: to_hsla(ui.ink),
-                caret: to_hsla(ui.caret),
-                selection: to_hsla(ui.control_focus),
-                placeholder: to_hsla(ui.placeholder),
-            },
-        );
         let viewport = self.text_viewport.borrow().clone();
         let focus = self.focus_handle.clone();
         let entity = cx.entity();
         let down_entity = entity.clone();
         let drag_entity = entity.clone();
         let up_entity = entity;
-        let hitbox = create_scrolling_text_hitbox(
-            "monitor-search-hitbox",
-            text,
-            content,
-            false,
-            viewport,
-            field_focused.then_some(cursor),
-            move |pos, ev, window, app| {
+        let hitbox = self.state.query.snapshot_with_text(text)
+            .id("monitor-search-hitbox")
+            .display(display)
+            .focused(field_focused && panel_focus.window_active)
+            .paint_selection(term_ui::visible_selection(field_focused, panel_focus.window_active, selection))
+            .caret_visible(self.caret_paintable(panel_focus, selection))
+            .colors(EditableTextColors::from_ui(ui))
+            .viewport(viewport)
+            .hitbox_cursor(field_focused.then_some(cursor))
+            .on_down(move |pos, ev, window, app| {
                 window.focus(&focus, app);
                 down_entity.update(app, |panel, cx| {
                     panel.search_focused = true;
                     let len = panel.state.query.len();
                     let cursor = pos.min(len);
-                    panel.edit_cursor = cursor;
+                    panel.state.query.set_cursor(cursor);
                     if !ev.modifiers.shift {
-                        panel.edit_anchor = cursor;
+                        panel.state.query.set_anchor(cursor);
                     }
                     if ev.click_count >= 2 {
-                        panel.edit_anchor = 0;
-                        panel.edit_cursor = len;
+                        panel.state.query.set_selection(0, len);
                     }
                     panel.edit_dragging = ev.click_count < 2;
-                    panel.ime_marked = None;
+                    panel.state.query.clear_marked();
                     panel.reset_caret();
                     cx.notify();
                 });
-            },
-            move |pos, app| {
+            })
+            .on_drag(move |pos, app| {
                 drag_entity.update(app, |panel, cx| {
                     if panel.edit_dragging && panel.search_focused {
                         let cursor = pos.min(panel.state.query.len());
-                        if panel.edit_cursor != cursor {
-                            panel.edit_cursor = cursor;
+                        if term_ui::TextField::cursor(&panel.state.query) != cursor {
+                            panel.state.query.set_cursor(cursor);
                             panel.reset_caret();
                             cx.notify();
                         }
                     }
                 });
-            },
-            move |app| {
+            })
+            .on_up(move |app| {
                 up_entity.update(app, |panel, _| panel.edit_dragging = false);
-            },
+            }
         );
         div()
             .w_full()
@@ -100,7 +79,7 @@ impl Panel {
             .gap(px(4.0))
             .py(px(3.0))
             .child(
-                create_form_field(
+                form_field_surface(
                     div()
                         .id("monitor-search")
                         .relative()
@@ -112,7 +91,7 @@ impl Panel {
                     field_focused,
                 )
                 .when(field_focused, |el| {
-                    el.child(create_ime_anchor(cx.entity(), self.focus_handle.clone()))
+                    el.child(ImeAnchor::new(cx.entity(), self.focus_handle.clone()))
                 })
                 .flex()
                 .items_center()
@@ -137,17 +116,7 @@ impl Panel {
                 )
                 .when(!self.state.query.is_empty(), |el| {
                     el.child(
-                        create_icon_button(
-                            "monitor-search-clear",
-                            IconName::Close,
-                            12.0,
-                            20.0,
-                            20.0,
-                            to_hsla(ui.muted),
-                            to_hsla(ui.hover),
-                            i18n("Clear search"),
-                            ui,
-                        )
+                        Button::new("monitor-search-clear", gpui::transparent_black(), to_hsla(ui.muted), to_hsla(ui.hover), to_hsla(ui.hover)).w(px(20.0)).h(px(20.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Clear search"), ui).leading_icon(IconName::Close, 12.0, to_hsla(ui.muted))
                         .on_click(cx.listener(|panel, _, window, cx| {
                             panel.state.query.clear();
                             panel.activate_search(cx);
@@ -158,17 +127,7 @@ impl Panel {
                 }),
             )
             .child(
-                create_icon_button(
-                    "monitor-search-close",
-                    IconName::Close,
-                    14.0,
-                    24.0,
-                    24.0,
-                    to_hsla(ui.muted),
-                    to_hsla(ui.hover),
-                    i18n("Close process search"),
-                    ui,
-                )
+                Button::new("monitor-search-close", gpui::transparent_black(), to_hsla(ui.muted), to_hsla(ui.hover), to_hsla(ui.hover)).w(px(24.0)).h(px(24.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Close process search"), ui).leading_icon(IconName::Close, 14.0, to_hsla(ui.muted))
                 .on_click(cx.listener(|panel, _, _, cx| {
                     panel.state.search_open = false;
                     panel.state.query.clear();
@@ -181,7 +140,8 @@ impl Panel {
     }
 
     pub(crate) fn render_scrollbar(&self, ui: &UiTokens, cx: &mut Context<Self>) -> AnyElement {
-        term_ui::create_panel_scrollbar(&self.scroll_handle, to_hsla(ui.sb_thumb), cx)
+        term_ui::PanelScrollbar::new(&self.scroll_handle, to_hsla(ui.sb_thumb), cx.entity().downgrade())
+            .into_any_element()
     }
 
     /// Render the in-window process context menu for the app's popover layer.
@@ -228,11 +188,11 @@ impl Panel {
                 "",
             ),
         ];
-        create_positioned_menu_panel("popover-monitor-process", ui, x, y, width)
+        MenuPanel::positioned("popover-monitor-process", ui, x, y, width)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(rows.into_iter().map(|(action, icon, label, hint)| {
                 let enabled = action.permitted(Some(&target));
-                create_menu_row(
+                MenuRow::new(
                     ("monitor-process-menu-item", action as usize),
                     gpui::transparent_black(),
                 )
@@ -289,7 +249,7 @@ impl Panel {
             .into_iter()
             .enumerate()
             .map(|(i, secs)| {
-                create_select_option(
+                select_option(
                     ("monitor-interval-option", i),
                     ui,
                     self.state.interval_secs == secs,
@@ -299,19 +259,13 @@ impl Panel {
                     panel.host.close_popovers(&mut *cx);
                     cx.notify();
                 }))
-                .child(create_select_value(format!("{secs} s")))
+                .child(select_value(format!("{secs} s")))
                 .into_any_element()
             })
             .collect();
-        create_positioned_select_menu("monitor-interval-menu", ui, left, top, width, height)
+        SelectMenu::positioned("monitor-interval-menu", ui, left, top, width, height)
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(create_select_scroll_area(
-                "monitor-select-list",
-                rows,
-                &self.state.select_scroll,
-                ui,
-                false,
-            ))
+            .scroll_rows("monitor-select-list", rows, &self.state.select_scroll, false)
             .into_any_element()
     }
 }
@@ -378,7 +332,7 @@ impl Render for Panel {
                 window.focus(&panel.focus_handle, cx);
             }))
             .on_key_down(cx.listener(|panel, ev, window, cx| {
-                panel.on_key_down(ev, window, cx);
+                term_ui::event::TextFieldHost::on_text_key_down(panel, ev, window, cx);
             }))
             .flex_1()
             .w_full()

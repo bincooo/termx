@@ -1,6 +1,7 @@
 //! X11 regression for actual workbench input hit-testing and workspace menu actions.
 use super::*;
 use gpui::{InputEvent, MouseUpEvent};
+use term_ui::select_trigger_shell;
 use std::sync::{Arc, Mutex};
 
 struct InputProbe {
@@ -21,36 +22,22 @@ impl Render for InputProbe {
         } else {
             &wb.draft_state.draft_session_name
         };
-        let content = if self.masked {
-            let mask = "•".repeat(text.chars().count());
-            let (a, c) = wb.edit_selection(field, text);
-            let to_mask = |i| text[..i].chars().count() * '•'.len_utf8();
-            render_form_text(
-                mask,
-                to_mask(c),
-                (a != c).then(|| (to_mask(a.min(c)), to_mask(a.max(c)))),
-                true,
-                to_hsla(wb.theme.ui.ink),
-                to_hsla(wb.theme.ui.caret),
-                to_hsla(wb.theme.ui.control_focus),
-            )
-        } else {
-            wb.edit_value_view(CaretFocus::new(&self.focus, window), field, text, text)
-        };
         let input = if self.masked {
-            wb.interactive_masked_value(
+            wb.masked_text_field(
+                CaretFocus::new(&self.focus, window),
                 field,
                 text,
-                content,
+                "",
                 self.workbench.clone(),
                 self.focus.clone(),
             )
         } else {
-            wb.interactive_edit_value(
+            wb.text_field(
+                CaretFocus::new(&self.focus, window),
                 field,
-                text.to_owned(),
+                text.text().clone(),
+                text.text().clone(),
                 0,
-                content,
                 self.workbench.clone(),
                 self.focus.clone(),
             )
@@ -65,7 +52,23 @@ impl Render for InputProbe {
             })
             .p(px(20.0))
             .child(
-                create_form_text_input("probe-input", &wb.theme.ui, wb.active_input == field)
+                form_field_surface(
+                    div()
+                        .id("probe-input")
+                        .relative()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .px(px(METRO_INPUT_INSET)),
+                    &wb.theme.ui,
+                    wb.active_input == field,
+                )
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .cursor_text()
+                .text_size(term_ui::ui_text_size(12.0))
+                .text_color(to_hsla(wb.theme.ui.ink))
+                .h(px(METRO_COMPACT_FORM_HEIGHT))
                     .w(px(140.0))
                     .child(input),
             )
@@ -140,11 +143,11 @@ fn double_click_selects_entire_unicode_input_and_replaces_it() {
                 outcome = Err(e.to_string());
             }
             let selected = wb.read_with(app, |wb, _| {
-                (
-                    wb.edit_anchor,
-                    wb.edit_cursor,
-                    wb.draft_state.draft_session_name.len(),
-                )
+                let (anchor, cursor) = wb.edit_selection(
+                    ActiveTextInput::NewSessionName,
+                    &wb.draft_state.draft_session_name,
+                );
+                (anchor, cursor, wb.draft_state.draft_session_name.len())
             });
             if selected != (0, selected.2, selected.2) {
                 outcome = Err(format!("selection mismatch: {selected:?}"));
@@ -254,9 +257,11 @@ fn long_input_scrolls_and_supports_mouse_keyboard_and_ime() {
                         wb.draft_state.draft_session_name =
                             "start_猫_012345678901234567890123456789_end".into();
                         wb.active_input = ActiveTextInput::NewSessionName;
-                        wb.edit_field = wb.active_input;
-                        wb.edit_cursor = wb.draft_state.draft_session_name.len();
-                        wb.edit_anchor = wb.edit_cursor;
+                        wb.set_field_selection(
+                            ActiveTextInput::NewSessionName,
+                            wb.draft_state.draft_session_name.len(),
+                            wb.draft_state.draft_session_name.len(),
+                        );
                     });
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
@@ -328,7 +333,10 @@ fn long_input_scrolls_and_supports_mouse_keyboard_and_ime() {
                             click(145.0, 1, window, cx);
                         }
                         1 => {
-                            let cursor = wb.read(cx).edit_cursor;
+                            let cursor = wb
+                                .read(cx)
+                                .with_text_field(ActiveTextInput::NewSessionName, |f| f.cursor())
+                                .unwrap_or(0);
                             if cursor < 15 {
                                 return Err(format!("click ignored horizontal offset: {cursor}"));
                             }
@@ -343,7 +351,13 @@ fn long_input_scrolls_and_supports_mouse_keyboard_and_ime() {
                                 .unwrap()
                                 .offset()
                                 / px(1.0);
-                            if offset > 0.1 || wb.read(cx).edit_cursor != 0 {
+                            if offset > 0.1
+                                || wb
+                                    .read(cx)
+                                    .with_text_field(ActiveTextInput::NewSessionName, |f| f.cursor())
+                                    .unwrap_or(0)
+                                    != 0
+                            {
                                 return Err(format!("Home did not reveal start: offset={offset}"));
                             }
                             key("shift-right", window, cx);
@@ -368,8 +382,12 @@ fn long_input_scrolls_and_supports_mouse_keyboard_and_ime() {
                         }
                         5 => {
                             let state = wb.read(cx);
-                            if state.edit_anchor != 0
-                                || state.edit_cursor != state.draft_state.draft_session_name.len()
+                            let (anchor, cursor) = state.edit_selection(
+                                ActiveTextInput::NewSessionName,
+                                &state.draft_state.draft_session_name,
+                            );
+                            if anchor != 0
+                                || cursor != state.draft_state.draft_session_name.len()
                             {
                                 return Err("double click did not select entire text".into());
                             }
@@ -399,8 +417,7 @@ fn long_input_scrolls_and_supports_mouse_keyboard_and_ime() {
                             }
                             wb.update(cx, |wb, cx| {
                                 wb.draft_state.draft_session_name = "abcdefghij".into();
-                                wb.edit_anchor = 0;
-                                wb.edit_cursor = 0;
+                                wb.set_field_selection(ActiveTextInput::NewSessionName, 0, 0);
                                 cx.notify();
                             });
                         }
@@ -439,10 +456,14 @@ fn long_input_scrolls_and_supports_mouse_keyboard_and_ime() {
                         }
                         9 => {
                             let state = wb.read(cx);
-                            if state.edit_anchor == state.edit_cursor {
+                            let (anchor, cursor) = state.edit_selection(
+                                ActiveTextInput::NewSessionName,
+                                &state.draft_state.draft_session_name,
+                            );
+                            if anchor == cursor {
                                 return Err("mouse drag did not select text".into());
                             }
-                            let selected_len = state.edit_anchor.abs_diff(state.edit_cursor);
+                            let selected_len = anchor.abs_diff(cursor);
                             key("ctrl-x", window, cx);
                             if wb.read(cx).draft_state.draft_session_name.len() != 10 - selected_len
                             {
@@ -469,9 +490,12 @@ fn long_input_scrolls_and_supports_mouse_keyboard_and_ime() {
                         _ => {
                             let state = wb.read(cx);
                             if state.draft_state.draft_session_name != "猫ab"
-                                || state.edit_anchor != "猫".len()
-                                || state.edit_cursor != "猫ab".len()
-                                || state.ime_marked != Some(0.."猫ab".len())
+                                || state.edit_selection(
+                                    ActiveTextInput::NewSessionName,
+                                    &state.draft_state.draft_session_name,
+                                ) != ("猫".len(), "猫ab".len())
+                                || state.field_marked(ActiveTextInput::NewSessionName)
+                                    != Some(0.."猫ab".len())
                             {
                                 return Err("IME marked text or UTF-16 selection mismatch".into());
                             }
@@ -525,9 +549,11 @@ fn masked_input_supports_pointer_selection_without_disclosing_password() {
                     wb.update(cx, |wb, _| {
                         wb.lock_state.lock_password = "a猫b".into();
                         wb.active_input = ActiveTextInput::LockPassword;
-                        wb.edit_field = wb.active_input;
-                        wb.edit_cursor = wb.lock_state.lock_password.len();
-                        wb.edit_anchor = wb.edit_cursor;
+                        wb.set_field_selection(
+                            ActiveTextInput::LockPassword,
+                            wb.lock_state.lock_password.len(),
+                            wb.lock_state.lock_password.len(),
+                        );
                     });
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
@@ -576,7 +602,11 @@ fn masked_input_supports_pointer_selection_without_disclosing_password() {
                     match phase {
                         0 => click(30.0, 1, window, cx),
                         1 => {
-                            if wb.read(cx).edit_cursor >= wb.read(cx).lock_state.lock_password.len()
+                            if wb
+                                .read(cx)
+                                .with_text_field(ActiveTextInput::LockPassword, |f| f.cursor())
+                                .unwrap_or(0)
+                                >= wb.read(cx).lock_state.lock_password.len()
                             {
                                 return Err("password click did not position caret".into());
                             }
@@ -584,9 +614,11 @@ fn masked_input_supports_pointer_selection_without_disclosing_password() {
                         }
                         2 => {
                             let state = wb.read(cx);
-                            if state.edit_anchor != 0
-                                || state.edit_cursor != state.lock_state.lock_password.len()
-                            {
+                            let (anchor, cursor) = state.edit_selection(
+                                ActiveTextInput::LockPassword,
+                                &state.lock_state.lock_password,
+                            );
+                            if anchor != 0 || cursor != state.lock_state.lock_password.len() {
                                 return Err("password double click did not select all".into());
                             }
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
@@ -658,9 +690,9 @@ impl Render for SelectPaddingProbe {
                 .enumerate()
                 .map(|(i, theme)| {
                     let ui = MetroTheme::for_mode(theme).ui;
-                    create_select_option(("padding-option", i), &ui, true)
+                    select_option(("padding-option", i), &ui, true)
                         .w(px(100.0))
-                        .child(create_select_value("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"))
+                        .child(select_value("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"))
                 }),
         )
     }
@@ -741,7 +773,7 @@ impl Render for SelectSpacingProbe {
                             let i = theme_index * 3 + case;
                             let label_probe = labels[i].clone();
                             let icon_probe = icons[i].clone();
-                            let label = create_select_value("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW")
+                            let label = select_value("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW")
                                 .relative()
                                 .child(
                                     canvas(
@@ -765,18 +797,18 @@ impl Render for SelectSpacingProbe {
                                     .absolute()
                                     .size_full(),
                                 )
-                                .child(create_select_indicator(
+                                .child(select_indicator(
                                     IconName::ChevronDown,
                                     14.0,
                                     to_hsla(ui.muted),
                                 ));
                             match case {
-                                0 => create_select_trigger(("select-spacing", i), &ui, false)
+                                0 => select_trigger_shell(("select-spacing", i), &ui, false)
                                     .w(px(75.0))
                                     .child(label)
                                     .child(icon)
                                     .into_any_element(),
-                                1 => create_select_trigger(("select-spacing", i), &ui, false)
+                                1 => select_trigger_shell(("select-spacing", i), &ui, false)
                                     .w(px(110.0))
                                     .child(
                                         div()
@@ -797,7 +829,7 @@ impl Render for SelectSpacingProbe {
                                     )
                                     .child(icon)
                                     .into_any_element(),
-                                _ => create_select_option(("select-spacing", i), &ui, true)
+                                _ => select_option(("select-spacing", i), &ui, true)
                                     .w(px(110.0))
                                     .child(label)
                                     .child(icon)

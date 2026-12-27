@@ -1,64 +1,56 @@
-//! Shared MetroTerm GPUI components; business state and actions stay with callers.
+//! Shared MetroTerm GPUI components; business state and actions stay with callers,
+//! while generic event plumbing lives in [`event`].
 use gpui::{Hsla, rgba};
 use term_theme::ColorRgba;
 
 pub mod button;
 pub mod caret;
+pub mod checkbox;
 pub mod design;
 pub mod dialog;
+pub mod event;
 pub mod form;
 pub mod icon;
-pub mod ime;
 pub mod menu;
 pub mod motion;
 pub mod panel;
 pub mod scrollbar;
-pub mod select_scroll;
+pub mod select;
+pub mod slider;
 pub mod status;
+pub mod switch;
 pub mod tab;
 pub mod table;
-pub(crate) mod text_edit;
 pub mod tooltip;
-pub use button::{
-    MetroDialogButton, create_dialog_danger_button, create_dialog_primary_button,
-    create_dialog_secondary_button, create_icon_button, create_primary_button,
-    create_window_close_button,
-};
+// Historical module path: the implementation now lives under `event/`, but
+// `term_ui::ime` keeps working for existing callers.
+pub use event::ime;
+pub use button::Button;
 pub use caret::{CaretBlink, CaretFocus, caret_visible, selection_range, visible_selection};
+pub use checkbox::Checkbox;
 pub use design::{
     METRO_DIALOG_FOOTER_HEIGHT, METRO_DIALOG_HORIZONTAL_INSET, METRO_DIALOG_TITLE_HEIGHT,
     METRO_SEGMENTED_HEIGHT, MetroDesignColors, MetroDesignMetrics, MetroDesignTokens,
 };
 pub use dialog::{
-    create_dialog_body, create_dialog_content, create_dialog_embedded_titlebar,
-    create_dialog_footer, create_dialog_padded_content, create_dialog_scroll_content,
-    create_dialog_titlebar, create_info_row, dialog_border, dialog_surface,
+    Dialog, DialogBody, DialogBorder, DialogContent, DialogFooter, DialogPaddedContent,
+    DialogScrollContent, DialogTitlebar, InfoRow, dialog_surface,
 };
 pub use form::{
-    FORM_CARET_HEIGHT, FORM_CARET_WIDTH, METRO_COMPACT_FORM_HEIGHT, METRO_HINT_TEXT_SIZE,
-    METRO_SELECT_GAP, METRO_SELECT_MENU_PADDING, METRO_SELECT_ROW_HEIGHT, NumberStepperColors,
-    SWITCH_HIT_PADDING, SWITCH_THUMB_SIZE, SWITCH_TRACK_HEIGHT, SWITCH_TRACK_INSET,
-    SWITCH_TRACK_WIDTH, SelectTriggerConfig, TextViewport, create_checkbox, create_fieldset,
-    create_form_field, create_form_hint, create_form_label, create_form_preview,
-    create_form_readonly_select, create_form_readonly_slider, create_form_section,
-    create_form_text_input, create_input_icon_slot, create_number_field, create_number_step,
-    create_number_stepper, create_number_value_area, create_password_eye_slot,
-    create_positioned_select_menu, create_radio, create_scrolling_text_hitbox,
-    create_segmented_group, create_segmented_option, create_select_indicator, create_select_menu,
-    create_select_menu_height, create_select_menu_height_at_scale, create_select_option,
-    create_select_popup_rect, create_select_popup_rect_fit, create_select_requested_height,
-    create_select_trigger, create_select_trigger_configured, create_select_value, create_switch,
-    number_stepper_arrow_color, number_stepper_colors, render_form_text, render_number_value,
+    FORM_CARET_HEIGHT, FORM_CARET_WIDTH, Fieldset, FormHint, FormLabel, FormPreview,
+    FormField, FormSection, FormTextColors, METRO_COMPACT_FORM_HEIGHT,
+    METRO_HINT_TEXT_SIZE, EditableTextColors, Radio, ScrollingTextHitbox,
+    SegmentedGroup, SegmentedOption, TextViewport, ValueHistory, form_field_surface, passwd,
+    render_form_text,
 };
 pub use icon::{IconAssets, IconName, create_icon, icon};
-pub use ime::{ImeTextField, clamped_caret_bounds, create_ime_anchor, estimated_text_width};
+pub use ime::{ImeTextField, clamped_caret_bounds, ImeAnchor, estimated_text_width};
 pub use menu::{
     METRO_MENU_ICON_SIZE, METRO_MENU_PANEL_BORDER, METRO_MENU_PANEL_PADDING, METRO_MENU_ROW_HEIGHT,
-    METRO_MENU_SEPARATOR_HEIGHT, METRO_POPUP_SHADOW_INSET, create_compact_menu_shadow,
-    create_drag_preview, create_floating_menu_shadows, create_icon_menu_row, create_menu_panel,
-    create_menu_panel_height, create_menu_panel_height_at_scale, create_menu_row,
-    create_menu_scroll_content, create_menu_separator, create_native_menu_panel,
-    create_popup_shadow, create_positioned_menu_panel,
+    METRO_MENU_SEPARATOR_HEIGHT, METRO_POPUP_SHADOW_INSET, DragPreview, IconMenuRow, MenuPanel,
+    MenuRow, MenuScrollContent, MenuSeparator, create_compact_menu_shadow,
+    create_floating_menu_shadows, create_menu_panel_height, create_menu_panel_height_at_scale,
+    create_popup_shadow,
 };
 pub use motion::{
     MIN_LOOP_PERIOD, light_sweep_bar, lighten, loop_motion, shimmer_highlights, shimmer_text,
@@ -66,24 +58,42 @@ pub use motion::{
 };
 pub use panel::{
     PANEL_FILTER_BAR_PADDING, PANEL_FILTER_ICON_SIZE, PANEL_FILTER_INPUT_HEIGHT,
-    create_panel_filter_bar, create_panel_filter_indicator, create_panel_filter_input,
+    PanelFilterBar, PanelFilterIndicator, PanelFilterInput,
 };
-pub use scrollbar::{ScrollbarGeometry, create_panel_scrollbar, create_scrollbar_geometry};
-pub use select_scroll::{SelectScrollState, create_select_scroll_area};
-pub use status::{create_meter, create_status_shortcut_badge, create_status_workspace_width_limit};
-pub use tab::{create_tab_bar, create_tab_close_button, create_tab_item, create_tab_title};
+pub use scrollbar::{PanelScrollbar, ScrollbarGeometry, create_scrollbar_geometry};
+pub use select::{
+    METRO_SELECT_GAP, METRO_SELECT_MENU_PADDING, METRO_SELECT_ROW_HEIGHT, Select, SelectMenu,
+    SelectOption, SelectPopup, SelectScrollState, select_indicator, select_menu_height,
+    select_menu_height_at_scale, select_option, select_popup_rect, select_popup_rect_fit,
+    select_requested_height, select_trigger_shell, select_value,
+};
+pub use slider::{
+    SLIDER_THUMB_HEIGHT, SLIDER_THUMB_INSET, SLIDER_THUMB_WIDTH, Slider,
+    slider_fraction_from_position,
+};
+pub use status::{Meter, StatusShortcutBadge, status_workspace_width_limit};
+pub use switch::{
+    SWITCH_HIT_PADDING, SWITCH_THUMB_SIZE, SWITCH_TRACK_HEIGHT, SWITCH_TRACK_INSET,
+    SWITCH_TRACK_WIDTH, Switch,
+};
+pub use tab::{TabCloseButton, TabTitle, create_tab_bar, create_tab_item};
 pub use table::{
-    MetroTableColumn, create_table_cell, create_table_header, create_table_header_cell,
-    create_table_resizer, create_table_row,
+    MetroTableColumn, TableCell, TableHeader, TableHeaderCell, TableResizer, TableRow,
 };
-pub use text_edit::{
-    EditableTextColors, ImeEdit, TextEdit, byte_to_utf16, clamp_selection, commit_ime_edit,
-    ime_replacement_range, line_end, line_start, next_grapheme, next_word, previous_grapheme,
-    previous_word, render_editable_text, utf16_range, utf16_to_byte,
+pub(crate) mod input;
+
+pub use input::{
+    EditRun, ImeEdit, NumberField, NumberKeyAction, NumberStepperColors, TextEdit, TextField,
+    edit_run_for_key,
+    byte_to_utf16, clamped_selection, commit_ime_edit,
+    ime_replacement_range,
+    line_end, line_start, next_grapheme, next_word, previous_grapheme, previous_word,
+    number_stepper_arrow_color, number_stepper_colors, render_number_value,
+    utf16_range, utf16_to_byte,
 };
 pub use tooltip::{
     METRO_COMPACT_SHADOW_INSET, METRO_TOOLTIP_DELAY, MetroTooltip, create_compact_popup_shadow,
-    dismiss_metro_tooltips, with_metro_table_tooltip, with_metro_tooltip,
+    dismiss_metro_tooltips, with_metro_table_tooltip, with_tooltip,
 };
 
 static UI_FONT_OVERRIDE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
@@ -187,41 +197,41 @@ mod public_create_api_tests {
     use term_theme::{MetroTheme, MetroThemeMode};
 
     #[test]
-    fn stateful_icon_and_geometry_functions_are_exported_with_create_names() {
+    fn stateful_icon_and_geometry_functions_are_exported() {
         let ui = MetroTheme::for_mode(MetroThemeMode::Dark).ui;
-        let _: gpui::Stateful<gpui::Div> = create_primary_button("primary", &ui);
-        let _: gpui::Stateful<gpui::Div> = create_select_trigger("trigger", &ui, false);
-        let _: gpui::Stateful<gpui::Div> = create_select_menu("menu", &ui);
-        let _: gpui::Stateful<gpui::Div> = create_select_option("option", &ui, false);
-        let _: gpui::Stateful<gpui::Div> = create_switch("switch", true, &ui);
+        let _: Button = Button::primary("primary", &ui);
+        let _: gpui::Stateful<gpui::Div> = select_trigger_shell("trigger", &ui, false);
+        let _: SelectMenu = SelectMenu::new("menu", &ui);
+        let _: SelectPopup = SelectPopup::at("popup", &ui, 0.0, 0.0, 148.0, 88.0);
+        let _: gpui::Stateful<gpui::Div> = select_option("option", &ui, false);
+        let _: Switch = Switch::new("switch", true, &ui);
         let _: gpui::Svg = create_icon(IconName::Folder, 14.0, to_hsla(ui.ink));
-        assert!(create_select_menu_height(3) > 0.0);
+        assert!(select_menu_height(3) > 0.0);
         assert_eq!(
-            create_select_requested_height(3, None),
-            create_select_menu_height(3)
+            select_requested_height(3, None),
+            select_menu_height(3)
         );
-        let _: (f32, f32, f32, bool) = create_select_popup_rect(0.0, 0.0, 100.0, 26.0, 50.0, 500.0);
+        let _: (f32, f32, f32, bool) = select_popup_rect(0.0, 0.0, 100.0, 26.0, 50.0, 500.0);
     }
 
     #[test]
     fn div_constructors_are_exported_with_create_names() {
         let ui = MetroTheme::for_mode(MetroThemeMode::Dark).ui;
-        let _: gpui::Div = create_dialog_body();
-        let _: gpui::Div = create_dialog_content();
-        let _: gpui::Div = create_dialog_footer(&ui);
-        let _: gpui::Div = create_dialog_embedded_titlebar(&ui, "Category", "Title", gpui::div());
-        let _: gpui::Div = create_dialog_padded_content();
-        let _: gpui::Div = create_drag_preview("Example", IconName::Folder, &ui);
-        let _: gpui::Div = create_menu_separator(&ui);
-        let _: gpui::Div = create_form_section();
-        let _: gpui::Div = create_form_label("Label", &ui);
-        let _: gpui::Div = create_form_hint("Hint", &ui);
-        let _: gpui::Div = create_form_readonly_select("Value", &ui);
-        let _: gpui::Div = create_input_icon_slot();
-        let _: gpui::Div = create_segmented_group(&ui);
-        let _: gpui::Div = create_form_preview(&ui);
-        let _: gpui::Div = create_form_readonly_slider("Value", &ui);
-        let _: gpui::Div = create_number_value_area();
-        let _: gpui::Div = create_number_stepper(16.0, to_hsla(ui.line), to_hsla(ui.control_bg));
+        let _: DialogBody = DialogBody::new();
+        let _: DialogContent = DialogContent::new();
+        let _: DialogFooter = DialogFooter::new(&ui);
+        let _: DialogTitlebar = DialogTitlebar::embedded(&ui, "Category", "Title", gpui::div());
+        let _: DialogPaddedContent = DialogPaddedContent::new();
+        let _: Dialog = Dialog::embedded(&ui, "Category", "Title").padded();
+        let _: DragPreview = DragPreview::new("Example", IconName::Folder, &ui);
+        let _: MenuSeparator = MenuSeparator::new(&ui);
+        let _: FormSection = FormSection::new();
+        let _: FormField = FormField::new(&ui);
+        let _: FormLabel = FormLabel::new("Label", &ui);
+        let _: FormHint = FormHint::new("Hint", &ui);
+        let _: Fieldset = Fieldset::new("Category", &ui);
+        let _: FormPreview = FormPreview::new(&ui);
+        let _: SegmentedGroup = SegmentedGroup::new(&ui);
+        let _: Slider = Slider::readonly("readonly-slider", "Value", &ui);
     }
 }

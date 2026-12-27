@@ -18,7 +18,7 @@ impl Workbench {
         disabled: bool,
         native_parent: Option<WindowHandle<Workbench>>,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> MenuRow {
         let ui = &self.theme.ui;
         let is_hovered = !disabled
             && (self.menu_state.hovered_menu_code == Some(code)
@@ -54,7 +54,7 @@ impl Workbench {
         let bounds_probe = row_bounds.clone();
         let hover_bounds = row_bounds.clone();
 
-        create_menu_row((id_prefix, usize::from(code)), row_bg)
+        MenuRow::new((id_prefix, usize::from(code)), row_bg)
             .child(
                 canvas(
                     move |bounds, _, _| bounds_probe.set(Some(bounds)),
@@ -231,7 +231,7 @@ impl Workbench {
             match row {
                 TopMenuRow::Separator => {
                     y_cursor += MENU_SEPARATOR_HEIGHT;
-                    row_elements.push(create_menu_separator(ui).into_any_element());
+                    row_elements.push(MenuSeparator::new(ui).into_any_element());
                 }
                 TopMenuRow::Item {
                     code,
@@ -270,7 +270,7 @@ impl Workbench {
         }
 
         let anim_seq = self.menu_state.menu_anim_seq;
-        let main_panel = term_ui::create_menu_panel("top-menu-dropdown", ui)
+        let main_panel = term_ui::MenuPanel::new("top-menu-dropdown", ui)
             .occlude()
             .absolute()
             .top(px(base_top))
@@ -283,7 +283,7 @@ impl Workbench {
             )
             .min((win_h - base_top - 4.0).max(80.0))))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(term_ui::create_menu_scroll_content("top-menu-scroll").children(row_elements))
+            .child(term_ui::MenuScrollContent::new("top-menu-scroll").children(row_elements))
             .with_animation(
                 ("top-menu-anim", anim_seq),
                 Animation::new(Duration::from_millis(120)).with_easing(|t| 1.0 - (1.0 - t).powi(4)),
@@ -307,7 +307,7 @@ impl Workbench {
             for srow in sub_rows {
                 match srow {
                     TopMenuRow::Separator => {
-                        sub_elements.push(create_menu_separator(ui).into_any_element());
+                        sub_elements.push(MenuSeparator::new(ui).into_any_element());
                     }
                     TopMenuRow::Item {
                         code,
@@ -338,7 +338,7 @@ impl Workbench {
                     }
                 }
             }
-            term_ui::create_menu_panel("top-submenu-dropdown", ui)
+            term_ui::MenuPanel::new("top-submenu-dropdown", ui)
                 .occlude()
                 .absolute()
                 .top(px(sub_top))

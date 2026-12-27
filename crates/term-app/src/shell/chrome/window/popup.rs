@@ -1,4 +1,4 @@
-//! 原生弹出窗口的 GPUI 渲染：顶部菜单、工作台弹层与对话框下拉弹层。
+//! 原生弹出窗口的 GPUI 渲染：顶部菜单与工作台弹层。
 
 use super::*;
 
@@ -34,7 +34,7 @@ impl Render for NativeTopMenuWindow {
                 .map(|row| match row {
                     TopMenuRow::Separator => {
                         cursor += MENU_SEPARATOR_HEIGHT;
-                        create_menu_separator(ui).into_any_element()
+                        MenuSeparator::new(ui).into_any_element()
                     }
                     TopMenuRow::Item {
                         code,
@@ -72,7 +72,7 @@ impl Render for NativeTopMenuWindow {
                 })
                 .collect();
             let panel = native_menu_panel("native-top-menu", ui, window).child(
-                term_ui::create_menu_scroll_content("native-top-menu-scroll").children(elements),
+                term_ui::MenuScrollContent::new("native-top-menu-scroll").children(elements),
             );
             if self.submenu.is_some() {
                 div()
@@ -193,7 +193,7 @@ impl WorkbenchNativePopupWindow {
             native_menu_panel("native-terminal-more", ui, window)
                 .children(wb.terminal_more_items().into_iter().map(
                     |(action, icon, label, hint)| {
-                        let row = create_menu_row(
+                        let row = MenuRow::new(
                             ("native-terminal-more-item", action),
                             gpui::transparent_black(),
                         )
@@ -318,7 +318,7 @@ impl WorkbenchNativePopupWindow {
                 .children(items.into_iter().map(|(icon, label, action)| {
                     if let Some(icon) = icon {
                         let target = target.clone();
-                        create_menu_row(
+                        MenuRow::new(
                             ("native-explorer-item", action as usize),
                             gpui::transparent_black(),
                         )
@@ -347,7 +347,7 @@ impl WorkbenchNativePopupWindow {
                         }))
                         .into_any_element()
                     } else {
-                        create_menu_separator(&ui).into_any_element()
+                        MenuSeparator::new(&ui).into_any_element()
                     }
                 }))
                 .into_any_element()
@@ -376,7 +376,7 @@ impl WorkbenchNativePopupWindow {
             let ui = &wb.theme.ui;
             native_menu_panel("native-terminal-text-context", ui, window)
                 .child(
-                    term_ui::create_menu_scroll_content("native-terminal-text-scroll").children(
+                    term_ui::MenuScrollContent::new("native-terminal-text-scroll").children(
                         terminal_text_menu_entries(
                             "native-terminal-text-item",
                             selected,
@@ -532,7 +532,7 @@ impl WorkbenchNativePopupWindow {
                         }))
                     }),
                 )
-                .child(create_menu_separator(ui))
+                .child(MenuSeparator::new(ui))
                 .children(wb.panel_registry.switcher().into_iter().enumerate().map(
                     |(i, plugin)| {
                         let view = plugin.view();
@@ -681,14 +681,14 @@ impl WorkbenchNativePopupWindow {
                     .into_iter()
                     .enumerate()
                     .map(|(i, (mode, selected, label))| {
-                        create_select_option(("native-sender-target", i), &ui, selected)
+                        select_option(("native-sender-target", i), &ui, selected)
                             .on_click(wcx.listener(move |wb, _, _, cx| {
                                 wb.sender_panel
                                     .update(cx, |panel, pcx| panel.set_target_mode(mode, pcx));
                                 wb.close_popovers();
                                 cx.notify();
                             }))
-                            .child(create_select_value(i18n(label)))
+                            .child(select_value(i18n(label)))
                             .into_any_element()
                     })
                     .collect(),
@@ -698,7 +698,7 @@ impl WorkbenchNativePopupWindow {
                         .into_iter()
                         .enumerate()
                         .map(|(i, secs)| {
-                            create_select_option(
+                            select_option(
                                 ("native-monitor-interval", i),
                                 &ui,
                                 current == secs,
@@ -708,7 +708,7 @@ impl WorkbenchNativePopupWindow {
                                 wb.close_popovers();
                                 cx.notify();
                             }))
-                            .child(create_select_value(i18n_args(
+                            .child(select_value(i18n_args(
                                 "{secs} s",
                                 &[("secs", &secs.to_string())],
                             )))
@@ -720,18 +720,17 @@ impl WorkbenchNativePopupWindow {
             };
             (ui, rows)
         });
-        let overflow = create_select_menu_height_at_scale(rows.len(), window.scale_factor())
+        let overflow = select_menu_height_at_scale(rows.len(), window.scale_factor())
             > f32::from(window.viewport_size().height) + 0.5;
-        create_select_menu("workbench-native-select", &ui)
+        SelectMenu::new("workbench-native-select", &ui)
             .size_full()
             .font_family(Workbench::ui_font_family(window))
-            .child(create_select_scroll_area(
+            .scroll_rows(
                 "workbench-select-list",
                 rows,
                 &self.select_scroll,
-                &ui,
                 overflow,
-            ))
+            )
             .into_any_element()
     }
 }
@@ -777,443 +776,5 @@ impl Render for WorkbenchNativePopupWindow {
         } else {
             panel
         }
-    }
-}
-
-impl Render for DialogSelectPopupWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(dialog) = self.dialog.upgrade() else {
-            window.remove_window();
-            return div().into_any_element();
-        };
-        let parent = dialog.read(cx);
-        let wb = parent.workbench.read(cx);
-        if wb.dialog_state.native_confirmation_open || wb.layout.active_modal != Some(parent.modal)
-        {
-            window.remove_window();
-            return div().into_any_element();
-        }
-        let open = match self.kind {
-            DialogSelectPopup::Folder => {
-                dialog.read(cx).session_popup == Some(SessionPopup::Folder)
-            }
-            DialogSelectPopup::Shell => dialog.read(cx).session_popup == Some(SessionPopup::Shell),
-            DialogSelectPopup::Term => dialog.read(cx).session_popup == Some(SessionPopup::Term),
-            DialogSelectPopup::LogLevel => dialog.read(cx).workbench.read(cx).log_level_open,
-            DialogSelectPopup::AgentSound => dialog.read(cx).agent_sound_select_open,
-            DialogSelectPopup::TunnelSession => dialog.read(cx).tunnel_session_select_open,
-            DialogSelectPopup::TerminalColors => dialog.read(cx).terminal_colors_select_open,
-            DialogSelectPopup::TerminalFont => dialog.read(cx).workbench.read(cx).font_select_open,
-            DialogSelectPopup::UiFont => dialog.read(cx).workbench.read(cx).ui_font_select_open,
-            DialogSelectPopup::AuthMethod => dialog.read(cx).auth_method_select_open,
-            DialogSelectPopup::ProxyKind => dialog.read(cx).proxy_kind_select_open,
-            DialogSelectPopup::JumpProfile => dialog.read(cx).jump_profile_select_open,
-            DialogSelectPopup::JumpAuth => dialog.read(cx).jump_auth_select_open,
-        };
-        if !open {
-            window.remove_window();
-            return div().into_any_element();
-        }
-        let (ui, rows) = dialog.update(cx, |dlg, dcx| {
-            let wb = dlg.workbench.read(dcx);
-            let ui = wb.theme.ui;
-            let rows: Vec<AnyElement> = match self.kind {
-                DialogSelectPopup::Folder => {
-                    let selected = wb.draft_state.draft_parent_folder.clone();
-                    let rows = wb.explorer_picker_rows(&*dcx, &dlg.folder_picker_folded);
-                    rows.into_iter()
-                        .map(|row| {
-                            let is_selected = row.id == selected;
-                            dlg.render_folder_picker_row(row, is_selected, &ui, dcx)
-                                .into_any_element()
-                        })
-                        .collect()
-                }
-                DialogSelectPopup::Shell => {
-                    let selected = wb.draft_state.draft_session_host.clone();
-                    let mut choices =
-                        vec![(String::new(), i18n("Default shell ($SHELL)").to_owned())];
-                    choices.extend(
-                        available_local_shells()
-                            .into_iter()
-                            .map(|path| (path.clone(), path)),
-                    );
-                    choices
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (value, label))| {
-                            create_select_option(("native-shell-option", i), &ui, selected == value)
-                                .on_click(dcx.listener(move |dlg, _, _, dcx| {
-                                    dlg.session_popup = None;
-                                    let value = value.clone();
-                                    dlg.workbench.update(dcx, |wb, wcx| {
-                                        wb.draft_state.draft_session_host = value;
-                                        wb.active_input = ActiveTextInput::None;
-                                        wcx.notify();
-                                    });
-                                    dcx.notify();
-                                    dcx.stop_propagation();
-                                }))
-                                .child(create_select_value(label))
-                                .into_any_element()
-                        })
-                        .collect()
-                }
-                DialogSelectPopup::Term => {
-                    let selected = wb.draft_state.draft_session_term.clone();
-                    let mut choices =
-                        vec![(String::new(), i18n("Default (xterm-256color)").to_owned())];
-                    choices.extend(
-                        TERM_CHOICES
-                            .iter()
-                            .map(|term| ((*term).to_owned(), (*term).to_owned())),
-                    );
-                    choices
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (value, label))| {
-                            create_select_option(("native-term-option", i), &ui, selected == value)
-                                .on_click(dcx.listener(move |dlg, _, _, dcx| {
-                                    dlg.session_popup = None;
-                                    let value = value.clone();
-                                    dlg.workbench.update(dcx, |wb, wcx| {
-                                        wb.draft_state.draft_session_term = value;
-                                        wb.active_input = ActiveTextInput::None;
-                                        wcx.notify();
-                                    });
-                                    dcx.notify();
-                                    dcx.stop_propagation();
-                                }))
-                                .child(create_select_value(label))
-                                .into_any_element()
-                        })
-                        .collect()
-                }
-                DialogSelectPopup::LogLevel => {
-                    let selected = wb.log_draft.level;
-                    LogLevel::ALL
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, level)| {
-                            create_select_option(("native-log-option", i), &ui, selected == level)
-                                .on_click(dcx.listener(move |dlg, _, _, dcx| {
-                                    dlg.workbench.update(dcx, |wb, wcx| {
-                                        wb.log_draft.level = level;
-                                        wb.log_level_open = false;
-                                        wcx.notify();
-                                    });
-                                    dcx.notify();
-                                    dcx.stop_propagation();
-                                }))
-                                .child(create_select_value(level.label()))
-                                .when(selected == level, |el| el.child("✓"))
-                                .into_any_element()
-                        })
-                        .collect()
-                }
-                DialogSelectPopup::AgentSound => {
-                    let selected = if wb.preferences_draft.agent_sound
-                        == crate::shell::agent::AgentSound::Off
-                    {
-                        wb.preferences_draft.agent_sound_choice
-                    } else {
-                        wb.preferences_draft.agent_sound
-                    };
-                    crate::shell::agent::AgentSound::SELECTABLE
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, sound)| {
-                            create_select_option(
-                                ("native-agent-sound-option", i),
-                                &ui,
-                                sound == selected || i == dlg.agent_sound_highlight,
-                            )
-                            .on_click(dcx.listener(move |dlg, _, _, dcx| {
-                                dlg.agent_sound_select_open = false;
-                                dlg.agent_sound_error.clear();
-                                dlg.workbench.update(dcx, |wb, wcx| {
-                                    wb.preferences_draft.agent_sound_choice = sound;
-                                    if wb.preferences_draft.agent_sound
-                                        != crate::shell::agent::AgentSound::Off
-                                    {
-                                        wb.preferences_draft.agent_sound = sound;
-                                    }
-                                    wcx.notify();
-                                });
-                                dcx.notify();
-                                dcx.stop_propagation();
-                            }))
-                            .child(create_select_value(i18n(sound.label())))
-                            .into_any_element()
-                        })
-                        .collect()
-                }
-                DialogSelectPopup::TunnelSession => {
-                    let ssh_tabs: Vec<(String, String)> = wb
-                        .tabs
-                        .iter()
-                        .filter(|tab| tab.profile.transport == TransportKind::Ssh)
-                        .map(|tab| (tab.id.clone(), tab.title.clone()))
-                        .collect();
-                    let selected = wb
-                        .tunnels_panel
-                        .read(&*dcx)
-                        .draft()
-                        .session_tab
-                        .clone()
-                        .or_else(|| {
-                            wb.tabs
-                                .get(wb.active_tab_idx)
-                                .filter(|tab| tab.profile.transport == TransportKind::Ssh)
-                                .map(|tab| tab.id.clone())
-                        });
-                    ssh_tabs
-                        .into_iter()
-                        .enumerate()
-                        .map(|(row, (id, title))| {
-                            let is_selected = selected.as_ref() == Some(&id);
-                            create_select_option(
-                                ("native-tunnel-session-option", row),
-                                &ui,
-                                is_selected || row == dlg.tunnel_session_highlight,
-                            )
-                            .on_click(dcx.listener(move |dlg, _, _, dcx| {
-                                dlg.tunnel_session_select_open = false;
-                                dlg.workbench.update(dcx, |wb, wcx| {
-                                    wb.tunnels_panel.update(wcx, |panel, pcx| {
-                                        panel.draft_mut().session_tab = Some(id.clone());
-                                        pcx.notify();
-                                    });
-                                    wcx.notify();
-                                });
-                                dcx.notify();
-                                dcx.stop_propagation();
-                            }))
-                            .child(create_select_value(title))
-                            .into_any_element()
-                        })
-                        .collect()
-                }
-                DialogSelectPopup::TerminalColors => dlg
-                    .terminal_theme_choices
-                    .clone()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, choice)| {
-                        let preview = choice.scheme.clone();
-                        let invalid = choice.error.is_some();
-                        create_select_option(
-                            ("native-terminal-color-option", i),
-                            &ui,
-                            i == dlg.terminal_colors_highlight,
-                        )
-                        .gap(px(8.0))
-                        .on_click(dcx.listener(move |dlg, _, _, dcx| {
-                            dlg.select_terminal_colors(i, dcx);
-                            dcx.stop_propagation();
-                        }))
-                        .child(create_select_value(choice.label))
-                        .when(invalid, |el| {
-                            el.child(
-                                div()
-                                    .text_size(term_ui::ui_text_size(10.0))
-                                    .text_color(to_hsla(ui.muted))
-                                    .child(i18n("Invalid or missing")),
-                            )
-                        })
-                        .when_some(preview, |el, scheme| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .px(px(4.0))
-                                    .h(px(17.0))
-                                    .bg(to_hsla(scheme.background))
-                                    .child(
-                                        div()
-                                            .text_size(term_ui::ui_text_size(10.0))
-                                            .text_color(to_hsla(scheme.foreground))
-                                            .child("Aa"),
-                                    )
-                                    .children(scheme.ansi.into_iter().take(8).map(|color| {
-                                        div().w(px(6.0)).h(px(9.0)).bg(to_hsla(color))
-                                    })),
-                            )
-                        })
-                        .into_any_element()
-                    })
-                    .collect(),
-                DialogSelectPopup::TerminalFont | DialogSelectPopup::UiFont => {
-                    let ui_font = self.kind == DialogSelectPopup::UiFont;
-                    let selected = if ui_font {
-                        wb.preferences_draft.ui_font.clone()
-                    } else {
-                        wb.preferences_draft.terminal_font.clone()
-                    }
-                    .filter(|name| !name.trim().is_empty());
-                    let mut choices = vec![(None, i18n("Default").to_owned())];
-                    choices.extend(
-                        dlg.font_picker_fonts
-                            .iter()
-                            .cloned()
-                            .map(|name| (Some(name.clone()), name)),
-                    );
-                    choices
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (value, label))| {
-                            let is_selected = selected == value;
-                            create_select_option(("native-font-option", i), &ui, is_selected)
-                                .on_click(dcx.listener(move |dlg, _, _, dcx| {
-                                    dlg.workbench.update(dcx, |wb, wcx| {
-                                        if ui_font {
-                                            wb.preferences_draft.ui_font = value.clone();
-                                        } else {
-                                            wb.preferences_draft.terminal_font = value.clone();
-                                        }
-                                        wb.font_select_open = false;
-                                        wb.ui_font_select_open = false;
-                                        wcx.notify();
-                                    });
-                                    dcx.notify();
-                                    dcx.stop_propagation();
-                                }))
-                                .child(create_select_value(label))
-                                .into_any_element()
-                        })
-                        .collect()
-                }
-                DialogSelectPopup::AuthMethod | DialogSelectPopup::ProxyKind => {
-                    dlg.render_auth_proxy_options(self.kind, &ui, dcx)
-                }
-                DialogSelectPopup::JumpProfile => {
-                    let profiles = wb.ssh_explorer_profiles(dcx);
-                    let highlighted = dlg.jump_profile_highlight;
-                    profiles
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, profile)| {
-                            let label = format!(
-                                "{} · {}@{}:{}",
-                                profile.name,
-                                profile.username,
-                                profile.host,
-                                if profile.port == 0 { 22 } else { profile.port },
-                            );
-                            let added = wb.jump_profile_added(&profile);
-                            create_select_option(
-                                ("native-jump-profile-option", i),
-                                &ui,
-                                i == highlighted,
-                            )
-                            .on_click(dcx.listener(move |dlg, _, _, dcx| {
-                                let profile = profile.clone();
-                                // Multi-select: each click toggles this profile and the
-                                // menu stays open so several hops can be added at once.
-                                dlg.workbench.update(dcx, |wb, wcx| {
-                                    let result = wb.toggle_jump_host_from_profile(&profile);
-                                    wb.status_message = result.err().unwrap_or_default();
-                                    wcx.notify();
-                                });
-                                dcx.notify();
-                                dcx.stop_propagation();
-                            }))
-                            .child(create_select_value(label))
-                            .when(added, |el| {
-                                el.child(create_select_indicator(
-                                    IconName::Check,
-                                    14.0,
-                                    to_hsla(ui.ink),
-                                ))
-                            })
-                            .into_any_element()
-                        })
-                        .collect()
-                }
-                DialogSelectPopup::JumpAuth => {
-                    let selected = wb.draft_state.jump_auth;
-                    let highlighted = dlg.jump_auth_highlight;
-                    SshAuthPreference::ALL
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, choice)| {
-                            create_select_option(
-                                ("native-jump-auth-option", i),
-                                &ui,
-                                choice == selected || i == highlighted,
-                            )
-                            .on_click(dcx.listener(move |dlg, _, _, dcx| {
-                                dlg.jump_auth_select_open = false;
-                                dlg.workbench.update(dcx, |wb, wcx| {
-                                    wb.draft_state.jump_auth = choice;
-                                    if choice != SshAuthPreference::Password {
-                                        wb.draft_state.jump_password.zeroize();
-                                        wb.draft_state.jump_remember_password = false;
-                                    }
-                                    if !matches!(
-                                        choice,
-                                        SshAuthPreference::Auto | SshAuthPreference::PrivateKey
-                                    ) {
-                                        wb.draft_state.jump_identity_file.clear();
-                                    }
-                                    wcx.notify();
-                                });
-                                dcx.notify();
-                                dcx.stop_propagation();
-                            }))
-                            .child(create_select_value(i18n(choice.label())))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(term_ui::ui_text_size(11.0))
-                                    .text_color(to_hsla(ui.muted))
-                                    .child(i18n(choice.detail())),
-                            )
-                            .when(choice == selected, |el| el.child("✓"))
-                            .into_any_element()
-                        })
-                        .collect()
-                }
-            };
-            (ui, rows)
-        });
-        let height = px(create_select_menu_height_at_scale(
-            rows.len(),
-            window.scale_factor(),
-        ));
-        if self.kind == DialogSelectPopup::Folder && height != self.last_natural_height {
-            // Reopen against the anchor so a menu opening upwards stays attached
-            // when a branch changes the natural height (resize alone keeps its top fixed).
-            let parent_window = dialog
-                .read(cx)
-                .workbench
-                .read(cx)
-                .dialog_state
-                .dialog_window;
-            window.remove_window();
-            if let Some((_, handle)) = parent_window {
-                cx.defer(move |app| {
-                    let _ = handle.update(app, |dlg, window, dcx| {
-                        if dlg.session_popup == Some(SessionPopup::Folder) {
-                            dlg.show_folder_popup(window, dcx);
-                        }
-                    });
-                });
-            }
-            return div().into_any_element();
-        }
-        let overflow = height > window.viewport_size().height + px(0.5);
-        create_select_menu("folder-picker-popup", &ui)
-            .size_full()
-            .font_family(Workbench::ui_font_family(window))
-            .child(create_select_scroll_area(
-                "dialog-select-list",
-                rows,
-                &self.select_scroll,
-                &ui,
-                overflow,
-            ))
-            .into_any_element()
     }
 }

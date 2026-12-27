@@ -18,11 +18,15 @@ impl SendTarget for SenderLeaseTarget {
 
 pub(in crate::shell) struct SenderHostAdapter {
     workbench: WeakEntity<Workbench>,
+    status_events: term_ui::event::EventRegistrar,
 }
 
 impl SenderHostAdapter {
     pub(in crate::shell) fn new(workbench: WeakEntity<Workbench>) -> Self {
-        Self { workbench }
+        Self {
+            status_events: panel_host::status_registrar(workbench.clone()),
+            workbench,
+        }
     }
 }
 
@@ -35,7 +39,7 @@ impl SenderHost for SenderHostAdapter {
         self.workbench
             .upgrade()
             .map(|wb| wb.read(cx).mono_font_family.clone())
-            .unwrap_or_else(|| SharedString::from(BUNDLED_TERMINAL_FONT_FAMILY))
+            .unwrap_or_else(|| SharedString::from(DEFAULT_FONT_FAMILY))
     }
 
     fn is_locked(&self, cx: &App) -> bool {
@@ -88,7 +92,8 @@ impl SenderHost for SenderHostAdapter {
     }
 
     fn set_status(&self, cx: &mut App, message: String) {
-        panel_host::set_status(&self.workbench, cx, message);
+        self.status_events
+            .dispatch(&panel_host::StatusMessage::new(message), None, cx);
     }
 
     fn toggle_target_popover(&self, window: &mut Window, cx: &mut App) {

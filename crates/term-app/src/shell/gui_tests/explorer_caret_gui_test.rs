@@ -10,7 +10,7 @@ use term_explorer::ActiveField;
 fn caret_painted(wb: &Workbench, cx: &App, window: &Window) -> bool {
     let panel = wb.explorer_panel.read(cx);
     let text = panel.state().filter.clone();
-    let (anchor, cursor) = panel.edit_selection(&text);
+    let (anchor, cursor) = panel.edit_selection(ActiveField::Filter, &text);
     let selection = term_ui::selection_range(anchor, cursor);
     panel.caret_paintable(
         ActiveField::Filter,
@@ -81,7 +81,7 @@ fn explorer_filter_caret_blinks_resets_on_activity_and_hides_on_blur() {
                 // A non-empty selection suppresses the caret.
                 key(window, cx, "shift-left");
                 let panel = wb.read(cx).explorer_panel.read(cx);
-                let (a, c) = panel.edit_selection(&panel.state().filter.clone());
+                let (a, c) = panel.edit_selection(ActiveField::Filter, &panel.state().filter.clone());
                 if a == c {
                     return Err("shift-left did not create a selection".into());
                 }
@@ -113,7 +113,7 @@ fn explorer_filter_caret_blinks_resets_on_activity_and_hides_on_blur() {
                 if panel.state().filter != state.typed {
                     return Err("blur lost the filter text".into());
                 }
-                let preserved = panel.edit_selection(&state.typed);
+                let preserved = panel.edit_selection(ActiveField::Filter, &state.typed);
                 if preserved != state.selection {
                     return Err(format!(
                         "blur lost selection data: {preserved:?} != {:?}",

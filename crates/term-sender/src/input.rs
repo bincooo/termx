@@ -1,9 +1,17 @@
-//! Keyboard and IME editing for the Sender panel's editor and number fields.
-use crate::{ActiveField, NumberDraft, NumberField, Panel};
-use gpui::{Bounds, Context, Pixels, Window, point, px};
+//! Sender editor and number fields.
+//!
+//! The generic key pipeline lives in `term_ui::event` ([`TextFieldHost`]):
+//! the guard, the (multi-line) editing tail and the IME commit are
+//! provided there. This module only maps the editor buffer onto the
+//! generic editor and intercepts the business keys (run stop, dispatch,
+//! number stepping).
+use crate::{ActiveField, NumberField, Panel};
+use gpui::{Bounds, Context, Keystroke, Pixels, Window, point, px};
 use std::ops::Range;
 use term_i18n::i18n;
-use term_ui::{ImeTextField, TextEdit};
+use term_ui::ImeTextField;
+use term_ui::TextField;
+use term_ui::event::{Outcome, TextFieldHost};
 
 impl Panel {
     pub(crate) fn editor_selection(&self, text: &str) -> (usize, usize) {
@@ -21,137 +29,83 @@ impl Panel {
         cx: &mut Context<Self>,
     ) {
         self.start_number_edit(field, cx);
-        let name = key.key.to_ascii_lowercase();
-        if name == "enter" || name == "return" {
-            self.commit_number_edit(cx);
-            self.active_field = ActiveField::None;
-            cx.notify();
-            return;
-        }
-        if matches!(name.as_str(), "up" | "arrowup" | "down" | "arrowdown") {
-            self.commit_number_edit(cx);
-            let mult = if key.modifiers.shift { 10 } else { 1 };
-            let delta = if matches!(name.as_str(), "up" | "arrowup") {
-                mult
-            } else {
-                -mult
+        let decimal = field == NumberField::Interval
+            && self.state.granularity == crate::SendGranularity::Line;
+        let action = {
+            let Some(draft) = self.number_fields.get_mut(&field) else {
+                return;
             };
-            match field {
-                NumberField::Count => self.state.step_repeat(delta),
-                NumberField::Interval => self.state.step_interval(delta),
+            draft.apply_key(key, pasted.as_deref(), decimal, &mut *cx)
+        };
+        match action {
+            term_ui::NumberKeyAction::Commit => {
+                self.commit_number_edit(cx);
+                self.active_field = ActiveField::None;
+                cx.notify();
+                return;
             }
-            let text = self.number_value_text(field);
-            self.number_draft = Some(NumberDraft::new(field, text));
-            self.active_field = ActiveField::Number(field);
-        } else {
-            let decimal = field == NumberField::Interval
-                && self.state.granularity == crate::SendGranularity::Line;
-            if let Some(draft) = self.number_draft.as_mut() {
-                let command = key.modifiers.control || key.modifiers.platform;
-                if command && name == "a" {
-                    draft.edit("select-all", None, decimal);
-                } else if command && matches!(name.as_str(), "c" | "x") {
-                    let range = draft.selection();
-                    if !range.is_empty() {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                            draft.text[range.clone()].to_string(),
-                        ));
-                        if name == "x" {
-                            draft.edit("delete", None, decimal);
-                        }
-                    }
-                } else if let Some(text) = pasted.as_deref() {
-                    draft.edit("insert", Some(text), decimal);
-                } else if matches!(
-                    name.as_str(),
-                    "left"
-                        | "arrowleft"
-                        | "right"
-                        | "arrowright"
-                        | "home"
-                        | "end"
-                        | "backspace"
-                        | "delete"
-                ) {
-                    if matches!(
-                        name.as_str(),
-                        "left" | "arrowleft" | "right" | "arrowright" | "home" | "end"
-                    ) {
-                        draft.move_cursor(&name, key.modifiers.shift);
-                    } else {
-                        draft.edit(&name, None, decimal);
-                    }
-                } else if !command && !key.modifiers.alt {
-                    draft.edit("insert", key.key_char.as_deref(), decimal);
+            term_ui::NumberKeyAction::Step(delta) => {
+                self.commit_number_edit(cx);
+                match field {
+                    NumberField::Count => self.state.step_repeat(delta),
+                    NumberField::Interval => self.state.step_interval(delta),
                 }
+                self.start_number_edit(field, cx);
             }
+            term_ui::NumberKeyAction::Edited => {}
         }
         self.reset_caret();
         cx.notify();
     }
+}
 
-    pub(crate) fn handle_editor_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) {
-        let mut text = self.state.buffer.clone();
-        let (anchor, cursor) = self.editor_selection(&text);
-        self.edit_anchor = anchor;
-        self.state.cursor = cursor;
-        let mut edit = TextEdit::new(&mut text, &mut self.edit_anchor, &mut self.state.cursor);
-        let cmd = ks.modifiers.control || ks.modifiers.platform;
-        let shift = ks.modifiers.shift;
-        match ks.key.to_ascii_lowercase().as_str() {
-            "a" if cmd => edit.select_all(),
-            name @ ("c" | "x") if cmd => edit.copy(name == "x", cx),
-            "left" | "arrowleft" => edit.move_left(shift, cmd),
-            "right" | "arrowright" => edit.move_right(shift, cmd),
-            "home" => edit.move_to(term_ui::line_start(edit.text, *edit.cursor), shift),
-            "end" => edit.move_to(term_ui::line_end(edit.text, *edit.cursor), shift),
-            "up" | "arrowup" => edit.move_to(line_above(edit.text, *edit.cursor), shift),
-            "down" | "arrowdown" => edit.move_to(line_below(edit.text, *edit.cursor), shift),
-            name => {
-                let plain = !cmd && !ks.modifiers.alt;
-                let replacement = if cmd && name == "v" {
-                    cx.read_from_clipboard().and_then(|v| v.text())
-                } else if plain && name == "enter" {
-                    Some("\n".to_string())
-                } else if plain && name == "tab" {
-                    Some("  ".to_string())
-                } else if plain {
-                    ks.key_char.clone()
-                } else {
-                    None
-                };
-                if let Some(value) = replacement {
-                    edit.insert(&normalize_newlines(&value));
-                } else if name == "backspace" || name == "delete" {
-                    edit.delete(name == "delete", cmd);
-                }
-            }
-        }
-        self.state.buffer = text;
-        self.state.cursor = self.state.cursor.min(self.state.buffer.len());
-        self.edit_anchor = self.edit_anchor.min(self.state.buffer.len());
-        self.ime_marked = None;
-        self.reset_caret();
-        cx.stop_propagation();
-        cx.notify();
+impl TextFieldHost for Panel {
+    fn registrar_mut(&mut self) -> &mut term_ui::event::EventRegistrar {
+        &mut self.events
     }
 
-    pub(crate) fn on_key_down(
+    /// Maps the editor buffer onto the generic text editor (only while the
+    /// editor field is active; number fields are business-handled).
+    fn active_text_field(&mut self) -> Option<TextField<'_>> {
+        match self.active_field {
+            ActiveField::Editor => {
+                // `state.buffer` resolves through `DerefMut`, borrowing all
+                // of `state` and conflicting with `state.cursor`; destructure
+                // and borrow the real fields (`panel.buffer`, `cursor`)
+                // disjointly instead.
+                let Self {
+                    state,
+                    editor_field,
+                    ..
+                } = self;
+                Some(
+                    editor_field
+                        .engine_with_text_and_cursor(&mut state.panel.buffer, &mut state.cursor),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn text_field_focused(&self) -> bool {
+        self.active_field != ActiveField::None
+    }
+
+    fn restart_caret(&mut self) {
+        self.reset_caret();
+    }
+
+    fn multiline_text_editor(&self) -> bool {
+        true
+    }
+
+    fn business_text_key(
         &mut self,
-        event: &gpui::KeyDownEvent,
+        ks: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let ks = &event.keystroke;
-        if self.active_field != ActiveField::None
-            && ks.key_char.is_some()
-            && !ks.modifiers.control
-            && !ks.modifiers.alt
-            && !ks.modifiers.platform
-        {
-            cx.stop_propagation();
-        }
-        if ks.key == "escape" {
+    ) -> Option<Outcome> {
+        if term_ui::event::is_escape_key(ks) {
             if self.active_field == ActiveField::Editor && self.state.is_running {
                 self.state.stop_run();
                 self.state.run_id = None;
@@ -161,64 +115,85 @@ impl Panel {
                 );
                 cx.stop_propagation();
                 cx.notify();
-                return;
+                return Some(Outcome::Handled);
             }
             if self.active_field != ActiveField::None {
                 self.commit_number_edit(cx);
                 self.active_field = ActiveField::None;
-                self.ime_marked = None;
+                self.active_value = None;
+                self.editor_field.clear_marked();
                 self.host.close_popovers(cx);
                 self.host.focus_terminal(window, cx);
                 cx.notify();
             }
-            return;
+            return Some(Outcome::Handled);
         }
-        if self.active_field == ActiveField::None {
-            return;
-        }
-        self.reset_caret();
-        let clip_paste = if (ks.modifiers.control || ks.modifiers.platform)
-            && ks.key.eq_ignore_ascii_case("v")
+        // Value-control redo/undo (focused value field, no text activity).
+        if term_ui::event::is_redo_key(ks)
+            && self.active_field == ActiveField::None
+            && self.redo_active_value(cx)
         {
-            cx.read_from_clipboard().and_then(|it| it.text())
-        } else {
-            None
-        };
+            cx.stop_propagation();
+            return Some(Outcome::Handled);
+        }
+        if term_ui::event::is_undo_key(ks)
+            && self.active_field == ActiveField::None
+            && self.undo_active_value(cx)
+        {
+            cx.stop_propagation();
+            return Some(Outcome::Handled);
+        }
         match self.active_field {
             ActiveField::Editor => {
+                // Ctrl+Enter only (not Return): this is the editor's send
+                // shortcut, a deliberate difference from is_enter_key.
                 if ks.modifiers.control && ks.key == "enter" {
+                    self.reset_caret();
                     self.dispatch(cx);
-                    return;
+                    Some(Outcome::Handled)
+                } else {
+                    None
                 }
-                self.handle_editor_key(ks, cx);
             }
             ActiveField::Number(field) => {
+                let clip_paste = if (ks.modifiers.control || ks.modifiers.platform)
+                    && ks.key.eq_ignore_ascii_case("v")
+                {
+                    cx.read_from_clipboard().and_then(|it| it.text())
+                } else {
+                    None
+                };
                 self.handle_number_key(field, ks, clip_paste, cx);
                 cx.stop_propagation();
+                Some(Outcome::Handled)
             }
-            ActiveField::None => {}
+            ActiveField::None => None,
         }
     }
 }
 
 impl ImeTextField for Panel {
     fn ime_text(&self) -> Option<&str> {
-        (self.active_field == ActiveField::Editor).then_some(self.state.buffer.as_str())
+        match self.active_field {
+            ActiveField::Editor => Some(self.state.buffer.as_str()),
+            _ => None,
+        }
     }
 
     fn ime_selection(&self, text: &str) -> (usize, usize) {
+        // Gated variant of the generic selection: outside the editor the
+        // IME reports the end of the buffer (see `editor_selection`).
         self.editor_selection(text)
     }
 
     fn ime_marked_range(&self) -> Option<Range<usize>> {
-        if self.ime_field != self.active_field {
-            return None;
-        }
-        self.ime_marked.clone()
+        (self.active_field == ActiveField::Editor)
+            .then(|| self.editor_field.marked().clone())
+            .flatten()
     }
 
     fn ime_unmark(&mut self) {
-        self.ime_marked = None;
+        self.editor_field.clear_marked();
     }
 
     fn ime_replace(
@@ -229,26 +204,8 @@ impl ImeTextField for Panel {
         new_selection: Option<Range<usize>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(current) = self.ime_text() else {
-            return;
-        };
-        let marked = (self.ime_field == self.active_field)
-            .then(|| self.ime_marked.clone())
-            .flatten();
-        let replace =
-            term_ui::ime_replacement_range(current, range, marked, self.editor_selection(current));
-        let clean = normalize_newlines(replacement);
-        let Some(edit) =
-            term_ui::commit_ime_edit(&mut self.state.buffer, replace, &clean, mark, new_selection)
-        else {
-            return;
-        };
-        self.edit_anchor = edit.anchor;
-        self.state.cursor = edit.cursor;
-        self.ime_field = ActiveField::Editor;
-        self.ime_marked = edit.marked;
-        self.reset_caret();
-        cx.notify();
+        let marked = self.ime_marked_range();
+        self.ime_replace_ungated(marked, range, replacement, mark, new_selection, cx);
     }
 
     fn ime_caret_bounds(&self, before: &str, element: Bounds<Pixels>) -> Bounds<Pixels> {
@@ -267,43 +224,3 @@ impl ImeTextField for Panel {
 }
 
 term_ui::impl_ime_text_input!(Panel);
-
-fn normalize_newlines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-/// Caret position one line up at the same character column, or `cursor` on the first line.
-fn line_above(text: &str, cursor: usize) -> usize {
-    let start = term_ui::line_start(text, cursor);
-    if start == 0 {
-        return cursor;
-    }
-    let column = text[start..cursor].chars().count();
-    column_offset(
-        text,
-        term_ui::line_start(text, start - 1),
-        start - 1,
-        column,
-    )
-}
-
-/// Caret position one line down at the same character column, or `cursor` on the last line.
-fn line_below(text: &str, cursor: usize) -> usize {
-    let end = term_ui::line_end(text, cursor);
-    if end == text.len() {
-        return cursor;
-    }
-    let column = text[term_ui::line_start(text, cursor)..cursor]
-        .chars()
-        .count();
-    column_offset(text, end + 1, term_ui::line_end(text, end + 1), column)
-}
-
-/// Byte offset of character `column` within `start..end`, or `end` when the line is shorter.
-fn column_offset(text: &str, start: usize, end: usize, column: usize) -> usize {
-    start
-        + text[start..end]
-            .char_indices()
-            .nth(column)
-            .map_or(end - start, |(i, _)| i)
-}

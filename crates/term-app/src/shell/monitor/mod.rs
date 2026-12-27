@@ -3,17 +3,19 @@ use super::*;
 use term_core::SharedSshLease;
 #[cfg(test)]
 use term_monitor::Panel as MonitorPanel;
-use term_monitor::{
-    Host as MonitorHost, MonitorProcessAction, MonitorProcessTarget, MonitorSource,
-};
+use term_monitor::{Host as MonitorHost, MonitorProcessAction, MonitorProcessTarget, MonitorSource};
 
 pub(in crate::shell) struct MonitorHostAdapter {
     workbench: WeakEntity<Workbench>,
+    status_events: term_ui::event::EventRegistrar,
 }
 
 impl MonitorHostAdapter {
     pub(in crate::shell) fn new(workbench: WeakEntity<Workbench>) -> Self {
-        Self { workbench }
+        Self {
+            status_events: panel_host::status_registrar(workbench.clone()),
+            workbench,
+        }
     }
 }
 
@@ -107,7 +109,8 @@ impl MonitorHost for MonitorHostAdapter {
     }
 
     fn set_status(&self, cx: &mut App, message: String) {
-        panel_host::set_status(&self.workbench, cx, message);
+        self.status_events
+            .dispatch(&panel_host::StatusMessage::new(message), None, cx);
     }
 
     fn ask_process_signal(

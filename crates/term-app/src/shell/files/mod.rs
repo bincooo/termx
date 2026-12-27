@@ -2,15 +2,19 @@
 //! callbacks defer layout-mutating work to avoid nested entity leases.
 use super::*;
 use term_core::SharedSshLease;
-use term_files::{FilerMenuRow, FilesPopup, FilesSource, Host as FilesHost};
+use term_filer::{FilerMenuRow, FilesPopup, FilesSource, Host as FilesHost};
 
 pub(in crate::shell) struct FilesHostAdapter {
     workbench: WeakEntity<Workbench>,
+    status_events: term_ui::event::EventRegistrar,
 }
 
 impl FilesHostAdapter {
     pub(in crate::shell) fn new(workbench: WeakEntity<Workbench>) -> Self {
-        Self { workbench }
+        Self {
+            status_events: panel_host::status_registrar(workbench.clone()),
+            workbench,
+        }
     }
 }
 
@@ -113,7 +117,8 @@ impl FilesHost for FilesHostAdapter {
     }
 
     fn set_status(&self, cx: &mut App, message: String) {
-        panel_host::set_status(&self.workbench, cx, message);
+        self.status_events
+            .dispatch(&panel_host::StatusMessage::new(message), None, cx);
     }
 
     fn status_message(&self, cx: &App) -> String {

@@ -2,9 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use term_core::{
-    ConnectionProfile, SharedSshLease, TransportKind,
-    tunnel::{LocalKind, TunnelHandle},
+use term_core::{ConnectionProfile, SharedSshLease, TransportKind, tunnel::{LocalKind, TunnelHandle},
 };
 
 pub const MAX_TUNNELS: usize = 64;

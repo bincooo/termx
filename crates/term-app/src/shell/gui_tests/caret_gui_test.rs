@@ -14,12 +14,12 @@ impl Render for CaretProbe {
         let field = ActiveTextInput::NewSessionName;
         let text = wb.draft_state.draft_session_name.clone();
         let focus = CaretFocus::new(&self.focus, window);
-        let content = wb.edit_value_view(focus, field, &text, &text);
-        let input = wb.interactive_edit_value(
+        let input = wb.text_field(
+            focus,
             field,
             text.clone(),
+            text.clone(),
             0,
-            content,
             self.workbench.clone(),
             self.focus.clone(),
         );
@@ -34,7 +34,23 @@ impl Render for CaretProbe {
             })
             .p(px(20.0))
             .child(
-                create_form_text_input("caret-probe-input", &wb.theme.ui, wb.active_input == field)
+                form_field_surface(
+                    div()
+                        .id("caret-probe-input")
+                        .relative()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .px(px(METRO_INPUT_INSET)),
+                    &wb.theme.ui,
+                    wb.active_input == field,
+                )
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .cursor_text()
+                .text_size(term_ui::ui_text_size(12.0))
+                .text_color(to_hsla(wb.theme.ui.ink))
+                .h(px(METRO_COMPACT_FORM_HEIGHT))
                     .w(px(160.0))
                     .child(input),
             )
@@ -208,7 +224,7 @@ fn dialog_input_caret_blinks_resets_on_activity_and_hides_on_blur() {
                         if wb.draft_state.draft_session_name != state.typed {
                             return Err("blur lost the input text".into());
                         }
-                        let selection = (wb.edit_anchor, wb.edit_cursor);
+                        let selection = wb.edit_selection(field, &wb.draft_state.draft_session_name);
                         if selection != state.selection {
                             return Err(format!(
                                 "blur lost selection data: {selection:?} != {:?}",

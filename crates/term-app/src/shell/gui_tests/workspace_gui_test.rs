@@ -963,7 +963,7 @@ fn save_multi_workspace_state() {
                             panel.state_mut().filer.follow_terminal = false;
                             panel.state_mut().filer.navigate_to(&path);
                             let draft = panel.state().filer.current_dir.display().to_string();
-                            panel.state_mut().path_draft = draft;
+                            panel.state_mut().path_draft.set_text(draft);
                         });
                         wb.tabs[0].title = "MOVED_PERSIST".into();
                         if !wb.dock_panes.split_pane(DockZone::Left, 0)
@@ -987,7 +987,7 @@ fn save_multi_workspace_state() {
                             panel.state_mut().filer.follow_terminal = false;
                             panel.state_mut().filer.navigate_to(&path);
                             let draft = panel.state().filer.current_dir.display().to_string();
-                            panel.state_mut().path_draft = draft;
+                            panel.state_mut().path_draft.set_text(draft);
                         });
                         wb.switch_window(0, window, cx);
                         if !wb
@@ -1098,13 +1098,13 @@ fn restore_multi_workspace_state_in_new_process() {
                             .is_none_or(|s| {
                                 let dir = s
                                     .filer_state
-                                    .fragment(term_panel_api::PANEL_STATE_WORKSPACE)
+                                    .fragment(term_core::panel_api::PANEL_STATE_WORKSPACE)
                                     .and_then(|v| v.get("current_dir"))
                                     .and_then(|v| v.as_str())
                                     .map(std::path::PathBuf::from);
                                 let follow = s
                                     .filer_state
-                                    .fragment(term_panel_api::PANEL_STATE_PERSISTED)
+                                    .fragment(term_core::panel_api::PANEL_STATE_PERSISTED)
                                     .and_then(|v| v.get("filer_follow_terminal"))
                                     .and_then(|v| v.as_bool())
                                     .unwrap_or(true);

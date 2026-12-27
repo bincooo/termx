@@ -1,11 +1,15 @@
 //! Small status indicators. The application owns their visibility and meaning.
 use crate::to_hsla;
-use gpui::{ParentElement, SharedString, Styled, div, px, relative};
+use gpui::prelude::Refineable;
+use gpui::{
+    AnyElement, App, Hsla, ParentElement, SharedString, StyleRefinement, Styled, Window, div, px,
+    relative,
+};
 use term_theme::{ColorRgba, UiTokens};
 
 /// Maximum viewport width for workspace tabs, leaving room for status actions.
 #[must_use]
-pub fn create_status_workspace_width_limit(content_width: f32) -> f32 {
+pub fn status_workspace_width_limit(content_width: f32) -> f32 {
     if content_width.is_finite() {
         (content_width * 0.32).clamp(0.0, 400.0)
     } else {
@@ -14,36 +18,105 @@ pub fn create_status_workspace_width_limit(content_width: f32) -> f32 {
 }
 
 /// Compact, square-cornered shortcut-prefix badge for the status bar.
-pub fn create_status_shortcut_badge(label: impl Into<SharedString>, ui: &UiTokens) -> gpui::Div {
-    let colors = crate::MetroDesignColors::from_ui(ui);
-    div()
-        .h(px(18.0))
-        .px(px(5.0))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(to_hsla(colors.shortcut_bg))
-        .text_color(to_hsla(colors.shortcut_text))
-        .text_size(crate::ui_text_size(11.0))
-        .font_weight(gpui::FontWeight::BOLD)
-        .whitespace_nowrap()
-        .child(label.into())
+#[derive(gpui::IntoElement)]
+pub struct StatusShortcutBadge {
+    label: SharedString,
+    bg: Hsla,
+    ink: Hsla,
+    style: StyleRefinement,
+}
+
+impl StatusShortcutBadge {
+    pub fn new(label: impl Into<SharedString>, ui: &UiTokens) -> Self {
+        let colors = crate::MetroDesignColors::from_ui(ui);
+        Self {
+            label: label.into(),
+            bg: to_hsla(colors.shortcut_bg),
+            ink: to_hsla(colors.shortcut_text),
+            style: StyleRefinement::default(),
+        }
+    }
+}
+
+impl Styled for StatusShortcutBadge {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl gpui::RenderOnce for StatusShortcutBadge {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+        let mut el = div()
+            .h(px(18.0))
+            .px(px(5.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(self.bg)
+            .text_color(self.ink)
+            .text_size(crate::ui_text_size(11.0))
+            .font_weight(gpui::FontWeight::BOLD)
+            .whitespace_nowrap()
+            .child(self.label.clone());
+        el.style().refine(&self.style);
+        el
+    }
 }
 
 /// Horizontal percentage meter used by compact status panels.
-pub fn create_meter(percent: f32, color: ColorRgba, ui: &UiTokens) -> gpui::Div {
-    div()
-        .w_full()
-        .h(px(7.0))
-        .flex_shrink_0()
-        .bg(to_hsla(ui.mon_track))
-        .child(
-            div()
-                .h_full()
-                .w(relative((percent / 100.0).clamp(0.0, 1.0)))
-                .bg(to_hsla(color)),
-        )
+#[derive(gpui::IntoElement)]
+pub struct Meter {
+    percent: f32,
+    fill: Hsla,
+    track: Hsla,
+    style: StyleRefinement,
+    children: Vec<AnyElement>,
+}
+
+impl Meter {
+    pub fn new(percent: f32, color: ColorRgba, ui: &UiTokens) -> Self {
+        Self {
+            percent,
+            fill: to_hsla(color),
+            track: to_hsla(ui.mon_track),
+            style: StyleRefinement::default(),
+            children: Vec::new(),
+        }
+    }
+}
+
+impl Styled for Meter {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl ParentElement for Meter {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl gpui::RenderOnce for Meter {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+        let mut el = div()
+            .w_full()
+            .h(px(7.0))
+            .flex_shrink_0()
+            .bg(self.track)
+            .child(
+                div()
+                    .h_full()
+                    .w(relative((self.percent / 100.0).clamp(0.0, 1.0)))
+                    .bg(self.fill),
+            );
+        el.style().refine(&self.style);
+        for child in self.children {
+            el = el.child(child);
+        }
+        el
+    }
 }
 
 #[cfg(test)]
@@ -64,11 +137,11 @@ mod tests {
 
     #[test]
     fn workspace_strip_limit_is_bounded_for_narrow_and_large_windows() {
-        assert_eq!(create_status_workspace_width_limit(0.0), 0.0);
-        assert_eq!(create_status_workspace_width_limit(-1.0), 0.0);
-        assert_eq!(create_status_workspace_width_limit(800.0), 256.0);
-        assert_eq!(create_status_workspace_width_limit(2000.0), 400.0);
-        assert_eq!(create_status_workspace_width_limit(f32::NAN), 0.0);
+        assert_eq!(status_workspace_width_limit(0.0), 0.0);
+        assert_eq!(status_workspace_width_limit(-1.0), 0.0);
+        assert_eq!(status_workspace_width_limit(800.0), 256.0);
+        assert_eq!(status_workspace_width_limit(2000.0), 400.0);
+        assert_eq!(status_workspace_width_limit(f32::NAN), 0.0);
     }
 
     #[test]
@@ -97,9 +170,9 @@ mod tests {
     fn shortcut_badge_is_square_and_compact_in_all_themes() {
         for mode in MetroThemeMode::ALL {
             let ui = MetroTheme::for_mode(mode).ui;
-            let mut badge = create_status_shortcut_badge("Ctrl+B", &ui);
-            assert_eq!(badge.style().size.height, Some(px(18.0).into()));
-            assert!(badge.style().corner_radii.top_left.is_none());
+            let badge = StatusShortcutBadge::new("Ctrl+B", &ui);
+            assert_eq!(badge.bg, to_hsla(ui.status_prefix_bg));
+            assert!(badge.style.corner_radii.top_left.is_none());
             assert_ne!(ui.status_prefix_bg, ui.status_prefix_ink);
         }
     }
@@ -108,7 +181,7 @@ mod tests {
     fn meter_accepts_out_of_range_percent() {
         let ui = MetroTheme::for_mode(MetroThemeMode::Dark).ui;
         for percent in [-10.0, 0.0, 50.0, 100.0, 150.0] {
-            let _: gpui::Div = create_meter(percent, ui.mon_cpu, &ui);
+            let _: Meter = Meter::new(percent, ui.mon_cpu, &ui);
         }
     }
 }

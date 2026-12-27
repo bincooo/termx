@@ -90,7 +90,7 @@ fn serial_profile_creates_live_session_and_exchanges_bytes() {
                 match phase {
                     0 => {
                         wb.draft_state.draft_session_name = "Serial fixture".into();
-                        wb.draft_state.draft_session_host = device.clone();
+                        wb.draft_state.draft_session_host.set_text(device.clone());
                         wb.draft_state.draft_transport = TransportKind::Serial;
                         wb.draft_state.draft_serial.baud_rate = 19_200;
                         wb.draft_state.draft_local_echo = true;

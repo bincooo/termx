@@ -10,9 +10,8 @@ pub use view::{SessionDrag, context_menu_rows};
 
 use gpui::{AnyElement, App, Context, FocusHandle, Focusable, ScrollHandle, Window};
 use serde_json::Value;
-use std::ops::Range;
 use std::rc::Rc;
-use term_panel_api::{PANEL_STATE_WORKSPACE, PanelState};
+use term_core::panel_api::{PANEL_STATE_WORKSPACE, PanelState};
 use term_theme::{MetroTheme, UiTokens};
 
 /// Display data for one open terminal tab.
@@ -68,7 +67,7 @@ pub trait Host {
 
 /// Session panel state. Owned by the [`Panel`] entity.
 pub struct State {
-    pub filter: String,
+    pub filter: term_ui::TextField<'static>,
     pub context_target: Option<String>,
     pub context_pos: (f32, f32),
 }
@@ -77,7 +76,7 @@ impl State {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            filter: String::new(),
+            filter: term_ui::TextField::default(),
             context_target: None,
             context_pos: (0.0, 0.0),
         }
@@ -86,7 +85,7 @@ impl State {
     #[must_use]
     pub fn snapshot(&self) -> PanelState {
         PanelState::from_fragments(
-            Some(serde_json::json!({ "filter": self.filter })),
+            Some(serde_json::json!({ "filter": self.filter.text() })),
             None,
             None,
         )
@@ -103,11 +102,12 @@ impl State {
             .fragment(PANEL_STATE_WORKSPACE)
             .and_then(Value::as_object)
         {
-            self.filter = workspace
-                .get("filter")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+            self.filter.set_text(
+                workspace
+                    .get("filter")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            );
             self.context_target = None;
             self.context_pos = (0.0, 0.0);
         }
@@ -127,31 +127,32 @@ pub struct Panel {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) scroll_handle: ScrollHandle,
     pub(crate) filter_focused: bool,
-    pub(crate) edit_anchor: usize,
-    pub(crate) edit_cursor: usize,
-    pub(crate) ime_marked: Option<Range<usize>>,
     /// Shared caret blink phase, advanced by the single global 530ms tick.
     pub(crate) caret_blink: term_ui::CaretBlink,
     pub(crate) edit_dragging: bool,
     pub(crate) text_viewport: std::cell::RefCell<term_ui::TextViewport>,
+    /// Registrar routing this panel's native events (key dispatch).
+    pub(crate) events: term_ui::event::EventRegistrar,
 }
 
 impl Panel {
     #[must_use]
     pub fn new(host: Rc<dyn Host>, cx: &mut Context<Self>) -> Self {
-        Self {
+        let panel = Self {
             state: State::new(),
             host,
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
             filter_focused: false,
-            edit_anchor: 0,
-            edit_cursor: 0,
-            ime_marked: None,
             caret_blink: term_ui::CaretBlink::new(),
             edit_dragging: false,
             text_viewport: std::cell::RefCell::new(term_ui::TextViewport::default()),
-        }
+            events: term_ui::event::EventRegistrar::new(),
+        };
+        panel.events.register_for::<Self, gpui::KeyDownEvent, _>(|panel, event, window, cx| {
+            term_ui::event::TextFieldHost::dispatch_text_key(panel, event, window, cx)
+        });
+        panel
     }
 
     #[must_use]
@@ -191,9 +192,8 @@ impl Panel {
     pub fn restore(&mut self, state: &PanelState) {
         self.state.restore(state);
         self.filter_focused = false;
-        self.edit_anchor = 0;
-        self.edit_cursor = 0;
-        self.ime_marked = None;
+        self.state.filter.set_selection(0, 0);
+        self.state.filter.clear_marked();
         self.reset_caret();
     }
 
@@ -213,16 +213,11 @@ impl Panel {
     /// is active, so an idle panel never toggles. Called from the single
     /// 530ms tick in the application shell, never from a private timer.
     pub fn tick_caret(&mut self, cx: &mut Context<Self>) {
-        if self.filter_focused {
-            self.caret_blink.tick();
-            cx.notify();
-        }
+        self.caret_blink.tick_notify(self.filter_focused, cx);
     }
 
-    /// Whether the filter caret should be painted: active filter, panel
-    /// holding window focus, active window, collapsed selection and a visible
-    /// blink phase. Render-time focus facts are the source of truth, so a
-    /// stale filter-focus flag can never keep a caret on screen.
+    /// Whether the filter caret should be painted (see
+    /// [`term_ui::CaretBlink::paintable`]).
     #[doc(hidden)]
     #[must_use]
     pub fn caret_paintable(
@@ -230,7 +225,7 @@ impl Panel {
         focus: term_ui::CaretFocus,
         selection: Option<(usize, usize)>,
     ) -> bool {
-        focus.caret_paintable(self.filter_focused, selection, self.caret_blink.visible())
+        self.caret_blink.paintable(focus, self.filter_focused, selection)
     }
 
     /// Drop stale filter focus after the panel loses focus. Text and selection
@@ -245,9 +240,8 @@ impl Panel {
 
     pub fn activate_filter(&mut self, cx: &mut Context<Self>) {
         self.filter_focused = true;
-        self.edit_cursor = self.state.filter.len();
-        self.edit_anchor = self.edit_cursor;
-        self.ime_marked = None;
+        self.state.filter.move_to_end();
+        self.state.filter.clear_marked();
         self.reset_caret();
         cx.notify();
     }

@@ -20,7 +20,7 @@ _Avoid_: session profile、profile、单独的 connection
 
 **Folder**：
 Explorer 连接树中的分组节点（`term-explorer` 的 `SessionFolder`），用于归类 `ConnectionProfile`。
-_Avoid_: directory（directory 专指文件系统目录，属 `term-files`）
+_Avoid_: directory（directory 专指文件系统目录，属 `term-filer`）
 
 **Tunnel**：
 绑定到 loopback 的 SSH 本地/动态端口转发（`term-core/src/tunnel/`）。crate 已由 `term-tunnels` 改名为 `term-tunnel`（统一为单数）。
@@ -29,11 +29,11 @@ _Avoid_: port forwarding（口语可，但概念名用 Tunnel）
 ### 面板与布局
 
 **DockPanelView**：
-可停靠面板的内容类型枚举（`term-panel-api` 的 `DockPanelView`：Explorer、Filer、Sender、Sessions、Monitor、Snippets、Tunnels）。其变体名是写入用户配置与 workspace 快照的持久化 wire id，改动必须带兼容层。
+可停靠面板的内容类型枚举（`term-core` 的 `panel_api::DockPanelView`：Explorer、Filer、Sender、Sessions、Monitor、Snippets、Tunnels）。其变体名是写入用户配置与 workspace 快照的持久化 wire id，改动必须带兼容层。
 _Avoid_: 把 “view” 也用于指面板类型
 
 **Panel**：
-每个面板 crate（`term-explorer`/`term-files`/`term-session`/…）内部的渲染实体，统一命名为 `Panel`；`term-app` 中对应的适配器实现放在 `shell/<面板名>/` 下。
+每个面板 crate（`term-explorer`/`term-filer`/`term-session`/…）内部的渲染实体，统一命名为 `Panel`；`term-app` 中对应的适配器实现放在 `shell/<面板名>/` 下。
 _Avoid_: 与 `DockPanelView` 混称
 
 **Tab**（`TerminalTabEntry`）：
@@ -53,11 +53,11 @@ _Avoid_: 用 caret 指终端光标
 ### 已知命名债务（历史遗留，本次不改）
 
 **Filer / Files**：
-Files 面板目前有三套叫法并存——crate `term-files`、变体 `Filer`、显示标签 “Files”、类型前缀 `Filer*`/`Files*`/`File*`。本次暂不收敛；将来若统一，应在一次破坏性变更中收敛为 `File*`。
+Files 面板目前有三套叫法并存——crate `term-filer`、变体 `Filer`、显示标签 “Files”、类型前缀 `Filer*`/`Files*`/`File*`。本次暂不收敛；将来若统一，应在一次破坏性变更中收敛为 `File*`。
 _Avoid_: 新代码再引入第四种叫法
 
 **Explorer**：
-`term-explorer` 实为“连接树 / 会话目录树”，不是文件浏览器（文件浏览器是 `term-files`）。名称保留，凡说 “Explorer” 均指连接树。
+`term-explorer` 实为“连接树 / 会话目录树”，不是文件浏览器（文件浏览器是 `term-filer`）。名称保留，凡说 “Explorer” 均指连接树。
 _Avoid_: 将 `term-explorer` 与文件浏览混为一谈
 
 **draft**：

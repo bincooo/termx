@@ -284,6 +284,10 @@ impl DialogHost for MetroDialogWindow {
 
     fn on_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
         self.workbench.update(cx, |wb, wcx| {
+            let old = wb.tunnels_panel.read(wcx).draft().kind;
+            if old != kind {
+                wb.record_value_change(ValueField::TunnelKindSeg, ValueUndo::TunnelKind(old));
+            }
             wb.tunnels_panel.update(wcx, |panel, pcx| {
                 panel.draft_mut().kind = kind;
                 pcx.notify();
@@ -303,6 +307,8 @@ impl DialogHost for MetroDialogWindow {
 
     fn on_auto_start_toggled(&mut self, cx: &mut Context<Self>) {
         self.workbench.update(cx, |wb, wcx| {
+            let old = wb.tunnels_panel.read(wcx).draft().auto_start;
+            wb.record_value_change(ValueField::TunnelAutoStart, ValueUndo::Bool(old));
             wb.tunnels_panel.update(wcx, |panel, pcx| {
                 let next = !panel.draft().auto_start;
                 panel.draft_mut().auto_start = next;
@@ -312,7 +318,23 @@ impl DialogHost for MetroDialogWindow {
         });
     }
 
-    fn on_session_trigger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_session_selected(&mut self, id: String, cx: &mut Context<Self>) {
+        self.tunnel_session_select_open = false;
+        self.workbench.update(cx, |wb, wcx| {
+            let old = wb.tunnels_panel.read(wcx).draft().session_tab.clone();
+            if old.as_ref() != Some(&id) {
+                wb.record_value_change(ValueField::TunnelSessionSelect, ValueUndo::OptText(old));
+            }
+            wb.tunnels_panel.update(wcx, |panel, pcx| {
+                panel.draft_mut().session_tab = Some(id);
+                pcx.notify();
+            });
+            wcx.notify();
+        });
+        cx.notify();
+    }
+
+    fn on_session_trigger(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.tunnel_session_select_open = !self.tunnel_session_select_open;
         if self.tunnel_session_select_open {
             self.agent_sound_select_open = false;
@@ -341,7 +363,10 @@ impl DialogHost for MetroDialogWindow {
                     .unwrap_or(0)
             };
             self.tunnel_session_highlight = highlight;
-            self.show_select_popup(DialogSelectPopup::TunnelSession, window, cx);
+            self.workbench.update(cx, |wb, wcx| {
+                wb.focus_value(ValueField::TunnelSessionSelect);
+                wcx.notify();
+            });
         }
         cx.notify();
         cx.stop_propagation();

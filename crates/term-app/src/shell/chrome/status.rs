@@ -71,7 +71,7 @@ impl Workbench {
                     ).flex_shrink_0())
                     .child(
                         div().min_w_0().overflow_hidden().whitespace_nowrap()
-                            .when(self.status_message == "Ctrl+B" && self.tmux_prefix.pending.is_some(), |el| el.child(create_status_shortcut_badge("Ctrl+B", ui)))
+                            .when(self.status_message == "Ctrl+B" && self.tmux_prefix.pending.is_some(), |el| el.child(StatusShortcutBadge::new("Ctrl+B", ui)))
                             .when(self.status_message != "Ctrl+B" || self.tmux_prefix.pending.is_none(), |el| el.child(i18n(&self.status_message).to_owned())),
                     ),
             )
@@ -98,7 +98,7 @@ impl Workbench {
                                     .id("status-workspace-scroll")
                                     .h_full()
                                     .min_w_0()
-                                    .max_w(px(term_ui::create_status_workspace_width_limit(win_w)))
+                                    .max_w(px(term_ui::status_workspace_width_limit(win_w)))
                                     .overflow_x_scroll()
                                     .track_scroll(&self.scrolls.status_workspace_scroll)
                                     .on_scroll(cx.listener(move |_, ev: &ScrollEvent, _, cx| {
@@ -188,36 +188,19 @@ impl Workbench {
                         i18n_args("Window {cols}×{rows}", &[("cols", &cols.to_string()), ("rows", &rows.to_string())])
                     })
                     .child(format!("Ln {cur_r}, Ch {cur_c}"))
-                    .child(with_metro_tooltip(
-                        div()
-                            .id("status-key-mode")
+                    .child(Button::new("status-key-mode", gpui::transparent_black(), to_hsla(ui.status_bar_ink), to_hsla(ui.hover), to_hsla(ui.hover)).tab_stop(false).tooltip(i18n("Switch shortcut routing mode"), ui,)
                             .px(px(5.0))
                             .h(px(20.0))
                             .flex()
                             .items_center()
-                            .hover(|s| s.bg(to_hsla(ui.hover)))
                             .cursor_pointer()
-                            .text_color(to_hsla(ui.status_bar_ink))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.layout.key_routing = this.layout.key_routing.toggle();
                                 cx.notify();
                             }))
-                            .child(i18n(self.layout.key_routing.label())),
-                        i18n("Switch shortcut routing mode"),
-                        ui,
-                    ))
+                            .child(i18n(self.layout.key_routing.label())))
                     .child(
-                        create_icon_button(
-                            "status-lock",
-                            IconName::Lock,
-                            14.5,
-                            24.0,
-                            20.0,
-                            to_hsla(ui.status_bar_ink),
-                            to_hsla(ui.hover),
-                            i18n("Lock screen (right-click to set password)"),
-                            ui,
-                        )
+                        Button::new("status-lock", gpui::transparent_black(), to_hsla(ui.status_bar_ink), to_hsla(ui.hover), to_hsla(ui.hover)).w(px(24.0)).h(px(20.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Lock screen (right-click to set password)"), ui).leading_icon(IconName::Lock, 14.5, to_hsla(ui.status_bar_ink))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(|this, _, window, cx| {
@@ -228,17 +211,7 @@ impl Workbench {
                         .on_click(cx.listener(|this, _, window, cx| this.request_lock(window, cx))),
                     )
                     .child(
-                        create_icon_button(
-                            "status-theme",
-                            theme_icon,
-                            14.5,
-                            24.0,
-                            20.0,
-                            to_hsla(ui.status_theme_ink),
-                            to_hsla(ui.hover),
-                            i18n_args("Switch interface theme (current: {theme})", &[("theme", i18n(if self.layout.theme_mode == MetroThemeMode::Gold { "Gold theme" } else { self.layout.theme_mode.label() }))]),
-                            ui,
-                        )
+                        Button::new("status-theme", gpui::transparent_black(), to_hsla(ui.status_theme_ink), to_hsla(ui.hover), to_hsla(ui.hover)).w(px(24.0)).h(px(20.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n_args("Switch interface theme (current: {theme})", &[("theme", i18n(if self.layout.theme_mode == MetroThemeMode::Gold { "Gold theme" } else { self.layout.theme_mode.label() }))]), ui).leading_icon(theme_icon, 14.5, to_hsla(ui.status_theme_ink))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let next = this.layout.theme_mode.next();
                             this.set_theme_mode(next, cx);

@@ -3,6 +3,7 @@
 mod popup;
 
 use super::*;
+use gpui::{ClickEvent, ElementId, RenderOnce, StyleRefinement};
 
 /// Run `action` on the parent workbench after this native popup's click. The
 /// popup window is being torn down, so the mutation must be deferred, and it is
@@ -29,8 +30,8 @@ fn defer_filer_panel_action(
     parent: WindowHandle<Workbench>,
     generation: u64,
     kind: FloatingPopover,
-    panel: Entity<term_files::Panel>,
-    action: impl FnOnce(&mut term_files::Panel, &mut Window, &mut Context<term_files::Panel>) + 'static,
+    panel: Entity<term_filer::Panel>,
+    action: impl FnOnce(&mut term_filer::Panel, &mut Window, &mut Context<term_filer::Panel>) + 'static,
 ) -> impl FnOnce(&mut App) + 'static {
     move |app| {
         let _ = parent.update(app, |wb, window, cx| {
@@ -48,8 +49,8 @@ fn native_menu_panel(
     id: impl Into<gpui::ElementId>,
     ui: &UiTokens,
     window: &Window,
-) -> gpui::Stateful<gpui::Div> {
-    term_ui::create_native_menu_panel(id, ui, Workbench::ui_font_family(window))
+) -> term_ui::MenuPanel {
+    term_ui::MenuPanel::native(id, ui, Workbench::ui_font_family(window))
 }
 
 impl Workbench {
@@ -177,7 +178,6 @@ impl Workbench {
             .unwrap_or_else(|| "MetroTerm — localhost".to_owned());
         let is_maximized = window.is_maximized();
         let light_theme = self.layout.theme_mode == MetroThemeMode::Light;
-        let control_hover = if light_theme { ui.active } else { ui.hover };
 
         div()
             .h(px(m.window_chrome_height))
@@ -234,70 +234,22 @@ impl Workbench {
                     .items_center()
                     .justify_end()
                     .child(
-                        create_icon_button(
-                            "win-min",
-                            IconName::Minimize,
-                            14.0,
-                            38.0,
-                            (m.window_chrome_height - 1.0).max(0.0),
-                            to_hsla(ui.window_chrome_ink),
-                            to_hsla(control_hover),
-                            i18n("Minimize"),
-                            ui,
-                        )
-                        .on_click(|_, window, _| window.minimize_window()),
+                        WinButton::minimized("win-min", 38.0, (m.window_chrome_height - 1.0).max(0.0), ui).tooltip(i18n("Minimize"), ui).on_click(|_, window, _| window.minimize_window()),
                     )
                     .child(
-                        create_icon_button(
-                            "win-max",
-                            if is_maximized {
-                                IconName::Restore
-                            } else {
-                                IconName::Maximize
-                            },
-                            14.0,
-                            38.0,
-                            (m.window_chrome_height - 1.0).max(0.0),
-                            to_hsla(ui.window_chrome_ink),
-                            to_hsla(control_hover),
-                            i18n(if is_maximized { "Restore" } else { "Maximize" }),
-                            ui,
-                        )
-                        .on_click(|_, window, _| window.zoom_window()),
+                        WinButton::maximized("win-max", 38.0, (m.window_chrome_height - 1.0).max(0.0), ui, is_maximized).tooltip(i18n(if is_maximized { "Restore" } else { "Maximize" }), ui).on_click(|_, window, _| window.zoom_window()),
                     )
-                    .child(with_metro_tooltip(
-                        create_window_close_button("win-close", 38.0, ui, light_theme).on_click(
-                            cx.listener(|this, _, window, cx| this.request_exit(window, cx)),
-                        ),
-                        i18n("Close window"),
-                        ui,
-                    )),
+                    .child(
+                        WinButton::close("win-close", 38.0, ui, light_theme)
+                            .tooltip(i18n("Close window"), ui)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.request_exit(window, cx)),
+                            ),
+                    ),
             )
     }
 }
 
-pub(in crate::shell) fn dialog_select_popup_row_count(
-    kind: DialogSelectPopup,
-    folder_count: usize,
-    shell_count: usize,
-    font_count: usize,
-    ssh_count: usize,
-) -> usize {
-    match kind {
-        DialogSelectPopup::Folder => folder_count,
-        DialogSelectPopup::Shell => shell_count + 1,
-        DialogSelectPopup::Term => TERM_CHOICES.len() + 1,
-        DialogSelectPopup::LogLevel => LogLevel::ALL.len(),
-        DialogSelectPopup::AgentSound => crate::shell::agent::AgentSound::SELECTABLE.len(),
-        DialogSelectPopup::TerminalColors => 2,
-        DialogSelectPopup::TerminalFont | DialogSelectPopup::UiFont => font_count + 1,
-        DialogSelectPopup::TunnelSession => ssh_count,
-        DialogSelectPopup::AuthMethod => 5,
-        DialogSelectPopup::ProxyKind => 5,
-        DialogSelectPopup::JumpProfile => ssh_count,
-        DialogSelectPopup::JumpAuth => SshAuthPreference::ALL.len(),
-    }
-}
 
 impl Workbench {
     pub(in crate::shell) fn resize_edge_enabled(edge: ResizeEdge, tiling: Tiling) -> bool {
@@ -561,13 +513,210 @@ pub(in crate::shell) fn clamp_to_visible_area(
     Bounds::new(point(px(clamped_x), px(clamped_y)), bounds.size)
 }
 
+/// Screen-space origin of `window` for placing native popup windows.
+/// Fullscreen windows fill their display, so the display origin is
+/// authoritative there; a stale window origin (e.g. the pre-fullscreen
+/// windowed rect, or an X11 bounds origin not yet refreshed by a resize)
+/// would shift every popup derived from it by the leftover offset.
+pub(in crate::shell) fn window_screen_origin(window: &Window, cx: &App) -> gpui::Point<Pixels> {
+    if window.is_fullscreen() {
+        window
+            .display(cx)
+            .map(|display| display.bounds().origin)
+            .unwrap_or_else(|| window.bounds().origin)
+    } else {
+        window.bounds().origin
+    }
+}
+
 pub(in crate::shell) fn clamp_popup_to_work_area(
     window: &Window,
     cx: &App,
     bounds: Bounds<Pixels>,
 ) -> Bounds<Pixels> {
     match window.display(cx) {
-        Some(display) => clamp_to_visible_area(bounds, display.visible_bounds()),
+        // A fullscreen window covers the whole display and system panels are
+        // auto-hidden over it, so the work area (which still excludes the
+        // dock/taskbar strip) is the wrong clamp rectangle there.
+        Some(display) => clamp_to_visible_area(
+            bounds,
+            if window.is_fullscreen() {
+                display.bounds()
+            } else {
+                display.visible_bounds()
+            },
+        ),
         None => bounds,
+    }
+}
+
+/// Window chrome control (minimize / maximize / close) for the title bar;
+/// lives here because only this panel uses it (see `window_control_buttons`).
+/// Window chrome control (minimize / fullscreen / close) for title bars.
+/// Icon, hover and (for close) the group-hover white mark on a red hover
+/// background resolve from `UiTokens` in the constructors; callers attach
+/// the window action and tooltip. Not keyboard-focusable.
+#[derive(gpui::IntoElement)]
+struct WinButton {
+    id: ElementId,
+    icon: IconName,
+    icon_color: Hsla,
+    hover: Hsla,
+    active: Hsla,
+    group: Option<SharedString>,
+    group_hover_color: Option<Hsla>,
+    tip: Option<(SharedString, UiTokens)>,
+    style: StyleRefinement,
+    children: Vec<AnyElement>,
+    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+}
+
+impl WinButton {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        id: &'static str,
+        width: f32,
+        height: Option<f32>,
+        icon: IconName,
+        hover: Hsla,
+        active: Hsla,
+        group: Option<SharedString>,
+        group_hover_color: Option<Hsla>,
+        ui: &UiTokens,
+    ) -> Self {
+        let id: ElementId = id.into();
+        let mut tmp = div().id(id.clone()).w(px(width));
+        tmp = match height {
+            Some(height) => tmp.h(px(height)),
+            None => tmp.h_full(),
+        };
+        let mut tmp = tmp.flex().items_center().justify_center().cursor_pointer();
+        Self {
+            id,
+            icon,
+            icon_color: to_hsla(ui.window_chrome_ink),
+            hover,
+            active,
+            group,
+            group_hover_color,
+            tip: None,
+            style: tmp.style().clone(),
+            children: Vec::new(),
+            on_click: None,
+        }
+    }
+
+    /// Close control: light-theme hover shows a white mark on red.
+    pub fn close(id: &'static str, width: f32, ui: &UiTokens, light_theme: bool) -> Self {
+        let hover = to_hsla(ui.window_close_hover);
+        Self::build(
+            id,
+            width,
+            None,
+            IconName::Close,
+            hover,
+            hover,
+            Some("metro-window-close".into()),
+            light_theme.then(|| to_hsla(ColorRgba::rgb(0xffffff))),
+            ui,
+        )
+    }
+
+    /// Fullscreen toggle: maximize icon, or restore icon when maximized.
+    pub fn maximized(
+        id: &'static str,
+        width: f32,
+        height: f32,
+        ui: &UiTokens,
+        maximized: bool,
+    ) -> Self {
+        Self::build(
+            id,
+            width,
+            Some(height),
+            if maximized {
+                IconName::Restore
+            } else {
+                IconName::Maximize
+            },
+            to_hsla(ui.control_hover),
+            to_hsla(ui.active),
+            None,
+            None,
+            ui,
+        )
+    }
+
+    /// Minimize control.
+    pub fn minimized(id: &'static str, width: f32, height: f32, ui: &UiTokens) -> Self {
+        Self::build(
+            id,
+            width,
+            Some(height),
+            IconName::Minimize,
+            to_hsla(ui.control_hover),
+            to_hsla(ui.active),
+            None,
+            None,
+            ui,
+        )
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+
+    /// Delayed tooltip (shared Metro tooltip); theme tokens are captured
+    /// here because the tooltip paints from them.
+    pub fn tooltip(mut self, tip: impl Into<SharedString>, ui: &UiTokens) -> Self {
+        self.tip = Some((tip.into(), *ui));
+        self
+    }
+}
+
+impl Styled for WinButton {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl ParentElement for WinButton {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for WinButton {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+        let mut el = div().id(self.id);
+        *el.style() = self.style;
+        if let Some(group) = &self.group {
+            el = el.group(group.clone());
+        }
+        let hover = self.hover;
+        let active = self.active;
+        let mut icon_el = create_icon(self.icon, 14.0, self.icon_color);
+        if let (Some(group), Some(hover_color)) = (&self.group, self.group_hover_color) {
+            let group = group.clone();
+            icon_el = icon_el.group_hover(group, move |style| style.text_color(hover_color));
+        }
+        el = el
+            .hover(move |style| style.bg(hover))
+            .active(move |style| style.bg(active))
+            .child(icon_el);
+        for child in self.children {
+            el = el.child(child);
+        }
+        if let Some(handler) = self.on_click {
+            el = el.on_click(move |ev, window, cx| handler(ev, window, cx));
+        }
+        match self.tip {
+            Some((tip, ui)) => with_tooltip(el, tip, &ui).into_any_element(),
+            None => el.into_any_element(),
+        }
     }
 }

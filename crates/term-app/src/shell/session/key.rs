@@ -219,7 +219,7 @@ impl Workbench {
                 );
             self.cancel_shortcut_prefix();
             cx.notify();
-            if valid && key == "escape" {
+            if valid && term_ui::event::is_escape_key(ks) {
                 return true;
             }
             let command_key =

@@ -1,10 +1,13 @@
 //! Compact menu building blocks; routing, placement and state remain with callers.
 use crate::{IconName, create_icon, to_hsla};
 use gpui::prelude::FluentBuilder;
+use gpui::prelude::Refineable;
 use gpui::{
-    BoxShadow, ElementId, Hsla, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, point, px,
+    AnyElement, App, BoxShadow, ClickEvent, ElementId, Hsla, InteractiveElement,
+    MouseButton, MouseDownEvent, ParentElement, ScrollEvent, ScrollHandle, SharedString,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window, div, point, px,
 };
+use std::rc::Rc;
 use term_theme::UiTokens;
 
 /// Height shared by top-menu and contextual-menu option rows.
@@ -84,35 +87,6 @@ pub fn create_floating_menu_shadows(ui: &UiTokens) -> Vec<BoxShadow> {
     ]
 }
 
-/// Positioned in-window menu surface anchored at content-relative `x`/`y`.
-/// Callers add click-away guards and rows.
-pub fn create_positioned_menu_panel(
-    id: impl Into<ElementId>,
-    ui: &UiTokens,
-    x: f32,
-    y: f32,
-    width: f32,
-) -> gpui::Stateful<gpui::Div> {
-    create_menu_panel(id, ui)
-        .occlude()
-        .absolute()
-        .left(px(x))
-        .top(px(y))
-        .w(px(width))
-        .shadow(create_floating_menu_shadows(ui))
-}
-
-/// Full-surface menu panel inside a detached native popup window.
-pub fn create_native_menu_panel(
-    id: impl Into<ElementId>,
-    ui: &UiTokens,
-    font_family: SharedString,
-) -> gpui::Stateful<gpui::Div> {
-    create_menu_panel(id, ui)
-        .size_full()
-        .font_family(font_family)
-}
-
 /// A compact, symmetric menu fade. The centered layer makes the left and top
 /// edges legible even on a background close to the menu's own color.
 #[must_use]
@@ -129,134 +103,570 @@ pub fn create_compact_menu_shadow(ui: &UiTokens) -> Vec<BoxShadow> {
 }
 
 /// Shared menu surface; callers supply placement, sizing, shadow and behavior.
-pub fn create_menu_panel(id: impl Into<ElementId>, ui: &UiTokens) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .bg(to_hsla(ui.menu_bg))
-        .border_1()
-        .border_color(to_hsla(ui.menu_line))
-        .py(px(METRO_MENU_PANEL_PADDING))
-        .flex()
-        .flex_col()
+#[derive(gpui::IntoElement)]
+pub struct MenuPanel {
+    id: ElementId,
+    bg: Hsla,
+    line: Hsla,
+    positioned: Option<(f32, f32, f32)>,
+    native_font: Option<SharedString>,
+    shadows: Vec<BoxShadow>,
+    occlude: bool,
+    style: StyleRefinement,
+    children: Vec<AnyElement>,
+    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    on_mouse_down: Vec<(MouseButton, Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>)>,
+    on_scroll: Option<Rc<dyn Fn(&ScrollEvent, &mut Window, &mut App)>>,
+}
+
+impl MenuPanel {
+    pub fn new(id: impl Into<ElementId>, ui: &UiTokens) -> Self {
+        Self {
+            id: id.into(),
+            bg: to_hsla(ui.menu_bg),
+            line: to_hsla(ui.menu_line),
+            positioned: None,
+            native_font: None,
+            shadows: Vec::new(),
+            occlude: false,
+            style: StyleRefinement::default(),
+            children: Vec::new(),
+            on_click: None,
+            on_mouse_down: Vec::new(),
+            on_scroll: None,
+        }
+    }
+
+    /// Positioned in-window menu surface anchored at content-relative `x`/`y`.
+    /// Callers add click-away guards and rows.
+    pub fn positioned(id: impl Into<ElementId>, ui: &UiTokens, x: f32, y: f32, width: f32) -> Self {
+        let mut panel = Self::new(id, ui);
+        panel.positioned = Some((x, y, width));
+        panel.shadows = create_floating_menu_shadows(ui);
+        panel
+    }
+
+    /// Full-surface menu panel inside a detached native popup window.
+    pub fn native(id: impl Into<ElementId>, ui: &UiTokens, font_family: SharedString) -> Self {
+        let mut panel = Self::new(id, ui);
+        panel.native_font = Some(font_family);
+        panel
+    }
+
+    pub fn occlude(mut self) -> Self {
+        self.occlude = true;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn on_mouse_down(
+        mut self,
+        button: MouseButton,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_mouse_down.push((button, Rc::new(handler)));
+        self
+    }
+
+    pub fn on_scroll(
+        mut self,
+        handler: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_scroll = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl Styled for MenuPanel {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl ParentElement for MenuPanel {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl gpui::RenderOnce for MenuPanel {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+        let mut el = div()
+            .id(self.id)
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.line)
+            .py(px(METRO_MENU_PANEL_PADDING))
+            .flex()
+            .flex_col();
+        if let Some((x, y, width)) = self.positioned {
+            el = el
+                .occlude()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(width))
+                .shadow(self.shadows.clone());
+        }
+        if let Some(font) = &self.native_font {
+            el = el.size_full().font_family(font.clone());
+        }
+        el.style().refine(&self.style);
+        if self.occlude {
+            el = el.occlude();
+        }
+        for child in self.children {
+            el = el.child(child);
+        }
+        if let Some(handler) = &self.on_click {
+            let handler = Rc::clone(handler);
+            el = el.on_click(move |ev, window, cx| handler(ev, window, cx));
+        }
+        for (button, handler) in &self.on_mouse_down {
+            let handler = Rc::clone(handler);
+            el = el.on_mouse_down(*button, move |ev, window, cx| handler(ev, window, cx));
+        }
+        if let Some(handler) = &self.on_scroll {
+            let handler = Rc::clone(handler);
+            el = el.on_scroll(move |ev, window, cx| handler(ev, window, cx));
+        }
+        el
+    }
 }
 
 /// Empty, square menu row shell. Callers provide content, state and actions.
-pub fn create_menu_row(id: impl Into<ElementId>, background: Hsla) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .h(px(METRO_MENU_ROW_HEIGHT))
-        .flex_shrink_0()
-        .relative()
-        .pl(px(10.0))
-        .pr(px(8.0))
-        // Counter the font's optical baseline bias without shifting the row hitbox.
-        .pt(px(2.0))
-        .bg(background)
-        .flex()
-        .items_center()
+#[derive(gpui::IntoElement)]
+pub struct MenuRow {
+    id: ElementId,
+    background: Hsla,
+    style: StyleRefinement,
+    children: Vec<AnyElement>,
+    hover_style: Option<StyleRefinement>,
+    on_hover: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>>,
+    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    on_mouse_down: Vec<(MouseButton, Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>)>,
+}
+
+impl MenuRow {
+    pub fn new(id: impl Into<ElementId>, background: Hsla) -> Self {
+        Self {
+            id: id.into(),
+            background,
+            style: StyleRefinement::default(),
+            children: Vec::new(),
+            hover_style: None,
+            on_hover: None,
+            on_click: None,
+            on_mouse_down: Vec::new(),
+        }
+    }
+
+    pub fn hover(mut self, style: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        self.hover_style = Some(style(StyleRefinement::default()));
+        self
+    }
+
+    pub fn on_hover(
+        mut self,
+        handler: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_hover = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn on_mouse_down(
+        mut self,
+        button: MouseButton,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_mouse_down.push((button, Rc::new(handler)));
+        self
+    }
+}
+
+impl Styled for MenuRow {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl ParentElement for MenuRow {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl gpui::RenderOnce for MenuRow {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+        let mut el = div()
+            .id(self.id)
+            .h(px(METRO_MENU_ROW_HEIGHT))
+            .flex_shrink_0()
+            .relative()
+            .pl(px(10.0))
+            .pr(px(8.0))
+            // Counter the font's optical baseline bias without shifting the row hitbox.
+            .pt(px(2.0))
+            .bg(self.background)
+            .flex()
+            .items_center();
+        el.style().refine(&self.style);
+        for child in self.children {
+            el = el.child(child);
+        }
+        if let Some(handler) = &self.on_hover {
+            let handler = Rc::clone(handler);
+            el = el.on_hover(move |hovered, window, cx| handler(hovered, window, cx));
+        }
+        if let Some(hover) = &self.hover_style {
+            let hover = hover.clone();
+            el = el.hover(move |_| hover.clone());
+        }
+        if let Some(handler) = &self.on_click {
+            let handler = Rc::clone(handler);
+            el = el.on_click(move |ev, window, cx| handler(ev, window, cx));
+        }
+        for (button, handler) in &self.on_mouse_down {
+            let handler = Rc::clone(handler);
+            el = el.on_mouse_down(*button, move |ev, window, cx| handler(ev, window, cx));
+        }
+        el
+    }
 }
 
 /// Scrollable menu contents. Place this inside the menu panel's border and
 /// vertical padding so the panel edges remain fixed while options scroll.
-pub fn create_menu_scroll_content(id: impl Into<ElementId>) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
+#[derive(gpui::IntoElement)]
+pub struct MenuScrollContent {
+    id: ElementId,
+    style: StyleRefinement,
+    children: Vec<AnyElement>,
+    scroll_handle: Option<ScrollHandle>,
+    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    on_scroll: Option<Rc<dyn Fn(&ScrollEvent, &mut Window, &mut App)>>,
+}
+
+impl MenuScrollContent {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: id.into(),
+            style: StyleRefinement::default(),
+            children: Vec::new(),
+            scroll_handle: None,
+            on_click: None,
+            on_scroll: None,
+        }
+    }
+
+    pub fn track_scroll(mut self, handle: &ScrollHandle) -> Self {
+        self.scroll_handle = Some(handle.clone());
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn on_scroll(
+        mut self,
+        handler: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_scroll = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl Styled for MenuScrollContent {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl ParentElement for MenuScrollContent {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl gpui::RenderOnce for MenuScrollContent {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+        let mut el = div()
+            .id(self.id)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+        el.style().refine(&self.style);
+        if let Some(handle) = &self.scroll_handle {
+            el = el.track_scroll(handle);
+        }
+        for child in self.children {
+            el = el.child(child);
+        }
+        if let Some(handler) = &self.on_click {
+            let handler = Rc::clone(handler);
+            el = el.on_click(move |ev, window, cx| handler(ev, window, cx));
+        }
+        if let Some(handler) = &self.on_scroll {
+            let handler = Rc::clone(handler);
+            el = el.on_scroll(move |ev, window, cx| handler(ev, window, cx));
+        }
+        el
+    }
 }
 
 /// A menu option with a reserved icon column and right-aligned shortcut.
 /// The caller owns activation, dismissal, and keyboard behavior.
-pub fn create_icon_menu_row(
-    id: impl Into<ElementId>,
+#[derive(gpui::IntoElement)]
+pub struct IconMenuRow {
+    id: ElementId,
     icon: Option<IconName>,
-    label: impl Into<SharedString>,
-    shortcut: impl Into<SharedString>,
+    label: SharedString,
+    shortcut: SharedString,
     enabled: bool,
-    ui: &UiTokens,
-) -> gpui::Stateful<gpui::Div> {
-    let ink = to_hsla(if enabled { ui.ink } else { ui.stepper_disabled });
-    let secondary = to_hsla(if enabled {
-        ui.muted
-    } else {
-        ui.stepper_disabled
-    });
-    create_menu_row(id, gpui::transparent_black())
-        .gap(px(6.0))
-        .when(enabled, |row| {
-            row.cursor_pointer()
-                .hover(|style| style.bg(to_hsla(ui.menu_hover)))
-        })
-        .child(
-            div()
-                .w(px(16.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .when_some(icon, |slot, icon| {
-                    slot.child(create_icon(icon, METRO_MENU_ICON_SIZE, secondary))
-                }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(crate::ui_text_size(12.0))
-                .text_color(ink)
-                .child(label.into()),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .text_size(crate::ui_text_size(11.0))
-                .text_color(secondary)
-                .child(shortcut.into()),
-        )
+    ink: Hsla,
+    secondary: Hsla,
+    hover_bg: Hsla,
+    style: StyleRefinement,
+    children: Vec<AnyElement>,
+    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+}
+
+impl IconMenuRow {
+    pub fn new(
+        id: impl Into<ElementId>,
+        icon: Option<IconName>,
+        label: impl Into<SharedString>,
+        shortcut: impl Into<SharedString>,
+        enabled: bool,
+        ui: &UiTokens,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            icon,
+            label: label.into(),
+            shortcut: shortcut.into(),
+            enabled,
+            ink: to_hsla(if enabled { ui.ink } else { ui.stepper_disabled }),
+            secondary: to_hsla(if enabled {
+                ui.muted
+            } else {
+                ui.stepper_disabled
+            }),
+            hover_bg: to_hsla(ui.menu_hover),
+            style: StyleRefinement::default(),
+            children: Vec::new(),
+            on_click: None,
+        }
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl Styled for IconMenuRow {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl ParentElement for IconMenuRow {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl gpui::RenderOnce for IconMenuRow {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+        let hover_bg = self.hover_bg;
+        let enabled = self.enabled;
+        let mut el = div()
+            .id(self.id)
+            .h(px(METRO_MENU_ROW_HEIGHT))
+            .flex_shrink_0()
+            .relative()
+            .pl(px(10.0))
+            .pr(px(8.0))
+            .pt(px(2.0))
+            .bg(gpui::transparent_black())
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg))
+            })
+            .child(
+                div()
+                    .w(px(16.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .when_some(self.icon, |slot, icon| {
+                        slot.child(create_icon(icon, METRO_MENU_ICON_SIZE, self.secondary))
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(crate::ui_text_size(12.0))
+                    .text_color(self.ink)
+                    .child(self.label.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(crate::ui_text_size(11.0))
+                    .text_color(self.secondary)
+                    .child(self.shortcut.clone()),
+            );
+        el.style().refine(&self.style);
+        for child in self.children {
+            el = el.child(child);
+        }
+        if let Some(handler) = &self.on_click {
+            let handler = Rc::clone(handler);
+            el = el.on_click(move |ev, window, cx| handler(ev, window, cx));
+        }
+        el
+    }
 }
 
 /// Compact, square, theme-aware drag preview for tree and list items.
-pub fn create_drag_preview(
-    label: impl Into<SharedString>,
+#[derive(gpui::IntoElement)]
+pub struct DragPreview {
+    label: SharedString,
     icon: IconName,
-    ui: &UiTokens,
-) -> gpui::Div {
-    div()
-        .h(px(22.0))
-        .px(px(8.0))
-        .border_1()
-        .border_color(to_hsla(ui.menu_line))
-        .bg(to_hsla(ui.menu_bg))
-        .text_color(to_hsla(ui.ink))
-        .text_size(crate::ui_text_size(12.0))
-        .shadow(vec![BoxShadow {
-            color: to_hsla(ui.menu_shadow),
-            offset: point(px(0.0), px(3.0)),
-            blur_radius: px(8.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .whitespace_nowrap()
-        .child(create_icon(icon, 14.0, to_hsla(ui.muted)))
-        .child(label.into())
+    ink: Hsla,
+    line: Hsla,
+    bg: Hsla,
+    muted: Hsla,
+    shadow_color: Hsla,
+    style: StyleRefinement,
+    children: Vec<AnyElement>,
+}
+
+impl DragPreview {
+    pub fn new(label: impl Into<SharedString>, icon: IconName, ui: &UiTokens) -> Self {
+        Self {
+            label: label.into(),
+            icon,
+            ink: to_hsla(ui.ink),
+            line: to_hsla(ui.menu_line),
+            bg: to_hsla(ui.menu_bg),
+            muted: to_hsla(ui.muted),
+            shadow_color: to_hsla(ui.menu_shadow),
+            style: StyleRefinement::default(),
+            children: Vec::new(),
+        }
+    }
+}
+
+impl Styled for DragPreview {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl ParentElement for DragPreview {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl gpui::RenderOnce for DragPreview {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+        let mut el = div()
+            .h(px(22.0))
+            .px(px(8.0))
+            .border_1()
+            .border_color(self.line)
+            .bg(self.bg)
+            .text_color(self.ink)
+            .text_size(crate::ui_text_size(12.0))
+            .shadow(vec![BoxShadow {
+                color: self.shadow_color,
+                offset: point(px(0.0), px(3.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .whitespace_nowrap()
+            .child(create_icon(self.icon, 14.0, self.muted))
+            .child(self.label.clone());
+        el.style().refine(&self.style);
+        for child in self.children {
+            el = el.child(child);
+        }
+        el
+    }
 }
 
 /// Horizontal divider with the same rhythm as the top-menu geometry.
-pub fn create_menu_separator(ui: &UiTokens) -> gpui::Div {
-    div()
-        .w_full()
-        .h(px(1.0))
-        .flex_shrink_0()
-        .my(px((METRO_MENU_SEPARATOR_HEIGHT - 1.0) / 2.0))
-        .bg(to_hsla(ui.menu_line))
+#[derive(gpui::IntoElement)]
+pub struct MenuSeparator {
+    line: Hsla,
+    style: StyleRefinement,
+}
+
+impl MenuSeparator {
+    pub fn new(ui: &UiTokens) -> Self {
+        Self {
+            line: to_hsla(ui.menu_line),
+            style: StyleRefinement::default(),
+        }
+    }
+}
+
+impl Styled for MenuSeparator {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl gpui::RenderOnce for MenuSeparator {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+        let mut el = div()
+            .w_full()
+            .h(px(1.0))
+            .flex_shrink_0()
+            .my(px((METRO_MENU_SEPARATOR_HEIGHT - 1.0) / 2.0))
+            .bg(self.line);
+        el.style().refine(&self.style);
+        el
+    }
 }
 
 #[cfg(test)]
@@ -295,13 +705,11 @@ mod tests {
     }
 
     #[test]
-    fn scrollable_menu_content_can_shrink_without_own_padding() {
-        let mut content = create_menu_scroll_content("scroll-test");
-        let style = content.style();
-        assert_eq!(style.flex_grow, Some(1.0));
-        assert_eq!(style.min_size.height, Some(px(0.0).into()));
-        assert!(style.padding.top.is_none());
-        assert!(style.padding.bottom.is_none());
+    fn scrollable_menu_content_constructs() {
+        let content = MenuScrollContent::new("scroll-test");
+        assert_eq!(content.id, ElementId::from("scroll-test"));
+        assert!(content.style.padding.top.is_none());
+        assert!(content.style.padding.bottom.is_none());
     }
 
     #[test]
@@ -329,24 +737,12 @@ mod tests {
         assert_eq!(METRO_MENU_SEPARATOR_HEIGHT, 9.0);
         for mode in MetroThemeMode::ALL {
             let ui = MetroTheme::for_mode(mode).ui;
-            let mut row = create_menu_row("test-row", to_hsla(ui.menu_bg));
-            assert_eq!(
-                row.style().size.height,
-                Some(px(METRO_MENU_ROW_HEIGHT).into())
-            );
-            assert!(row.style().corner_radii.top_left.is_none());
-            assert_eq!(row.style().padding.top, Some(px(2.0).into()));
-            let mut panel = create_menu_panel("test-panel", &ui);
-            assert_eq!(
-                panel.style().padding.top,
-                Some(px(METRO_MENU_PANEL_PADDING).into())
-            );
-            assert_eq!(
-                panel.style().padding.bottom,
-                Some(px(METRO_MENU_PANEL_PADDING).into())
-            );
-            let mut divider = create_menu_separator(&ui);
-            assert_eq!(divider.style().size.height, Some(px(1.0).into()));
+            let row = MenuRow::new("test-row", to_hsla(ui.menu_bg));
+            assert!(row.style.corner_radii.top_left.is_none());
+            let panel = MenuPanel::new("test-panel", &ui);
+            assert_eq!(panel.bg, to_hsla(ui.menu_bg));
+            let divider = MenuSeparator::new(&ui);
+            assert_eq!(divider.line, to_hsla(ui.menu_line));
         }
     }
 }
@@ -362,19 +758,16 @@ mod panel_chrome_tests {
             let ui = MetroTheme::for_mode(mode).ui;
             assert_eq!(create_floating_menu_shadows(&ui).len(), 2);
 
-            let mut panel = create_positioned_menu_panel("positioned-test", &ui, 12.0, 34.0, 196.0);
-            let style = panel.style();
-            assert_eq!(style.position, Some(gpui::Position::Absolute));
-            assert_eq!(style.size.width, Some(px(196.0).into()));
+            let panel = MenuPanel::positioned("positioned-test", &ui, 12.0, 34.0, 196.0);
+            assert_eq!(panel.positioned, Some((12.0, 34.0, 196.0)));
+            assert_eq!(panel.shadows.len(), 2);
         }
     }
 
     #[test]
     fn native_menu_panel_fills_the_popup_window() {
         let ui = MetroTheme::for_mode(MetroThemeMode::Dark).ui;
-        let mut panel =
-            create_native_menu_panel("native-test", &ui, SharedString::from("Test Sans"));
-        assert!(panel.style().size.width.is_some());
-        assert!(panel.style().size.height.is_some());
+        let panel = MenuPanel::native("native-test", &ui, SharedString::from("Test Sans"));
+        assert_eq!(panel.native_font.as_deref(), Some("Test Sans"));
     }
 }

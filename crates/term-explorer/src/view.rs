@@ -2,23 +2,11 @@
 use crate::{ActiveField, ExplorerDialog, ExplorerTarget, Panel, SessionFolder};
 use gpui::AppContext;
 use gpui::prelude::FluentBuilder;
-use gpui::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, div,
-    point, px,
-};
+use gpui::{AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, div, point, px};
 use term_core::{ConnectionProfile, TransportKind};
 use term_i18n::{i18n, i18n_args};
 use term_theme::{MetroMetrics, MetroTheme, UiTokens};
-use term_ui::{
-    CaretFocus, EditableTextColors, IconName, create_dialog_danger_button,
-    create_dialog_embedded_titlebar, create_dialog_footer, create_dialog_padded_content,
-    create_dialog_primary_button, create_dialog_secondary_button, create_drag_preview,
-    create_floating_menu_shadows, create_form_field, create_icon, create_ime_anchor,
-    create_menu_row, create_menu_separator, create_panel_filter_bar, create_panel_filter_input,
-    create_positioned_menu_panel, create_scrolling_text_hitbox, render_editable_text, to_hsla,
-    ui_text_size, with_metro_tooltip,
-};
+use term_ui::{CaretFocus, EditableTextColors, IconName, Button, Dialog, DialogFooter, DragPreview, create_floating_menu_shadows, form_field_surface, create_icon, ImeAnchor, MenuRow, MenuSeparator, PanelFilterBar, PanelFilterInput, MenuPanel, to_hsla, ui_text_size};
 
 /// Dragged Explorer folder/profile row preview.
 #[derive(Clone)]
@@ -35,7 +23,7 @@ impl Render for ExplorerDrag {
         div()
             .pl(self.cursor_offset.x + px(12.0))
             .pt(self.cursor_offset.y + px(10.0))
-            .child(create_drag_preview(self.label.clone(), self.icon, &self.ui))
+            .child(DragPreview::new(self.label.clone(), self.icon, &self.ui))
     }
 }
 
@@ -94,73 +82,60 @@ impl Panel {
         } else {
             text.clone()
         };
-        let (anchor, cursor) = self.edit_selection(&text);
+        let (anchor, cursor) = self.edit_selection(ActiveField::Filter, &text);
         let selection = term_ui::selection_range(anchor, cursor);
-        let content = render_editable_text(
-            &text,
-            &display,
-            field_focused && panel_focus.window_active,
-            cursor,
-            term_ui::visible_selection(field_focused, panel_focus.window_active, selection),
-            self.caret_paintable(ActiveField::Filter, panel_focus, selection),
-            EditableTextColors {
-                text: to_hsla(ui.ink),
-                caret: to_hsla(ui.caret),
-                selection: to_hsla(ui.control_focus),
-                placeholder: to_hsla(ui.placeholder),
-            },
-        );
         let viewport = self.text_viewport.borrow().clone();
         let focus = self.focus_handle.clone();
         let entity = cx.entity();
         let down_entity = entity.clone();
         let drag_entity = entity.clone();
         let up_entity = entity;
-        let hitbox = create_scrolling_text_hitbox(
-            SharedString::from("explorer-filter-hitbox"),
-            text,
-            content,
-            false,
-            viewport,
-            field_focused.then_some(cursor),
-            move |pos, ev, window, app| {
+        let hitbox = self.state.filter.snapshot_with_text(text)
+            .id("explorer-filter-hitbox")
+            .display(display)
+            .focused(field_focused && panel_focus.window_active)
+            .paint_selection(term_ui::visible_selection(field_focused, panel_focus.window_active, selection))
+            .caret_visible(self.caret_paintable(ActiveField::Filter, panel_focus, selection))
+            .colors(EditableTextColors::from_ui(ui))
+            .viewport(viewport)
+            .hitbox_cursor(field_focused.then_some(cursor))
+            .on_down(move |pos, ev, window, app| {
                 window.focus(&focus, app);
                 down_entity.update(app, |panel, cx| {
                     panel.activate_filter(cx);
                     let len = panel.state.filter.len();
                     let cursor = pos.min(len);
-                    panel.edit_cursor = cursor;
+                    panel.state.filter.set_cursor(cursor);
                     if !ev.modifiers.shift {
-                        panel.edit_anchor = cursor;
+                        panel.state.filter.set_anchor(cursor);
                     }
                     if ev.click_count >= 2 {
-                        panel.edit_anchor = 0;
-                        panel.edit_cursor = len;
+                        panel.state.filter.set_selection(0, len);
                     }
                     panel.edit_dragging = ev.click_count < 2;
-                    panel.ime_marked = None;
+                    panel.state.filter.clear_marked();
                     panel.reset_caret();
                     cx.notify();
                 });
-            },
-            move |pos, app| {
+            })
+            .on_drag(move |pos, app| {
                 drag_entity.update(app, |panel, cx| {
                     if panel.edit_dragging && panel.active_field == ActiveField::Filter {
-                        panel.edit_cursor = pos.min(panel.state.filter.len());
+                        panel.state.filter.set_cursor(pos.min(panel.state.filter.len()));
                         panel.reset_caret();
                         cx.notify();
                     }
                 });
-            },
-            move |app| {
+            })
+            .on_up(move |app| {
                 up_entity.update(app, |panel, _| panel.edit_dragging = false);
-            },
+            }
         );
-        create_panel_filter_bar(ui)
+        PanelFilterBar::new(ui)
             .child(
-                create_panel_filter_input("explorer-filter-input", ui, field_focused)
+                PanelFilterInput::new("explorer-filter-input", ui, field_focused)
                     .when(field_focused, |el| {
-                        el.child(create_ime_anchor(cx.entity(), self.focus_handle.clone()))
+                        el.child(ImeAnchor::new(cx.entity(), self.focus_handle.clone()))
                     })
                     .on_click(cx.listener(|panel, _, window, cx| {
                         window.focus(&panel.focus_handle, cx);
@@ -177,9 +152,7 @@ impl Panel {
                             .child(hitbox),
                     ),
             )
-            .child(with_metro_tooltip(
-                div()
-                    .id("explorer-new-btn")
+            .child(Button::new("explorer-new-btn", gpui::transparent_black(), to_hsla(ui.muted), to_hsla(ui.hover), to_hsla(ui.hover)).tab_stop(false).hover_text_color(to_hsla(ui.ink)).tooltip(i18n("New session (Ctrl+N)"), ui,)
                     .h(px(26.0))
                     .px(px(4.0))
                     .flex()
@@ -187,16 +160,7 @@ impl Panel {
                     .gap(px(5.0))
                     .cursor_pointer()
                     .text_size(px(m.ui_font_size))
-                    .text_color(to_hsla(ui.muted))
-                    .hover(|s| s.bg(to_hsla(ui.hover)).text_color(to_hsla(ui.ink)))
-                    .child(
-                        div()
-                            .size(px(14.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(create_icon(IconName::Plus, 14.0, to_hsla(ui.muted))),
-                    )
+                    .leading_icon(IconName::Plus, 14.0, to_hsla(ui.muted))
                     .child(
                         div()
                             .h(px(26.0))
@@ -207,10 +171,7 @@ impl Panel {
                     )
                     .on_click(cx.listener(|panel, _, _, cx| {
                         panel.host.open_new_session_dialog(&mut *cx);
-                    })),
-                i18n("New session (Ctrl+N)"),
-                ui,
-            ))
+                    })))
             .into_any_element()
     }
 
@@ -514,22 +475,23 @@ impl Panel {
                     .child(name),
             )
             .when(show_favorite, |el| {
-                el.child(with_metro_tooltip(
-                    div()
-                        .id(SharedString::from(format!("profile-favorite-{row_id}")))
+                el.child(Button::new(SharedString::from(format!("profile-favorite-{row_id}")), gpui::transparent_black(), gpui::transparent_black(), to_hsla(ui.active), to_hsla(ui.active)).tab_stop(false).px(px(0.0)).tooltip(i18n(if favorite {
+                        "Remove from favorites"
+                    } else {
+                        "Add to favorites"
+                    }), ui,)
                         .size(px(22.0))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .hover(|s| s.bg(to_hsla(ui.active)))
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |panel, _, _, cx| {
                             cx.stop_propagation();
                             panel.toggle_profile_favorite(&favorite_id, cx);
                         }))
-                        .child(create_icon(
+                        .leading_icon(
                             if favorite {
                                 IconName::StarFilled
                             } else {
@@ -537,20 +499,14 @@ impl Panel {
                             },
                             14.0,
                             to_hsla(if favorite { ui.accent_online } else { ui.muted }),
-                        )),
-                    i18n(if favorite {
-                        "Remove from favorites"
-                    } else {
-                        "Add to favorites"
-                    }),
-                    ui,
-                ))
+                        ))
             })
             .into_any_element()
     }
 
     fn render_scrollbar(&self, ui: &UiTokens, cx: &mut Context<Self>) -> AnyElement {
-        term_ui::create_panel_scrollbar(&self.scroll_handle, to_hsla(ui.sb_thumb), cx)
+        term_ui::PanelScrollbar::new(&self.scroll_handle, to_hsla(ui.sb_thumb), cx.entity().downgrade())
+            .into_any_element()
     }
 
     /// Render the in-window Explorer context menu for the app's popover layer.
@@ -576,13 +532,13 @@ impl Panel {
             false
         };
         let items = context_menu_rows(&target, favorite);
-        create_positioned_menu_panel("popover-explorer-context", ui, x, y, width)
+        MenuPanel::positioned("popover-explorer-context", ui, x, y, width)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .children(items.into_iter().map(|(icon, label, action)| {
                 if let Some(icon) = icon {
                     let target = target.clone();
-                    create_menu_row(
+                    MenuRow::new(
                         ("explorer-menu-item", action as usize),
                         gpui::transparent_black(),
                     )
@@ -600,7 +556,7 @@ impl Panel {
                     }))
                     .into_any_element()
                 } else {
-                    create_menu_separator(ui).into_any_element()
+                    MenuSeparator::new(ui).into_any_element()
                 }
             }))
             .into_any_element()
@@ -669,67 +625,54 @@ impl Panel {
         };
         let field_focused = self.active_field == ActiveField::DialogName && panel_focus.focused;
         let text = self.state.name_draft.clone();
-        let (anchor, cursor) = self.edit_selection(&text);
+        let (anchor, cursor) = self.edit_selection(ActiveField::DialogName, &text);
         let selection = term_ui::selection_range(anchor, cursor);
-        let content = render_editable_text(
-            &text,
-            &text,
-            field_focused && panel_focus.window_active,
-            cursor,
-            term_ui::visible_selection(field_focused, panel_focus.window_active, selection),
-            self.caret_paintable(ActiveField::DialogName, panel_focus, selection),
-            EditableTextColors {
-                text: to_hsla(ui.ink),
-                caret: to_hsla(ui.caret),
-                selection: to_hsla(ui.control_focus),
-                placeholder: to_hsla(ui.placeholder),
-            },
-        );
         let viewport = self.text_viewport.borrow().clone();
         let focus = self.focus_handle.clone();
         let entity: Entity<Panel> = cx.entity();
         let down_entity = entity.clone();
         let drag_entity = entity.clone();
         let up_entity = entity;
-        let hitbox = create_scrolling_text_hitbox(
-            SharedString::from("explorer-name-hitbox"),
-            text.clone(),
-            content,
-            false,
-            viewport,
-            field_focused.then_some(cursor),
-            move |pos, ev, window, app| {
+        let hitbox = self.state.name_draft.snapshot_with_text(text.clone())
+            .id("explorer-name-hitbox")
+            .display(text)
+            .focused(field_focused && panel_focus.window_active)
+            .paint_selection(term_ui::visible_selection(field_focused, panel_focus.window_active, selection))
+            .caret_visible(self.caret_paintable(ActiveField::DialogName, panel_focus, selection))
+            .colors(EditableTextColors::from_ui(&ui))
+            .viewport(viewport)
+            .hitbox_cursor(field_focused.then_some(cursor))
+            .on_down(move |pos, ev, window, app| {
                 window.focus(&focus, app);
                 down_entity.update(app, |panel, cx| {
                     panel.active_field = ActiveField::DialogName;
                     let len = panel.state.name_draft.len();
                     let cursor = pos.min(len);
-                    panel.edit_cursor = cursor;
+                    panel.state.name_draft.set_cursor(cursor);
                     if !ev.modifiers.shift {
-                        panel.edit_anchor = cursor;
+                        panel.state.name_draft.set_anchor(cursor);
                     }
                     if ev.click_count >= 2 {
-                        panel.edit_anchor = 0;
-                        panel.edit_cursor = len;
+                        panel.state.name_draft.set_selection(0, len);
                     }
                     panel.edit_dragging = ev.click_count < 2;
-                    panel.ime_marked = None;
+                    panel.state.name_draft.clear_marked();
                     panel.reset_caret();
                     cx.notify();
                 });
-            },
-            move |pos, app| {
+            })
+            .on_drag(move |pos, app| {
                 drag_entity.update(app, |panel, cx| {
                     if panel.edit_dragging && panel.active_field == ActiveField::DialogName {
-                        panel.edit_cursor = pos.min(panel.state.name_draft.len());
+                        panel.state.name_draft.set_cursor(pos.min(panel.state.name_draft.len()));
                         panel.reset_caret();
                         cx.notify();
                     }
                 });
-            },
-            move |app| {
+            })
+            .on_up(move |app| {
                 up_entity.update(app, |panel, _| panel.edit_dragging = false);
-            },
+            }
         );
         div()
             .id("explorer-dialog-backdrop")
@@ -752,14 +695,9 @@ impl Panel {
                     .shadow(create_floating_menu_shadows(&ui))
                     .flex()
                     .flex_col()
-                    .child(create_dialog_embedded_titlebar(
-                        &ui,
-                        i18n("Explorer"),
-                        i18n(title),
-                        div(),
-                    ))
                     .child(
-                        create_dialog_padded_content()
+                        Dialog::embedded(&ui, i18n("Explorer"), i18n(title))
+                        .padded()
                             .child(
                                 div()
                                     .text_size(ui_text_size(12.0))
@@ -768,7 +706,7 @@ impl Panel {
                             )
                             .when(input, |el| {
                                 el.child(
-                                    create_form_field(
+                                    form_field_surface(
                                         div()
                                             .id("explorer-name-input")
                                             .relative()
@@ -784,7 +722,7 @@ impl Panel {
                                     .text_color(to_hsla(ui.ink))
                                     .cursor_text()
                                     .when(field_focused, |el| {
-                                        el.child(create_ime_anchor(
+                                        el.child(ImeAnchor::new(
                                             cx.entity(),
                                             self.focus_handle.clone(),
                                         ))
@@ -792,9 +730,8 @@ impl Panel {
                                     .on_click(cx.listener(|panel, _, window, cx| {
                                         window.focus(&panel.focus_handle, cx);
                                         panel.active_field = ActiveField::DialogName;
-                                        panel.edit_cursor = panel.state.name_draft.len();
-                                        panel.edit_anchor = panel.edit_cursor;
-                                        panel.ime_marked = None;
+                                        panel.state.name_draft.move_to_end();
+                                        panel.state.name_draft.clear_marked();
                                         panel.reset_caret();
                                         cx.notify();
                                     }))
@@ -808,12 +745,11 @@ impl Panel {
                                         .text_color(to_hsla(ui.ink))
                                         .child(self.state.dialog_error.clone()),
                                 )
-                            }),
-                    )
-                    .child(
-                        create_dialog_footer(&ui)
+                            })
+                    .footer(
+                        DialogFooter::new(&ui)
                             .child(
-                                create_dialog_secondary_button("explorer-dialog-cancel", &ui)
+                                Button::secondary("explorer-dialog-cancel", &ui)
                                     .on_click(cx.listener(|panel, _, window, cx| {
                                         panel.cancel_dialog(window, cx);
                                     }))
@@ -821,9 +757,9 @@ impl Panel {
                             )
                             .child(
                                 (if input {
-                                    create_dialog_primary_button("explorer-dialog-confirm", &ui)
+                                    Button::primary("explorer-dialog-confirm", &ui)
                                 } else {
-                                    create_dialog_danger_button("explorer-dialog-confirm", &ui)
+                                    Button::danger("explorer-dialog-confirm", &ui)
                                 })
                                 .child(i18n(if input { "Save" } else { "Delete" }))
                                 .on_click(cx.listener(
@@ -832,7 +768,7 @@ impl Panel {
                                     },
                                 )),
                             ),
-                    ),
+                    ))
             )
             .into_any_element()
     }
@@ -944,7 +880,7 @@ impl Render for Panel {
                 window.focus(&panel.focus_handle, cx);
             }))
             .on_key_down(cx.listener(|panel, ev, window, cx| {
-                panel.on_key_down(ev, window, cx);
+                term_ui::event::TextFieldHost::on_text_key_down(panel, ev, window, cx);
             }))
             .flex_1()
             .w_full()

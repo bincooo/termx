@@ -3,7 +3,12 @@ use super::*;
 use gpui::{EntityInputHandler, UTF16Selection};
 use std::ops::Range;
 
-pub(super) use term_ui::create_ime_anchor as anchor;
+pub(super) fn anchor<V: EntityInputHandler>(
+    view: gpui::Entity<V>,
+    focus: gpui::FocusHandle,
+) -> term_ui::ImeAnchor<V> {
+    term_ui::ImeAnchor::new(view, focus)
+}
 
 impl EntityInputHandler for TerminalView {
     fn text_for_range(
@@ -52,17 +57,12 @@ impl EntityInputHandler for TerminalView {
     ) {
         self.ime_preedit.clear();
         if self.find_open {
-            let lo = self
-                .find_cursor
-                .min(self.find_anchor)
-                .min(self.find_query.len());
-            let hi = self
-                .find_cursor
-                .max(self.find_anchor)
-                .min(self.find_query.len());
+            let (anchor, cursor) = self.find_selection();
+            let lo = anchor.min(cursor);
+            let hi = anchor.max(cursor);
             let value = text.lines().next().unwrap_or("");
             if self.find_query.is_char_boundary(lo) && self.find_query.is_char_boundary(hi) {
-                self.insert_find_text(lo, hi, value);
+                self.insert_find_text(lo, hi, value, None);
                 self.session.set_search(self.find_query.clone());
             }
         } else if !text.is_empty() {
@@ -99,13 +99,14 @@ impl EntityInputHandler for TerminalView {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         if self.find_open {
+            let cursor = self.find_selection().1;
             if let Some(bounds) = self
                 .find_viewport
-                .bounds_for_index(self.find_cursor + self.ime_preedit.len())
+                .bounds_for_index(cursor + self.ime_preedit.len())
             {
                 return Some(bounds);
             }
-            let x = self.find_query[..self.find_cursor.min(self.find_query.len())]
+            let x = self.find_query[..cursor]
                 .chars()
                 .map(|c| if c.is_ascii() { 7.0 } else { 12.0 })
                 .sum::<f32>();

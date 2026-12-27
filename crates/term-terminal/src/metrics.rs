@@ -7,8 +7,12 @@
 //!    `render::glyph::segment_row` splits rows by cell stride (`1` vs `2` columns) so every
 //!    `shape_line` call receives an exact `Some(stride * cell_w)`.
 //! 2. **Bundled true-monospace font family + strict non-proportional fallback stack**:
-//!    Embeds 4 styles (`Regular`, `Bold`, `Oblique`, `BoldOblique`) of `DejaVu Sans Mono` and
-//!    `RobotoMono Nerd Font Mono` via `TextSystem::add_fonts`, places bundled Latin monospace
+//!    Embeds 4 styles (`Regular`, `Bold`, `Italic`, `BoldItalic`) of `Maple Mono` and 4 styles
+//!    of the selectable alternative `JetBrains Mono` (both bundled selectable families; the
+//!    default primary follows the requested rendering order headed by `RobotoMono Nerd Font`),
+//!    4 styles
+//!    of `DejaVu Sans Mono` and `RobotoMono Nerd Font Mono` via
+//!    `TextSystem::add_fonts`, places bundled Latin monospace
 //!    ahead of all CJK/symbol fallbacks, and blocks proportional CJK/UI fonts
 //!    (`Noto Sans CJK SC`, `WenQuanYi Zen Hei`, etc.) from polluting 1-column symbol metrics.
 //!    The bundled Nerd Font guarantees Nerd Font / Private Use Area icons render even when
@@ -30,7 +34,22 @@ use gpui::{
 };
 
 /// Embedded 4-style true monospace font family guaranteed to be present on every host.
+/// Kept as the terminal fallback anchor even though `RobotoMono Nerd Font` heads the
+/// preferred order.
 pub const BUNDLED_TERMINAL_FONT_FAMILY: &str = "DejaVu Sans Mono";
+
+/// Default font family for both the interface (resolved via the preferred lists in the
+/// app/tests) and the terminal: `RobotoMono Nerd Font`, first in the requested
+/// rendering order (see `PREFERRED_LATIN_MONO_FAMILIES`). It is not bundled under
+/// this name — the embedded Nerd Font face registers as
+/// `RobotoMono Nerd Font Mono` and stays a fallback anchor — so on hosts
+/// without it installed, resolution falls through the preferred lists to the
+/// bundled faces. `seed_default_fonts_in` also copies the bundled
+/// Maple/JetBrains faces plus the embedded `RobotoMono Nerd Font Mono`
+/// face into `~/.termx.d/fonts/` on first install, and
+/// `load_user_fonts` registers any additional font files the user drops into
+/// that directory.
+pub const DEFAULT_FONT_FAMILY: &str = "RobotoMono Nerd Font";
 
 /// Embedded Nerd Font fallback face, so Private Use Area icon code points (Claude,
 /// Font Awesome, Octicons, Codicons, Material Design, Powerline, …) render even when
@@ -54,16 +73,151 @@ const DEJAVU_MONO_BOLD_OBLIQUE: &[u8] =
     include_bytes!("../assets/fonts/dejavu-sans-mono/DejaVuSansMono-BoldOblique.ttf");
 const ROBOTO_MONO_NERD_FONT: &[u8] =
     include_bytes!("../assets/fonts/roboto-mono-nerd-font-mono/RobotoMonoNerdFontMono-Regular.ttf");
+const MAPLE_MONO_REGULAR: &[u8] =
+    include_bytes!("../assets/fonts/maple-mono/MapleMono-Regular.ttf");
+const MAPLE_MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/maple-mono/MapleMono-Bold.ttf");
+const MAPLE_MONO_ITALIC: &[u8] =
+    include_bytes!("../assets/fonts/maple-mono/MapleMono-Italic.ttf");
+const MAPLE_MONO_BOLD_ITALIC: &[u8] =
+    include_bytes!("../assets/fonts/maple-mono/MapleMono-BoldItalic.ttf");
+const JETBRAINS_MONO_REGULAR: &[u8] =
+    include_bytes!("../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf");
+const JETBRAINS_MONO_BOLD: &[u8] =
+    include_bytes!("../assets/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf");
+const JETBRAINS_MONO_ITALIC: &[u8] =
+    include_bytes!("../assets/fonts/jetbrains-mono/JetBrainsMono-Italic.ttf");
+const JETBRAINS_MONO_BOLD_ITALIC: &[u8] =
+    include_bytes!("../assets/fonts/jetbrains-mono/JetBrainsMono-BoldItalic.ttf");
+
+/// Selectable alternative family shipped alongside the bundled `Maple Mono` faces:
+/// embedded so it always appears in the font pickers, and seeded into
+/// `~/.termx.d/fonts/` next to the default faces on first install.
+pub const ALTERNATIVE_FONT_FAMILY: &str = "JetBrains Mono";
+
+/// Bundled faces copied into `~/.termx.d/fonts/` on first install:
+/// `(file name, bytes)` for the four `Maple Mono` styles plus
+/// the four `JetBrains Mono` styles (selectable alternative) plus the
+/// embedded `RobotoMono Nerd Font Mono` Regular face (the fallback
+/// anchor, seeded so users can inspect or replace that file too).
+/// Existing files are never overwritten, so edits or replacements by
+/// the user survive upgrades.
+pub fn bundled_default_font_faces() -> Vec<(&'static str, &'static [u8])> {
+    vec![
+        ("MapleMono-Regular.ttf", MAPLE_MONO_REGULAR),
+        ("MapleMono-Bold.ttf", MAPLE_MONO_BOLD),
+        ("MapleMono-Italic.ttf", MAPLE_MONO_ITALIC),
+        ("MapleMono-BoldItalic.ttf", MAPLE_MONO_BOLD_ITALIC),
+        ("JetBrainsMono-Regular.ttf", JETBRAINS_MONO_REGULAR),
+        ("JetBrainsMono-Bold.ttf", JETBRAINS_MONO_BOLD),
+        ("JetBrainsMono-Italic.ttf", JETBRAINS_MONO_ITALIC),
+        ("JetBrainsMono-BoldItalic.ttf", JETBRAINS_MONO_BOLD_ITALIC),
+        ("RobotoMonoNerdFontMono-Regular.ttf", ROBOTO_MONO_NERD_FONT),
+    ]
+}
+
+/// Writes the bundled faces (`Maple Mono` plus selectable
+/// `JetBrains Mono` plus the embedded `RobotoMono Nerd Font Mono`)
+/// into `dir` (creating it as needed).
+/// Files that already exist are left untouched; failures are ignored so a
+/// read-only home directory degrades to the embedded faces only.
+pub fn seed_default_fonts_in(dir: &std::path::Path) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    for (name, bytes) in bundled_default_font_faces() {
+        let path = dir.join(name);
+        if path.exists() {
+            continue;
+        }
+        let _ = std::fs::write(&path, bytes);
+    }
+}
+
+/// One user font file already handed to the text system: path plus the
+/// `(len, modified)` signature, so re-scanning the directory does not
+/// re-register unchanged files on every picker open.
+type UserFontSignature = (std::path::PathBuf, u64, std::time::SystemTime);
+static REGISTERED_USER_FONTS: std::sync::Mutex<Vec<UserFontSignature>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Registers every font file found directly inside `dir` (`*.ttf` / `*.otf` /
+/// `*.ttc`, case-insensitive) that has not been registered yet, and returns how
+/// many files were newly registered. This is how fonts dropped into
+/// `~/.termx.d/fonts/` become selectable: they appear in
+/// `TextSystem::all_font_names()` and therefore in the font pickers. A missing
+/// directory is a no-op. Individual unreadable or oversized files are skipped.
+pub fn load_user_fonts(cx: &App, dir: &std::path::Path) -> usize {
+    const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_USER_FONT_FILES: usize = 256;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("ttf")
+                        || ext.eq_ignore_ascii_case("otf")
+                        || ext.eq_ignore_ascii_case("ttc")
+                })
+        })
+        .collect();
+    paths.sort();
+    paths.truncate(MAX_USER_FONT_FILES);
+
+    let mut registered = REGISTERED_USER_FONTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut faces: Vec<Cow<'static, [u8]>> = Vec::new();
+    for path in paths {
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > MAX_FONT_FILE_BYTES {
+            continue;
+        }
+        let signature: UserFontSignature = (
+            path.clone(),
+            metadata.len(),
+            metadata.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+        );
+        if registered.contains(&signature) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        registered.push(signature);
+        faces.push(Cow::Owned(bytes));
+    }
+    if faces.is_empty() {
+        return 0;
+    }
+    let count = faces.len();
+    if let Err(err) = cx.text_system().add_fonts(faces) {
+        eprintln!("Failed to register user fonts from {}: {err:#}", dir.display());
+        return 0;
+    }
+    count
+}
 
 const PREFERRED_LATIN_MONO_FAMILIES: &[&str] = &[
+    // Requested rendering order.
+    "RobotoMono Nerd Font",
+    "Fira Code",
+    "Lucida Sans Typewriter",
+    "Lucida Console",
+    "Monoca",
     "Maple Mono",
     "Maple Mono NF CN",
     "JetBrains Mono",
     "JetBrainsMono Nerd Font",
-    "RobotoMono Nerd Font",
+    "RobotoMono Nerd Font Mono",
     "Cascadia Mono",
     "Cascadia Code",
-    "Fira Code",
     "SF Mono",
     "Menlo",
     "Ubuntu Mono",
@@ -76,10 +230,19 @@ const PREFERRED_LATIN_MONO_FAMILIES: &[&str] = &[
 ];
 
 const CURATED_MONOSPACE_FALLBACKS: &[&str] = &[
-    // 1) Bundled Latin monospace MUST precede CJK and symbol fallbacks so 1-col symbols
-    //    (`¹²³⁴`, `↑↓←→`, math, Greek, Cyrillic) never fall through to CJK faces.
+    // 1) Requested rendering order (preferred Latin mono faces), ahead of the bundled
+    //    anchors and every CJK/symbol fallback so 1-col symbols (`¹²³⁴`, `↑↓←→`, math,
+    //    Greek, Cyrillic) never fall through to CJK faces.
+    "RobotoMono Nerd Font",
+    "Fira Code",
+    "Lucida Sans Typewriter",
+    "Lucida Console",
+    "Monoca",
+    // 2) Bundled anchors: Latin mono first, then the Nerd Font icon face (both always
+    //    registered), still ahead of CJK and symbol fallbacks.
     BUNDLED_TERMINAL_FONT_FAMILY,
-    // 2) Strict 2:1 CJK monospace faces
+    BUNDLED_NERD_FONT_FAMILY,
+    // 3) Strict 2:1 CJK monospace faces
     "Maple Mono NF CN",
     "Maple Mono SC NF",
     "Sarasa Term SC",
@@ -89,7 +252,7 @@ const CURATED_MONOSPACE_FALLBACKS: &[&str] = &[
     "Noto Sans Mono CJK JP",
     "WenQuanYi Micro Hei Mono",
     "Source Han Sans HW SC",
-    // 3) Nerd Font & technical monospace symbol faces
+    // 4) Nerd Font & technical monospace symbol faces
     "JetBrainsMono Nerd Font",
     "JetBrains Mono",
     "MesloLGS Nerd Font Mono",
@@ -103,7 +266,7 @@ const CURATED_MONOSPACE_FALLBACKS: &[&str] = &[
     "Liberation Mono",
     "Droid Sans Mono",
     "Courier New",
-    // 4) Platform emoji faces at the very tail so emoji (`ℹ️`, `🚀`) do not hit random symbol fonts
+    // 5) Platform emoji faces at the very tail so emoji (`ℹ️`, `🚀`) do not hit random symbol fonts
     "Segoe UI Emoji",
     "Apple Color Emoji",
     "Noto Color Emoji",
@@ -112,11 +275,21 @@ const CURATED_MONOSPACE_FALLBACKS: &[&str] = &[
 static BUNDLED_FONTS_REGISTERED: OnceLock<()> = OnceLock::new();
 static RESOLVED_MONO_STACK: OnceLock<(SharedString, FontFallbacks)> = OnceLock::new();
 
-/// Registers the bundled 4-style `DejaVu Sans Mono` font family into GPUI's `TextSystem`.
-/// Safe and idempotent across multiple windows or tests.
+/// Registers the bundled fonts into GPUI's `TextSystem`: the bundled `Maple Mono`
+/// 4-style family, the selectable `JetBrains Mono` 4-style family, the
+/// `DejaVu Sans Mono` fallback anchor family, and the RobotoMono Nerd Font icon
+/// face. Safe and idempotent across multiple windows or tests.
 pub fn register_bundled_terminal_fonts(cx: &App) {
     BUNDLED_FONTS_REGISTERED.get_or_init(|| {
         let faces: Vec<Cow<'static, [u8]>> = vec![
+            Cow::Borrowed(MAPLE_MONO_REGULAR),
+            Cow::Borrowed(MAPLE_MONO_BOLD),
+            Cow::Borrowed(MAPLE_MONO_ITALIC),
+            Cow::Borrowed(MAPLE_MONO_BOLD_ITALIC),
+            Cow::Borrowed(JETBRAINS_MONO_REGULAR),
+            Cow::Borrowed(JETBRAINS_MONO_BOLD),
+            Cow::Borrowed(JETBRAINS_MONO_ITALIC),
+            Cow::Borrowed(JETBRAINS_MONO_BOLD_ITALIC),
             Cow::Borrowed(DEJAVU_MONO_REGULAR),
             Cow::Borrowed(DEJAVU_MONO_BOLD),
             Cow::Borrowed(DEJAVU_MONO_OBLIQUE),
@@ -124,7 +297,7 @@ pub fn register_bundled_terminal_fonts(cx: &App) {
             Cow::Borrowed(ROBOTO_MONO_NERD_FONT),
         ];
         if let Err(err) = cx.text_system().add_fonts(faces) {
-            eprintln!("Failed to register bundled DejaVu Sans Mono fonts: {err:#}");
+            eprintln!("Failed to register bundled terminal fonts: {err:#}");
         }
     });
 }
@@ -174,7 +347,9 @@ pub fn is_proportional_font_name(family: &str) -> bool {
         || lower.contains("hack")
         || lower.contains("iosevka")
         || lower.contains("lilex")
-        || lower.contains("meslo");
+        || lower.contains("meslo")
+        || lower.contains("typewriter")
+        || lower.contains("monoca");
     !has_mono_marker
 }
 
@@ -190,23 +365,23 @@ fn push_unique_fallback(fallbacks: &mut Vec<String>, primary: &str, candidate: &
 }
 
 /// Mechanism 2: Builds the curated non-proportional fallback list given `installed` system fonts.
-/// Guarantees `BUNDLED_TERMINAL_FONT_FAMILY` precedes CJK/Emoji fallbacks and excludes
-/// proportional CJK faces (`Noto Sans CJK SC`, `Noto Serif CJK SC`, `WenQuanYi Zen Hei`, etc.).
+/// The requested rendering order heads the list, the bundled anchors precede CJK/Emoji
+/// fallbacks, and proportional CJK faces (`Noto Sans CJK SC`, `Noto Serif CJK SC`,
+/// `WenQuanYi Zen Hei`, etc.) are excluded.
 #[must_use]
 pub fn build_terminal_fallback_list(installed: &[String], primary: &str) -> Vec<String> {
     let mut fb = Vec::with_capacity(16);
 
-    // Always anchor bundled Latin monospace first (unless it is already `primary`)
-    push_unique_fallback(&mut fb, primary, BUNDLED_TERMINAL_FONT_FAMILY);
-    // Bundled Nerd Font follows so PUA icon code points resolve on hosts without
-    // any Nerd Font installed.
-    push_unique_fallback(&mut fb, primary, BUNDLED_NERD_FONT_FAMILY);
-
+    // The curated list heads with the requested rendering order, then the bundled
+    // anchors (Latin mono, then the Nerd Font icon face so PUA code points resolve
+    // on hosts without any Nerd Font installed), then CJK and symbol faces.
     for &cand in CURATED_MONOSPACE_FALLBACKS {
         if let Some(found) = installed.iter().find(|n| n.eq_ignore_ascii_case(cand)) {
             push_unique_fallback(&mut fb, primary, found);
-        } else if cand.eq_ignore_ascii_case(BUNDLED_TERMINAL_FONT_FAMILY) {
-            push_unique_fallback(&mut fb, primary, BUNDLED_TERMINAL_FONT_FAMILY);
+        } else if cand.eq_ignore_ascii_case(BUNDLED_TERMINAL_FONT_FAMILY)
+            || cand.eq_ignore_ascii_case(BUNDLED_NERD_FONT_FAMILY)
+        {
+            push_unique_fallback(&mut fb, primary, cand);
         }
     }
 
@@ -257,8 +432,6 @@ pub fn enumerate_terminal_fonts(window: &Window) -> Vec<String> {
     let mut families: Vec<String> = installed
         .into_iter()
         .filter(|name| !is_proportional_font_name(name))
-        // The bundled Nerd Font is a fallback face, not a terminal primary choice.
-        .filter(|name| !name.trim().eq_ignore_ascii_case(BUNDLED_NERD_FONT_FAMILY))
         .map(|name| {
             // Prefer the display name; fall back to the raw family string.
             name.trim().to_owned()
@@ -577,9 +750,10 @@ mod tests {
     }
 
     #[test]
-    fn bundled_nerd_font_is_not_offered_as_a_terminal_primary() {
-        // The bundled Nerd Font is registered as a fallback; it has only one Regular
-        // face, so it is not offered as a terminal primary.
+    fn bundled_nerd_font_fallback_excludes_itself_when_primary() {
+        // The bundled Nerd Font is selectable as a terminal primary (it is
+        // offered by `enumerate_terminal_fonts`); when it is the primary it
+        // must not repeat as its own fallback.
         let fb = build_terminal_fallback_list(&[], BUNDLED_TERMINAL_FONT_FAMILY);
         assert!(
             !fb.iter().any(|f| f == BUNDLED_TERMINAL_FONT_FAMILY),
@@ -679,6 +853,80 @@ mod tests {
     }
 
     #[test]
+    fn roboto_mono_nerd_font_is_the_default_family_and_first_terminal_preference() {
+        assert_eq!(DEFAULT_FONT_FAMILY, "RobotoMono Nerd Font");
+        assert_eq!(
+            &PREFERRED_LATIN_MONO_FAMILIES[..5],
+            &[
+                "RobotoMono Nerd Font",
+                "Fira Code",
+                "Lucida Sans Typewriter",
+                "Lucida Console",
+                "Monoca",
+            ]
+        );
+        assert_eq!(
+            PREFERRED_LATIN_MONO_FAMILIES.first(),
+            Some(&DEFAULT_FONT_FAMILY)
+        );
+        // Seeded faces: the four bundled `Maple Mono` styles plus the four
+        // selectable `JetBrains Mono` styles plus the embedded
+        // `RobotoMono Nerd Font Mono` Regular face.
+        let faces = bundled_default_font_faces();
+        assert_eq!(faces.len(), 9);
+        for (name, bytes) in &faces {
+            assert!(
+                name.starts_with("MapleMono-")
+                    || name.starts_with("JetBrainsMono-")
+                    || name.starts_with("RobotoMonoNerdFontMono-"),
+                "{name}"
+            );
+            assert!(bytes.len() > 100_000, "{name} face looks truncated");
+        }
+        assert_eq!(
+            faces
+                .iter()
+                .filter(|(name, _)| name.starts_with("JetBrainsMono-"))
+                .count(),
+            4
+        );
+        assert_eq!(
+            faces
+                .iter()
+                .filter(|(name, _)| name.starts_with("RobotoMonoNerdFontMono-"))
+                .count(),
+            1
+        );
+        assert_eq!(ALTERNATIVE_FONT_FAMILY, "JetBrains Mono");
+    }
+
+    #[test]
+    fn seed_default_fonts_writes_missing_faces_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!(
+            "metroterm-font-seed-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        seed_default_fonts_in(&dir);
+        for (name, bytes) in bundled_default_font_faces() {
+            let written = std::fs::read(dir.join(name)).unwrap();
+            assert_eq!(&written, bytes, "{name} must match the embedded face");
+        }
+        // A user-replaced file must survive a later seed run untouched.
+        let replaced = dir.join("MapleMono-Regular.ttf");
+        std::fs::write(&replaced, b"user copy").unwrap();
+        seed_default_fonts_in(&dir);
+        assert_eq!(
+            std::fs::read(&replaced).unwrap(),
+            b"user copy"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn fallback_list_anchors_bundled_mono_first_and_rejects_proportional_cjk() {
         let installed = vec![
             "Noto Sans CJK SC".to_owned(),
@@ -714,6 +962,43 @@ mod tests {
                 "proportional font {forbidden} leaked into terminal fallbacks: {fb:?}"
             );
         }
+    }
+
+    #[test]
+    fn fallback_list_follows_the_requested_rendering_order() {
+        let installed = vec![
+            "Monoca".to_owned(),
+            "Lucida Console".to_owned(),
+            "Fira Code".to_owned(),
+            "RobotoMono Nerd Font".to_owned(),
+            "Lucida Sans Typewriter".to_owned(),
+            "Noto Sans Mono CJK SC".to_owned(),
+            "Noto Color Emoji".to_owned(),
+        ];
+        let fb = build_terminal_fallback_list(&installed, "JetBrains Mono");
+        let positions: Vec<usize> = [
+            "RobotoMono Nerd Font",
+            "Fira Code",
+            "Lucida Sans Typewriter",
+            "Lucida Console",
+            "Monoca",
+        ]
+        .iter()
+        .map(|name| {
+            fb.iter()
+                .position(|f| f == name)
+                .unwrap_or_else(|| panic!("{name} missing from fallbacks: {fb:?}"))
+        })
+        .collect();
+        assert_eq!(positions[0], 0, "{fb:?}");
+        assert!(
+            positions.windows(2).all(|w| w[0] < w[1]),
+            "requested order not respected: {fb:?}"
+        );
+        // The whole requested sequence still precedes CJK and emoji fallbacks.
+        let cjk = fb.iter().position(|f| f == "Noto Sans Mono CJK SC").unwrap();
+        let emoji = fb.iter().position(|f| f == "Noto Color Emoji").unwrap();
+        assert!(positions[4] < cjk && cjk < emoji, "{fb:?}");
     }
 
     #[test]

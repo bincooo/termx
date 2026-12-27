@@ -60,7 +60,7 @@ struct PanelCaretTicks {
     explorer: Entity<term_explorer::Panel>,
     session: Entity<term_session::Panel>,
     sender: Entity<term_sender::Panel>,
-    files: Entity<term_files::Panel>,
+    files: Entity<term_filer::Panel>,
     monitor: Entity<term_monitor::Panel>,
 }
 
@@ -174,6 +174,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Self {
         register_bundled_terminal_fonts(cx);
+        Self::load_user_fonts(cx);
         let mut layout = WorkbenchLayoutState {
             theme_mode: initial_theme,
             ..Default::default()
@@ -184,7 +185,7 @@ impl Workbench {
 
         let theme = MetroTheme::for_mode(initial_theme);
         let files_host = Rc::new(files::FilesHostAdapter::new(cx.entity().downgrade()));
-        let files_panel = cx.new(|pcx| term_files::Panel::new(files_host.clone(), pcx));
+        let files_panel = cx.new(|pcx| term_filer::Panel::new(files_host.clone(), pcx));
         let sender_host = Rc::new(sender::SenderHostAdapter::new(cx.entity().downgrade()));
         let sender_panel = cx.new(|pcx| term_sender::Panel::new(sender_host.clone(), pcx));
         let explorer_host = Rc::new(explorer::ExplorerHostAdapter::new(cx.entity().downgrade()));
@@ -297,12 +298,14 @@ impl Workbench {
                             && !this.files_panel.read(cx).operation_open()
                         {
                             let mut reset_input_caret = false;
-                            for tab in &this.tabs {
-                                let session = &tab.primary_view.read(cx).session;
+                            for tab_index in 0..this.tabs.len() {
+                                let tab_title = this.tabs[tab_index].title.clone();
+                                let session =
+                                    this.tabs[tab_index].primary_view.read(cx).session.clone();
                                 while let Ok(prompt) = session.ssh_host_key_prompts().try_recv() {
                                     if session.ssh_prompt_is_current(&prompt) {
                                         this.ssh_prompt =
-                                            Some((tab.title.clone(), session.clone(), prompt));
+                                            Some((tab_title.clone(), session.clone(), prompt));
                                         changed = true;
                                         break;
                                     }
@@ -313,12 +316,12 @@ impl Workbench {
                                 while let Ok(prompt) = session.ssh_password_prompts().try_recv() {
                                     if session.ssh_password_prompt_is_current(&prompt) {
                                         this.ssh_password.zeroize();
-                                        this.ssh_remember_password = false;
+                                        this.ssh_remember_password = prompt.remember_password;
                                         this.active_input = ActiveTextInput::SshPassword;
-                                        this.edit_field = ActiveTextInput::None;
+                                        this.clear_field_marked(ActiveTextInput::SshPassword);
                                         reset_input_caret = true;
                                         this.ssh_password_prompt =
-                                            Some((tab.title.clone(), session.clone(), prompt));
+                                            Some((tab_title.clone(), session.clone(), prompt));
                                         changed = true;
                                         break;
                                     }
@@ -334,8 +337,7 @@ impl Workbench {
                         if this.lock_state.lock_view.is_some() {
                             changed = true;
                         }
-                        if this.active_input != ActiveTextInput::None {
-                            this.input_caret.tick();
+                        if this.input_caret.tick_if(this.active_input != ActiveTextInput::None) {
                             changed = true;
                         }
                         // Current-workspace terminal views receive the same
@@ -428,7 +430,7 @@ impl Workbench {
             .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
-            .join(".metroterm");
+            .join(term_core::PERSISTENCE_DIR_NAME);
         // The `settings.json` `log` section wins over the legacy `log-settings.json`.
         let log_section = Self::read_settings_file()
             .ok()
@@ -466,9 +468,9 @@ impl Workbench {
             dock_panes: DockWorkspacePanes::default(),
             panel_registry,
             status_message: "Empty panel closed".to_owned(),
-            palette_query: String::new(),
-            snippet_draft_title: String::new(),
-            snippet_draft_command: String::new(),
+            palette_query: term_ui::TextField::default(),
+            snippet_draft_title: term_ui::TextField::default(),
+            snippet_draft_command: term_ui::TextField::default(),
             draft_state: draft_state::DraftState::new(),
             proxy_state: proxy_state::ProxyState::new(),
             draft_session_proxy_remember: false,
@@ -503,13 +505,11 @@ impl Workbench {
                 background_opacity: 100,
             },
             active_input: ActiveTextInput::None,
-            ime_field: ActiveTextInput::None,
-            ime_marked: None,
-            number_draft: None,
-            mono_font_family: SharedString::from(BUNDLED_TERMINAL_FONT_FAMILY),
-            edit_field: ActiveTextInput::None,
-            edit_anchor: 0,
-            edit_cursor: 0,
+            external_text_fields: RefCell::new(HashMap::new()),
+            number_fields: HashMap::new(),
+            active_value: None,
+            value_histories: HashMap::new(),
+            mono_font_family: SharedString::from(DEFAULT_FONT_FAMILY),
             edit_dragging: false,
             text_viewports: RefCell::new(HashMap::new()),
             input_caret: term_ui::CaretBlink::new(),
@@ -544,7 +544,7 @@ impl Workbench {
             pending_export: None,
             pending_close_tabs: Vec::new(),
             pending_close_workspace: 0,
-            window_name_draft: String::new(),
+            window_name_draft: term_ui::TextField::default(),
             default_session: None,
             default_ssh_port: 22,
             default_shell: String::new(),
@@ -599,7 +599,7 @@ impl Workbench {
                 workbench.lock_state.lock_view = Some(LockView::Locked);
                 workbench.lock_state.lock_broken = true;
                 workbench.lock_state.lock_error =
-                    format!("锁屏配置无法读取：{e}。请退出应用并检查 ~/.metroterm/settings.json。");
+                    format!("锁屏配置无法读取：{e}。请退出应用并检查 ~/.termx.d/settings.json。");
             }
         }
         match mcp_control::load_config() {
@@ -778,14 +778,29 @@ impl Workbench {
         Self::read_terminal_scheme(path).ok().flatten()
     }
 
-    /// Write the built-in palettes into `.metroterm/themes/` at startup so
+    /// Directory holding user-supplied font files (`~/.termx.d/fonts/`). The
+    /// bundled faces are seeded here on first install (see
+    /// `main.rs`); anything else dropped here is registered at startup and
+    /// whenever a font picker opens, so it can be picked without a restart.
+    pub(in crate::shell) fn user_fonts_dir() -> Option<std::path::PathBuf> {
+        dirs::home_dir().map(|home| home.join(term_core::PERSISTENCE_DIR_NAME).join("fonts"))
+    }
+
+    /// Registers font files from [`Self::user_fonts_dir`] that are not loaded yet.
+    pub(in crate::shell) fn load_user_fonts(cx: &App) {
+        if let Some(dir) = Self::user_fonts_dir() {
+            term_terminal::load_user_fonts(cx, &dir);
+        }
+    }
+
+    /// Write the built-in palettes into `.termx.d/themes/` at startup so
     /// saved scheme paths and external tools can resolve them. Existing files
     /// are never overwritten.
     pub fn generate_builtin_terminal_themes() {
         let Some(home) = dirs::home_dir() else {
             return;
         };
-        Self::generate_builtin_terminal_themes_in(&home.join(".metroterm").join("themes"));
+        Self::generate_builtin_terminal_themes_in(&home.join(term_core::PERSISTENCE_DIR_NAME).join("themes"));
     }
 
     fn generate_builtin_terminal_themes_in(base: &std::path::Path) {

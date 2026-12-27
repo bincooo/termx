@@ -14,17 +14,35 @@ pub(in crate::shell) fn is_locked(workbench: &WeakEntity<Workbench>, cx: &App) -
         .is_some_and(|wb| wb.read(cx).lock_state.lock_view.is_some())
 }
 
-pub(in crate::shell) fn set_status(
-    workbench: &WeakEntity<Workbench>,
-    cx: &mut App,
-    message: String,
-) {
-    if let Some(wb) = workbench.upgrade() {
+/// Custom event: a panel asks the workbench to show a message in the
+/// status bar. Panels emit it through their registrar; they never call
+/// the workbench directly for this.
+pub(in crate::shell) struct StatusMessage(String);
+
+impl StatusMessage {
+    pub(in crate::shell) fn new(message: String) -> Self {
+        Self(message)
+    }
+}
+
+/// Builds the registrar a panel adapter uses to publish
+/// [`StatusMessage`]s to this workbench: the single handler updates the
+/// workbench's status line through its weak entity.
+pub(in crate::shell) fn status_registrar(
+    workbench: WeakEntity<Workbench>,
+) -> term_ui::event::EventRegistrar {
+    let registrar = term_ui::event::EventRegistrar::new();
+    registrar.register::<StatusMessage, _>(move |event, _window, cx| {
+        let Some(wb) = workbench.upgrade() else {
+            return term_ui::event::Outcome::Ignored;
+        };
         wb.update(cx, |wb, cx| {
-            wb.status_message = message;
+            wb.status_message = event.0.clone();
             cx.notify();
         });
-    }
+        term_ui::event::Outcome::Handled
+    });
+    registrar
 }
 
 pub(in crate::shell) fn close_popovers(workbench: &WeakEntity<Workbench>, cx: &mut App) {

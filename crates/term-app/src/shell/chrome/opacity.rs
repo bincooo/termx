@@ -5,9 +5,8 @@ pub(in crate::shell) const MIN_WINDOW_OPACITY: u8 = 30;
 pub(in crate::shell) const MAX_WINDOW_OPACITY: u8 = 100;
 
 pub(in crate::shell) fn opacity_from_position(x: Pixels, bounds: Bounds<Pixels>) -> u8 {
-    let width = f32::from(bounds.size.width).max(10.0) - 10.0;
-    let t = (f32::from(x - bounds.origin.x) - 5.0) / width.max(1.0);
-    (f32::from(MIN_WINDOW_OPACITY) + t.clamp(0.0, 1.0) * 70.0).round() as u8
+    let t = term_ui::slider_fraction_from_position(x, bounds);
+    (f32::from(MIN_WINDOW_OPACITY) + t * (f32::from(MAX_WINDOW_OPACITY) - f32::from(MIN_WINDOW_OPACITY))).round() as u8
 }
 
 #[cfg(target_os = "linux")]

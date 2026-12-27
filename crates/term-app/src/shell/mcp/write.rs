@@ -5,9 +5,7 @@
 use super::*;
 use serde_json::{Value, json};
 use std::time::Instant;
-use term_mcp::{
-    AccessDecision, CONFIRM_TIMEOUT_SECS,
-    bridge::{UiRequest, WriteOperation},
+use term_mcp::{AccessDecision, CONFIRM_TIMEOUT_SECS, bridge::{UiRequest, WriteOperation},
     caller::{CallerEvidence, describe_process},
     check_targets,
 };

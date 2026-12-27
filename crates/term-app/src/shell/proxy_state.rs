@@ -11,10 +11,10 @@ use super::ProxyKind;
 /// 代理相关状态。由 `Workbench` 持有。
 pub(crate) struct ProxyState {
     pub(crate) draft_proxy_kind: ProxyKind,
-    pub(crate) draft_proxy_host: String,
-    pub(crate) draft_proxy_username: String,
+    pub(crate) draft_proxy_host: term_ui::TextField<'static>,
+    pub(crate) draft_proxy_username: term_ui::TextField<'static>,
     pub(crate) proxy_test_password: Zeroizing<String>,
-    pub(crate) global_proxy_test_target: String,
+    pub(crate) global_proxy_test_target: term_ui::TextField<'static>,
     pub(crate) draft_proxy_remember_password: bool,
     pub(crate) draft_session_proxy_credential_id: Option<String>,
     pub(crate) session_proxy_save_seq: u64,
@@ -30,10 +30,10 @@ impl ProxyState {
     pub(crate) fn new() -> Self {
         Self {
             draft_proxy_kind: ProxyKind::None,
-            draft_proxy_host: String::new(),
-            draft_proxy_username: String::new(),
+            draft_proxy_host: term_ui::TextField::default(),
+            draft_proxy_username: term_ui::TextField::default(),
             proxy_test_password: Zeroizing::new(String::new()),
-            global_proxy_test_target: "www.gstatic.com/generate_204".into(),
+            global_proxy_test_target: term_ui::TextField::with_text("www.gstatic.com/generate_204"),
             draft_proxy_remember_password: false,
             draft_session_proxy_credential_id: None,
             session_proxy_save_seq: 0,

@@ -260,7 +260,7 @@ impl Workbench {
                                                 to_hsla(ui.icon_terminal_tab),
                                             ))
                                             .child(
-                                                term_ui::create_tab_title(
+                                                term_ui::TabTitle::new(
                                                     title,
                                                     full_active,
                                                     to_hsla(ui.ink),
@@ -278,7 +278,7 @@ impl Workbench {
                                                     .bg(to_hsla(if tab.primary_view.read(cx).session.is_alive() { ui.accent_online } else { ui.muted })),
                                             )
                                             .child(
-                                                term_ui::create_tab_close_button(
+                                                term_ui::TabCloseButton::new(
                                                     ("term-tab-close", idx),
                                                     i18n("Close terminal tab (Ctrl+Shift+W)"),
                                                     ui,
@@ -338,25 +338,19 @@ impl Workbench {
                             .items_center()
                             .gap(px(2.0))
                             .child(
-                                create_icon_button(
-                                    "tb-fullscreen",
-                                    if self.layout.terminal_fullscreen {
-                                        IconName::FullscreenExit
-                                    } else {
-                                        IconName::Fullscreen
-                                    },
-                                    16.0,
-                                    28.0,
-                                    28.0,
-                                    if self.layout.terminal_fullscreen {
+                                Button::new("tb-fullscreen", gpui::transparent_black(), if self.layout.terminal_fullscreen {
                                         to_hsla(accent)
                                     } else {
                                         to_hsla(ui.muted)
-                                    },
-                                    to_hsla(ui.hover),
-                                    i18n(if self.layout.terminal_fullscreen { "Exit terminal full screen" } else { "Maximize terminal panel" }),
-                                    ui,
-                                )
+                                    }, to_hsla(ui.hover), to_hsla(ui.hover)).w(px(28.0)).h(px(28.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n(if self.layout.terminal_fullscreen { "Exit terminal full screen" } else { "Maximize terminal panel" }), ui).leading_icon(if self.layout.terminal_fullscreen {
+                                        IconName::FullscreenExit
+                                    } else {
+                                        IconName::Fullscreen
+                                    }, 16.0, if self.layout.terminal_fullscreen {
+                                        to_hsla(accent)
+                                    } else {
+                                        to_hsla(ui.muted)
+                                    })
                                 .when(self.layout.terminal_fullscreen, |el| {
                                     el.bg(to_hsla(ui.active))
                                 })
@@ -369,17 +363,7 @@ impl Workbench {
                                 )),
                             )
                             .child(
-                                create_icon_button(
-                                    "tb-find",
-                                    IconName::Search,
-                                    16.0,
-                                    28.0,
-                                    28.0,
-                                    to_hsla(ui.muted),
-                                    to_hsla(ui.hover),
-                                    i18n("Find in terminal (Ctrl+Shift+F)"),
-                                    ui,
-                                )
+                                Button::new("tb-find", gpui::transparent_black(), to_hsla(ui.muted), to_hsla(ui.hover), to_hsla(ui.hover)).w(px(28.0)).h(px(28.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Find in terminal (Ctrl+Shift+F)"), ui).leading_icon(IconName::Search, 16.0, to_hsla(ui.muted))
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         this.activate_terminal_tab(pane_active_idx, cx);
@@ -402,17 +386,7 @@ impl Workbench {
                                     .bg(to_hsla(ui.line)),
                             )
                             .child(
-                                create_icon_button(
-                                    "tb-clone",
-                                    IconName::Copy,
-                                    16.0,
-                                    28.0,
-                                    28.0,
-                                    to_hsla(ui.muted),
-                                    to_hsla(ui.hover),
-                                    i18n("Clone terminal session"),
-                                    ui,
-                                )
+                                Button::new("tb-clone", gpui::transparent_black(), to_hsla(ui.muted), to_hsla(ui.hover), to_hsla(ui.hover)).w(px(28.0)).h(px(28.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Clone terminal session"), ui).leading_icon(IconName::Copy, 16.0, to_hsla(ui.muted))
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         this.activate_terminal_tab(pane_active_idx, cx);
@@ -432,17 +406,7 @@ impl Workbench {
                                 )),
                             )
                             .child(
-                                create_icon_button(
-                                    "tb-reconnect",
-                                    IconName::Refresh,
-                                    16.0,
-                                    28.0,
-                                    28.0,
-                                    to_hsla(ui.muted),
-                                    to_hsla(ui.hover),
-                                    i18n("Reconnect"),
-                                    ui,
-                                )
+                                Button::new("tb-reconnect", gpui::transparent_black(), to_hsla(ui.muted), to_hsla(ui.hover), to_hsla(ui.hover)).w(px(28.0)).h(px(28.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Reconnect"), ui).leading_icon(IconName::Refresh, 16.0, to_hsla(ui.muted))
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.activate_terminal_tab(pane_active_idx, cx);
@@ -522,25 +486,19 @@ impl Workbench {
                                 )
                             })
                             .child(
-                                create_icon_button(
-                                    "tb-star",
-                                    if is_favorite {
-                                        IconName::StarFilled
-                                    } else {
-                                        IconName::Star
-                                    },
-                                    16.0,
-                                    28.0,
-                                    28.0,
-                                    if is_favorite {
+                                Button::new("tb-star", gpui::transparent_black(), if is_favorite {
                                         to_hsla(if self.theme.mode == MetroThemeMode::Light { ColorRgba::rgb(0xb7791f) } else { ColorRgba::rgb(0xf4bf75) })
                                     } else {
                                         to_hsla(ui.muted)
-                                    },
-                                    to_hsla(ui.hover),
-                                    i18n(if is_favorite { "Remove this session from favorites" } else { "Add this session to favorites" }),
-                                    ui,
-                                )
+                                    }, to_hsla(ui.hover), to_hsla(ui.hover)).w(px(28.0)).h(px(28.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n(if is_favorite { "Remove this session from favorites" } else { "Add this session to favorites" }), ui).leading_icon(if is_favorite {
+                                        IconName::StarFilled
+                                    } else {
+                                        IconName::Star
+                                    }, 16.0, if is_favorite {
+                                        to_hsla(if self.theme.mode == MetroThemeMode::Light { ColorRgba::rgb(0xb7791f) } else { ColorRgba::rgb(0xf4bf75) })
+                                    } else {
+                                        to_hsla(ui.muted)
+                                    })
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.activate_terminal_tab(pane_active_idx, cx);
@@ -549,23 +507,19 @@ impl Workbench {
                                 )),
                             )
                             .child(
-                                create_icon_button(
-                                    "tb-pane-menu",
-                                    IconName::Kebab,
-                                    16.5,
-                                    28.0,
-                                    28.0,
-                                    if self.active_popover == Some(FloatingPopover::TerminalMore)
+                                Button::new("tb-pane-menu", gpui::transparent_black(), if self.active_popover == Some(FloatingPopover::TerminalMore)
                                         && self.terminal_more_target == pane_menu_target
                                     {
                                         to_hsla(accent)
                                     } else {
                                         to_hsla(ui.muted)
-                                    },
-                                    to_hsla(ui.hover),
-                                    i18n("Pane menu"),
-                                    ui,
-                                )
+                                    }, to_hsla(ui.hover), to_hsla(ui.hover)).w(px(28.0)).h(px(28.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Pane menu"), ui).leading_icon(IconName::Kebab, 16.5, if self.active_popover == Some(FloatingPopover::TerminalMore)
+                                        && self.terminal_more_target == pane_menu_target
+                                    {
+                                        to_hsla(accent)
+                                    } else {
+                                        to_hsla(ui.muted)
+                                    })
                                 .when(
                                     self.active_popover == Some(FloatingPopover::TerminalMore)
                                         && self.terminal_more_target == pane_menu_target,
@@ -624,7 +578,7 @@ impl Workbench {
             })
             .when(tree.is_none(), |el| {
                 el.flex().items_center().justify_center().child(
-                    create_dialog_secondary_button("terminal-empty-new", &self.theme.ui)
+                    Button::secondary("terminal-empty-new", &self.theme.ui)
                         .child(i18n("New local terminal tab"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.spawn_tab_from_profile(ConnectionProfile::local_default(), cx);

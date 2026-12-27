@@ -149,6 +149,11 @@ impl Workbench {
                 let names = window.text_system().all_font_names();
                 #[cfg(target_os = "windows")]
                 let preferred = [
+                    DEFAULT_FONT_FAMILY,
+                    "Fira Code",
+                    "Lucida Sans Typewriter",
+                    "Lucida Console",
+                    "Monoca",
                     "Microsoft YaHei",
                     "微软雅黑",
                     "DejaVu Sans Mono",
@@ -157,6 +162,11 @@ impl Workbench {
                 ];
                 #[cfg(not(target_os = "windows"))]
                 let preferred = [
+                    DEFAULT_FONT_FAMILY,
+                    "Fira Code",
+                    "Lucida Sans Typewriter",
+                    "Lucida Console",
+                    "Monoca",
                     "DejaVu Sans Mono",
                     "Noto Sans Mono",
                     "Noto Sans CJK SC",
@@ -195,7 +205,7 @@ pub(in crate::shell) fn is_builtin_terminal_theme_path(path: &std::path::Path) -
     ]
     .iter()
     .any(|(folder, name)| {
-        path.parent() == Some(home.join(".metroterm/themes").join(folder).as_path())
+        path.parent() == Some(home.join(term_core::PERSISTENCE_DIR_NAME).join("themes").join(folder).as_path())
             && path
                 .file_name()
                 .and_then(|s| s.to_str())

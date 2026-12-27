@@ -148,7 +148,7 @@ fn desktop_ssh_session_connects_only_after_host_approval_and_reconnects() {
     wait(|| session.runtime_state() == SessionRuntimeState::Disconnected);
     assert!(
         !std::path::Path::new(&std::env::var("HOME").unwrap())
-            .join(".metroterm/ssh/known_hosts")
+            .join(".termx.d/ssh/known_hosts")
             .exists()
     );
     session.reconnect();

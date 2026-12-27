@@ -87,6 +87,45 @@ impl KnownHosts {
         windows::verify(&self.directory, host, port, key, true)
     }
 
+    /// Fingerprint of the trusted key for an endpoint, if one is stored.
+    /// Lets config deletion derive the credential slot a saved password
+    /// was stored under.
+    #[cfg(not(windows))]
+    pub fn fingerprint_for(&self, host: &str, port: u16) -> io::Result<Option<String>> {
+        let host = normalize_host(host, port)?;
+        let _lock = self.lock()?;
+        let entries = self.read_entries()?;
+        Ok(entries
+            .into_iter()
+            .find(|(h, p, _)| h == &host && *p == port)
+            .map(|(_, _, key)| key.fingerprint(HashAlg::Sha256).to_string()))
+    }
+
+    #[cfg(windows)]
+    pub fn fingerprint_for(&self, host: &str, port: u16) -> io::Result<Option<String>> {
+        windows::fingerprint(&self.directory, host, port)
+    }
+
+    /// Remove the trusted key for an endpoint. Returns whether one existed.
+    #[cfg(not(windows))]
+    pub fn remove(&self, host: &str, port: u16) -> io::Result<bool> {
+        let host = normalize_host(host, port)?;
+        let _lock = self.lock()?;
+        let mut entries = self.read_entries()?;
+        let before = entries.len();
+        entries.retain(|(h, p, _)| !(h == &host && *p == port));
+        if entries.len() == before {
+            return Ok(false);
+        }
+        self.write_entries(&entries)?;
+        Ok(true)
+    }
+
+    #[cfg(windows)]
+    pub fn remove(&self, host: &str, port: u16) -> io::Result<bool> {
+        windows::remove(&self.directory, host, port)
+    }
+
     #[cfg(unix)]
     fn lock(&self) -> io::Result<File> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -298,6 +337,24 @@ mod tests {
         };
         PublicKey::from_openssh(text).unwrap()
     }
+    #[test]
+    fn fingerprint_lookup_and_remove_follow_accept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KnownHosts::new(dir.path().join("ssh"));
+        assert_eq!(store.fingerprint_for("example.org", 22).unwrap(), None);
+        assert!(!store.remove("example.org", 22).unwrap());
+        assert_eq!(
+            store.accept("EXAMPLE.org", 22, &key(1)).unwrap(),
+            Verification::Known
+        );
+        let fingerprint = store.fingerprint_for("example.org", 22).unwrap();
+        assert!(fingerprint.unwrap().starts_with("SHA256:"));
+        assert_eq!(store.fingerprint_for("example.org", 2222).unwrap(), None);
+        assert!(store.remove("example.org", 22).unwrap());
+        assert_eq!(store.fingerprint_for("example.org", 22).unwrap(), None);
+        assert!(!store.remove("example.org", 22).unwrap());
+    }
+
     #[test]
     fn verifies_unknown_approved_and_changed_keys_with_separate_ports() {
         let dir = tempfile::tempdir().unwrap();

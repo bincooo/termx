@@ -217,23 +217,23 @@ impl AlacrittyCore {
 
 fn resolve_color(
     color: Color,
-    colors: &Colors,
+    _colors: &Colors,
     palette: &[ColorRgba; 256],
     scheme: &TerminalScheme,
 ) -> ColorRgba {
-    let (index, fallback) = match color {
-        Color::Spec(rgb) => {
-            return ColorRgba {
-                r: rgb.r,
-                g: rgb.g,
-                b: rgb.b,
-                a: 255,
-            };
-        }
-        Color::Indexed(n) => (usize::from(n), palette[usize::from(n)]),
+    // The configured scheme is authoritative: dynamic entries set by the
+    // program (OSC 4/10/11/12) never override it, matching the paint path.
+    match color {
+        Color::Spec(rgb) => ColorRgba {
+            r: rgb.r,
+            g: rgb.g,
+            b: rgb.b,
+            a: 255,
+        },
+        Color::Indexed(n) => palette[usize::from(n)],
         Color::Named(name) => {
             let index = name as usize;
-            let fallback = match name {
+            match name {
                 NamedColor::Foreground
                 | NamedColor::BrightForeground
                 | NamedColor::DimForeground => scheme.foreground,
@@ -241,16 +241,9 @@ fn resolve_color(
                 NamedColor::Cursor => scheme.cursor,
                 _ if index < 256 => palette[index],
                 _ => palette[index.saturating_sub(NamedColor::DimBlack as usize).min(7)],
-            };
-            (index, fallback)
+            }
         }
-    };
-    colors[index].map_or(fallback, |c| ColorRgba {
-        r: c.r,
-        g: c.g,
-        b: c.b,
-        a: 255,
-    })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

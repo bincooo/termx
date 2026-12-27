@@ -352,12 +352,12 @@ impl MetroDialogWindow {
                             .text_color(to_hsla(if enabled { ui.ink } else { ui.muted }))
                             .child(i18n(label)),
                     )
-                    .child(create_segmented_group(&ui).w(px(210.0)).children(
+                    .child(SegmentedGroup::new(&ui).w(px(210.0)).children(
                         choice_values.into_iter().zip(choices).enumerate().map(
                             |(i, (choice, name))| {
                                 let option_enabled =
                                     enabled || (index == 1 && choice == FocusChoice::Preserve);
-                                let option = create_segmented_option(
+                                let option = SegmentedOption::new(
                                     (id, i),
                                     options.choices[index] == choice,
                                     option_enabled,
@@ -370,6 +370,12 @@ impl MetroDialogWindow {
                                 option
                                     .on_click(cx.listener(move |this, _, _, dcx| {
                                         if option_enabled {
+                                            let old = this.focus_draft.choices[index];
+                                            if old != choice {
+                                                this.workbench.update(dcx, |wb, _wcx| {
+                                                    wb.record_value_change(ValueField::FocusChoice(index), ValueUndo::FocusChoice(old));
+                                                });
+                                            }
                                             this.focus_draft.choices[index] = choice;
                                             dcx.notify();
                                         }
@@ -382,26 +388,26 @@ impl MetroDialogWindow {
             })
             .collect::<Vec<_>>();
         let mut rows = controls.into_iter();
-        div().relative().flex_1().min_h_0().flex().flex_col()
-            .child(create_dialog_content().child(create_dialog_scroll_content("focus-settings-scroll")
+        Dialog::new(&ui)
+            .scroll("focus-settings-scroll")
                 .track_scroll(&self.scroll_handle)
                 .child(section("Modes"))
                 .child(div().flex().flex_col().children(rows.by_ref().take(2)))
-                .when(!can_top, |el| el.child(create_form_hint(i18n("Always on top is not supported by this window manager."), &ui)))
+                .when(!can_top, |el| el.child(FormHint::new(i18n("Always on top is not supported by this window manager."), &ui)))
                 .child(section("Bars"))
                 .child(div().flex().flex_col().children(rows.by_ref().take(3)))
                 .child(section("Panes"))
                 .child(div().flex().flex_col().children(rows))
                 .child(div().mt(px(12.0)).p(px(10.0)).border_1().border_color(to_hsla(ui.line_soft)).text_size(term_ui::ui_text_size(11.0)).text_color(to_hsla(ui.muted)).child(i18n("Leave Focus Mode with Ctrl+Shift+F. When the menu bar is hidden, move the mouse to the top edge to reveal it.")))
-                .child({ let checkbox = create_checkbox("focus-show-dialog", options.show_dialog, i18n("Show this dialog when focus mode starts"), &ui).relative();
+                .child({ let checkbox = Checkbox::new("focus-show-dialog", options.show_dialog, i18n("Show this dialog when focus mode starts"), &ui).relative();
                     #[cfg(test)] let checkbox = checkbox.child(focus_probe(self.focus_probes.clone(), (12, 0)));
-                    checkbox.on_click(cx.listener(|this, _, _, dcx| { this.focus_draft.show_dialog = !this.focus_draft.show_dialog; dcx.notify(); })) })
-            ).child(self.render_dialog_scrollbar(&ui, cx)))
-            .child(create_dialog_footer(&ui)
-                .child({ let button = create_dialog_secondary_button("focus-cancel", &ui).relative();
+                    checkbox.on_click(cx.listener(|this, _, _, dcx| { let old = this.focus_draft.show_dialog; this.workbench.update(dcx, |wb, _wcx| wb.record_value_change(ValueField::FocusShowDialog, ValueUndo::Bool(old))); this.focus_draft.show_dialog = !old; dcx.notify(); })) })
+            .scrollbar(self.render_dialog_scrollbar(&ui, cx))
+            .footer(DialogFooter::new(&ui)
+                .child({ let button = Button::secondary("focus-cancel", &ui).relative();
                     #[cfg(test)] let button = button.child(focus_probe(self.focus_probes.clone(), (11, 0)));
                     button.on_click(cx.listener(|this, _, window, dcx| this.close_self(window, dcx))).child(i18n("Cancel")) })
-                .child({ let button = create_dialog_primary_button("focus-enter", &ui).relative();
+                .child({ let button = Button::primary("focus-enter", &ui).relative();
                     #[cfg(test)] let button = button.child(focus_probe(self.focus_probes.clone(), (10, 0)));
                     button.on_click(cx.listener(|this, _, window, dcx| {
                     let options = this.focus_draft.clone();

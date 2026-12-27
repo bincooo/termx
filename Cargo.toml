@@ -6,7 +6,7 @@ members = [
     "crates/term-vt",
     "crates/term-core",
     "crates/term-lock",
-    "crates/term-logging",
+    "crates/term-log",
     "crates/term-mcp",
     "crates/term-agent",
     "crates/term-sender",
@@ -14,15 +14,14 @@ members = [
     "crates/term-explorer",
     "crates/term-session",
     "crates/term-monitor",
-    "crates/term-files",
-    "crates/term-panel-api",
+    "crates/term-filer",
     "crates/term-workspace",
     "crates/term-util",
     "crates/term-terminal",
     "crates/term-app",
 ]
 default-members = ["crates/term-app"]
-exclude = ["vendor/icy-sixel", "vendor/gpui-pre-linux"]
+exclude = ["vendor/icy-sixel", "vendor/gpui-pre", "vendor/gpui-pre-linux"]
 resolver = "2"
 
 [workspace.package]
@@ -39,7 +38,7 @@ term-ui = { path = "crates/term-ui" }
 term-vt = { path = "crates/term-vt" }
 term-core = { path = "crates/term-core" }
 term-lock = { path = "crates/term-lock" }
-term-logging = { path = "crates/term-logging" }
+term-log = { path = "crates/term-log" }
 term-mcp = { path = "crates/term-mcp" }
 term-agent = { path = "crates/term-agent" }
 term-sender = { path = "crates/term-sender" }
@@ -47,15 +46,15 @@ term-tunnel = { path = "crates/term-tunnel" }
 term-explorer = { path = "crates/term-explorer" }
 term-session = { path = "crates/term-session" }
 term-monitor = { path = "crates/term-monitor" }
-term-files = { path = "crates/term-files" }
-term-panel-api = { path = "crates/term-panel-api" }
+term-filer = { path = "crates/term-filer" }
 term-workspace = { path = "crates/term-workspace" }
 term-util = { path = "crates/term-util" }
 term-terminal = { path = "crates/term-terminal" }
 
 # Desktop GPUI primitives and platform backend
-gpui = { package = "gpui-pre", version = "=0.3.14" }
-gpui-platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "wayland", "runtime_shaders", "x11", "inspector"] }
+gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false, features = ["font-kit"] }
+# gpui-platform is specified per-target in term-app's Cargo.toml (only
+# Linux builds enable the wayland/x11 backends; inspector is not enabled).
 vte = { version = "0.15", default-features = false }
 
 # PTY, Async Channels, Serialization & Utilities
@@ -92,16 +91,10 @@ todo = "warn"
 unwrap_used = "deny"
 expect_used = "deny"
 
-# GUI dependencies (gpui, wgpu, alacritty_terminal, …) are unusably slow at the
-# default dev `opt-level = 0`: the frame pipeline can't keep up with continuous
-# input, so typed text only appears when the key is released. Optimize the
-# dependencies in dev (and the workspace a little) so `cargo run` renders
-# smoothly; the first rebuild after changing this is slow, later ones are cached.
-[profile.dev]
-opt-level = 1
-
-[profile.dev.package."*"]
-opt-level = 2
+# The dev profile intentionally uses Cargo defaults (opt-level = 0). If GUI
+# continuous-input lag reappears under `cargo run`, reintroduce
+# `[profile.dev] opt-level = 1` and, if needed,
+# `[profile.dev.package."*"] opt-level = 2`.
 
 [profile.release]
 codegen-units = 16
@@ -112,12 +105,11 @@ opt-level = 2
 [profile.release.package.term-app]
 strip = "debuginfo"
 
-# NOTE: `gpui-pre` is resolved from crates.io (version = "=0.3.14").
-# `gpui-pre-linux` is a local copy of 0.3.14 with two patches: X11 mouse input is
-# clipped to the visible surface (transparent shadow margins must pass clicks
-# through), and window corners load the cursor theme's per-corner glyphs
-# (`top_left_corner`, ...) instead of the diagonal double arrow; see
-# `vendor/README.md`. `gpui-pre-wgpu` is a local copy of 0.3.14 whose fallback
+# NOTE: `gpui-pre`, `gpui-pre-linux` and `gpui-pre-wgpu` are local copies of
+# 0.3.14 patched as documented in `vendor/README.md` (gpui-pre: image codecs
+# trimmed to png/jpeg/gif/webp; gpui-pre-linux: X11 SHAPE input clipping, per-corner
+# cursor glyphs, stubbed GPUI credentials and X11 AccessKit adapter, system
+# notifications via the ashpd portal). `gpui-pre-wgpu` is a local copy of 0.3.14 whose fallback
 # chain checks glyph coverage on the upright regular face instead of whichever
 # face happens to come first in the font database.
 
@@ -125,6 +117,7 @@ strip = "debuginfo"
 # (vendor/alacritty_terminal is the patched local copy and must stay patched.)
 [patch.crates-io]
 alacritty_terminal = { path = "vendor/alacritty_terminal" }
+gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
 icy_sixel = { path = "vendor/icy-sixel" }

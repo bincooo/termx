@@ -275,15 +275,13 @@ impl AlacrittyCore {
                         258 => self.scheme.cursor,
                         _ => continue,
                     };
-                    // Lock independently here: this arm must not run under a
-                    // guard held by a caller of `drain_events`.
-                    let rgb = self.terminal.lock().renderable_content().colors[index].unwrap_or(
-                        alacritty_terminal::vte::ansi::Rgb {
-                            r: default.r,
-                            g: default.g,
-                            b: default.b,
-                        },
-                    );
+                    // Answer from the configured scheme only; dynamic
+                    // entries set by the program do not redefine it.
+                    let rgb = alacritty_terminal::vte::ansi::Rgb {
+                        r: default.r,
+                        g: default.g,
+                        b: default.b,
+                    };
                     Some(format(rgb))
                 }
                 _ => None,

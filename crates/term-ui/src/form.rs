@@ -1,14 +1,15 @@
 //! Reusable form presentation, independent of preference state and actions.
-use crate::{IconName, create_icon, to_hsla};
+use crate::{IconName, MetroDesignColors, create_icon, to_hsla, with_tooltip};
 use gpui::{
-    App, Bounds, BoxShadow, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, SharedString,
-    StatefulInteractiveElement, Styled, TextRun, Window, canvas, div, fill, point,
-    prelude::FluentBuilder, px, relative, size,
+    App, Bounds, BoxShadow, ClickEvent, Div, DispatchPhase, ElementId, HighlightStyle,
+    Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement, StyleRefinement,
+    Styled, StyledText, TextRun, Window,
+    canvas, div, fill, point, prelude::FluentBuilder, prelude::Refineable, px, relative, size,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
-use term_theme::{ColorRgba, UiTokens};
+use term_theme::UiTokens;
 
 /// Font size used for secondary explanatory text in compact forms.
 pub const METRO_HINT_TEXT_SIZE: f32 = 11.0;
@@ -18,98 +19,424 @@ pub const METRO_COMPACT_FORM_HEIGHT: f32 = 26.0;
 
 /// Fieldset with a real gap in the top border for the title. The line is
 /// built from separate segments so it cannot show through text in any theme.
-pub fn create_fieldset(
-    title: impl Into<SharedString>,
-    ui: &UiTokens,
-    body: impl IntoElement,
-) -> gpui::Div {
-    let title = title.into();
-    let line = to_hsla(ui.control_line);
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .flex()
-                .items_center()
-                .child(div().w(px(12.0)).h(px(1.0)).flex_shrink_0().bg(line))
-                .child(
-                    create_form_label(title.as_ref().to_uppercase(), ui)
-                        .px(px(4.0))
-                        .flex_shrink_0(),
-                )
-                .child(div().flex_1().h(px(1.0)).bg(line))
-                .child(
-                    div()
-                        .absolute()
-                        .top(relative(0.5))
-                        .bottom_0()
-                        .left_0()
-                        .w(px(1.0))
-                        .bg(line),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(relative(0.5))
-                        .bottom_0()
-                        .right_0()
-                        .w(px(1.0))
-                        .bg(line),
-                ),
-        )
-        .child(
-            create_form_section()
-                .border_l_1()
-                .border_r_1()
-                .border_b_1()
-                .border_color(line)
-                .p(px(12.0))
-                .child(body),
-        )
+/// Children form the fieldset body.
+#[derive(gpui::IntoElement)]
+pub struct Fieldset {
+    title: SharedString,
+    ui: UiTokens,
+    line: Hsla,
+    style: StyleRefinement,
+    children: Vec<gpui::AnyElement>,
+}
+
+impl Fieldset {
+    pub fn new(title: impl Into<SharedString>, ui: &UiTokens) -> Self {
+        Self {
+            title: title.into(),
+            ui: *ui,
+            line: to_hsla(ui.control_line),
+            style: StyleRefinement::default(),
+            children: Vec::new(),
+        }
+    }
+}
+
+impl Styled for Fieldset {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl ParentElement for Fieldset {
+    fn extend(&mut self, elements: impl IntoIterator<Item = gpui::AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl gpui::RenderOnce for Fieldset {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let line = self.line;
+        let mut section = FormSection::new()
+            .border_l_1()
+            .border_r_1()
+            .border_b_1()
+            .border_color(line)
+            .p(px(12.0));
+        section.extend(self.children);
+        let mut el = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .child(div().w(px(12.0)).h(px(1.0)).flex_shrink_0().bg(line))
+                    .child(
+                        FormLabel::new(self.title.as_ref().to_uppercase(), &self.ui)
+                            .px(px(4.0))
+                            .flex_shrink_0(),
+                    )
+                    .child(div().flex_1().h(px(1.0)).bg(line))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(relative(0.5))
+                            .bottom_0()
+                            .left_0()
+                            .w(px(1.0))
+                            .bg(line),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(relative(0.5))
+                            .bottom_0()
+                            .right_0()
+                            .w(px(1.0))
+                            .bg(line),
+                    ),
+            )
+            .child(section);
+        el.style().refine(&self.style);
+        el
+    }
 }
 
 /// Left-aligned form group with a small label-to-control gap.
-pub fn create_form_section() -> gpui::Div {
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(crate::METRO_SPACE_TIGHT))
-}
-/// A muted, consistently sized form field label.
-pub fn create_form_label(text: impl Into<SharedString>, ui: &UiTokens) -> gpui::Div {
-    form_text(text.into(), ui, 12.0)
-}
-/// Secondary explanatory text for a form field or group.
-pub fn create_form_hint(text: impl Into<SharedString>, ui: &UiTokens) -> gpui::Div {
-    form_text(text.into(), ui, METRO_HINT_TEXT_SIZE)
+#[derive(gpui::IntoElement)]
+pub struct FormSection {
+    style: StyleRefinement,
+    children: Vec<gpui::AnyElement>,
 }
 
-fn form_text(text: SharedString, ui: &UiTokens, size: f32) -> gpui::Div {
-    div()
-        .text_size(crate::ui_text_size(size))
-        .text_color(to_hsla(ui.muted))
-        .child(text)
+impl FormSection {
+    pub fn new() -> Self {
+        Self {
+            style: StyleRefinement::default(),
+            children: Vec::new(),
+        }
+    }
 }
-/// Compact single-line text input shell. The caller supplies editing and IME behavior.
-/// Unlike `flex_1` inside a vertical form group, the fixed height is not shrunk to text height.
-pub fn create_form_text_input(
+
+impl Default for FormSection {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Styled for FormSection {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl ParentElement for FormSection {
+    fn extend(&mut self, elements: impl IntoIterator<Item = gpui::AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl gpui::RenderOnce for FormSection {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let mut el = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(crate::METRO_SPACE_TIGHT));
+        el.style().refine(&self.style);
+        for child in self.children {
+            el = el.child(child);
+        }
+        el
+    }
+}
+
+/// A muted, consistently sized form field label.
+#[derive(gpui::IntoElement)]
+pub struct FormLabel {
+    text: SharedString,
+    ink: Hsla,
+    style: StyleRefinement,
+}
+
+impl FormLabel {
+    pub fn new(text: impl Into<SharedString>, ui: &UiTokens) -> Self {
+        Self {
+            text: text.into(),
+            ink: to_hsla(ui.muted),
+            style: StyleRefinement::default(),
+        }
+    }
+}
+
+impl Styled for FormLabel {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl gpui::RenderOnce for FormLabel {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let mut el = div()
+            .text_size(crate::ui_text_size(12.0))
+            .text_color(self.ink)
+            .child(self.text);
+        el.style().refine(&self.style);
+        el
+    }
+}
+
+/// Secondary explanatory text for a form field or group.
+#[derive(gpui::IntoElement)]
+pub struct FormHint {
+    text: SharedString,
+    ink: Hsla,
+    style: StyleRefinement,
+}
+
+impl FormHint {
+    pub fn new(text: impl Into<SharedString>, ui: &UiTokens) -> Self {
+        Self {
+            text: text.into(),
+            ink: to_hsla(ui.muted),
+            style: StyleRefinement::default(),
+        }
+    }
+}
+
+impl Styled for FormHint {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl gpui::RenderOnce for FormHint {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let mut el = div()
+            .text_size(crate::ui_text_size(METRO_HINT_TEXT_SIZE))
+            .text_color(self.ink)
+            .child(self.text);
+        el.style().refine(&self.style);
+        el
+    }
+}
+
+/// Layout frame around a single input control: an optional label, the
+/// control itself, and a hint or validation-error line, with
+/// disabled/readonly presentation applied to the control area. Controls
+/// stay leaf elements (`NumberField`, `Select`,
+/// `Switch`, …); validation decisions stay with the host — FormField
+/// only renders the resulting hint/error text and blocks pointer
+/// activation while disabled or readonly (keyboard/IME edit gating
+/// remains the host's responsibility).
+#[derive(gpui::IntoElement)]
+pub struct FormField {
+    ui: UiTokens,
+    label: Option<SharedString>,
+    hint: Option<SharedString>,
+    error: Option<SharedString>,
+    error_ink: Hsla,
+    required: bool,
+    disabled: bool,
+    readonly: bool,
+    label_width: Option<Pixels>,
+    style: StyleRefinement,
+    children: Vec<gpui::AnyElement>,
+}
+
+impl FormField {
+    pub fn new(ui: &UiTokens) -> Self {
+        Self {
+            ui: *ui,
+            label: None,
+            hint: None,
+            error: None,
+            error_ink: to_hsla(MetroDesignColors::from_ui(ui).danger_bg),
+            required: false,
+            disabled: false,
+            readonly: false,
+            label_width: None,
+            style: StyleRefinement::default(),
+            children: Vec::new(),
+        }
+    }
+
+    /// Label above the control (or left of it with `.horizontal(..)`).
+    pub fn label(mut self, text: impl Into<SharedString>) -> Self {
+        self.label = Some(text.into());
+        self
+    }
+
+    /// Secondary explanatory text under the control; hidden while an
+    /// error is present. Empty text clears the hint.
+    pub fn hint(mut self, text: impl Into<SharedString>) -> Self {
+        self.hint = nonempty_shared(text.into());
+        self
+    }
+
+    /// Validation error under the control, in danger ink; takes
+    /// precedence over the hint. Empty text clears the error.
+    pub fn error(mut self, text: impl Into<SharedString>) -> Self {
+        self.error = nonempty_shared(text.into());
+        self
+    }
+
+    /// Marks the label with a danger `*`.
+    pub fn required(mut self, required: bool) -> Self {
+        self.required = required;
+        self
+    }
+
+    /// Dims the control area and blocks pointer activation.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Blocks pointer activation without dimming; the host still owns
+    /// keyboard/IME edit gating.
+    pub fn readonly(mut self, readonly: bool) -> Self {
+        self.readonly = readonly;
+        self
+    }
+
+    /// Horizontal layout: a label column of `label_width` left of the
+    /// control and its hint/error line.
+    pub fn horizontal(mut self, label_width: Pixels) -> Self {
+        self.label_width = Some(label_width);
+        self
+    }
+}
+
+fn nonempty_shared(text: SharedString) -> Option<SharedString> {
+    if text.as_ref().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+impl Styled for FormField {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl ParentElement for FormField {
+    fn extend(&mut self, elements: impl IntoIterator<Item = gpui::AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl gpui::RenderOnce for FormField {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let label_row = self.label.as_ref().map(|text| {
+            let label = FormLabel::new(text.clone(), &self.ui);
+            if self.required {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(label)
+                    .child(
+                        div()
+                            .text_size(crate::ui_text_size(12.0))
+                            .text_color(self.error_ink)
+                            .child("*"),
+                    )
+                    .into_any_element()
+            } else {
+                label.into_any_element()
+            }
+        });
+        let below_row = if let Some(error) = &self.error {
+            Some(
+                div()
+                    .text_size(crate::ui_text_size(METRO_HINT_TEXT_SIZE))
+                    .text_color(self.error_ink)
+                    .child(error.clone())
+                    .into_any_element(),
+            )
+        } else if let Some(hint) = &self.hint {
+            Some(FormHint::new(hint.clone(), &self.ui).into_any_element())
+        } else {
+            None
+        };
+        let mut control = div().relative().w_full().flex().flex_col();
+        if self.disabled {
+            control = control.opacity(0.55);
+        }
+        for child in self.children {
+            control = control.child(child);
+        }
+        if self.disabled || self.readonly {
+            control = control.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(MouseButton::Left, crate::event::mouse::stop_mouse_down),
+            );
+        }
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(px(crate::METRO_SPACE_TIGHT))
+            .child(control);
+        if let Some(below) = below_row {
+            column = column.child(below);
+        }
+        let mut root = match self.label_width {
+            Some(width) => {
+                column = column.w_full();
+                let mut el = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .gap(px(crate::METRO_SPACE_TIGHT));
+                if let Some(label) = label_row {
+                    el = el.child(div().w(width).flex_shrink_0().child(label));
+                }
+                el.child(div().flex_1().min_w(px(0.0)).child(column))
+            }
+            None => {
+                let mut el = div().w_full().flex_shrink_0().flex().flex_col().gap(px(crate::METRO_SPACE_TIGHT));
+                if let Some(label) = label_row {
+                    el = el.child(label);
+                }
+                el.child(column)
+            }
+        };
+        root.style().refine(&self.style);
+        root
+    }
+}
+
+/// Password input shell: the compact text-field surface with a trailing
+/// visibility-eye slot fused in. Child order is the IME anchor (when
+/// `ime_anchor` is `Some`), then `content` (the caller-rendered text,
+/// already flex_1-sized), then the eye; `on_toggle` flips the caller's own
+/// visibility flag. Focus/selection mouse-down handling is chained by the
+/// caller on the returned shell, as with any other text field.
+pub fn passwd(
     id: impl Into<ElementId>,
+    eye_id: impl Into<ElementId>,
+    show: bool,
     ui: &UiTokens,
     focused: bool,
+    ime_anchor: Option<gpui::AnyElement>,
+    content: impl IntoElement,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    create_form_field(
+    let mut el = form_field_surface(
         div()
             .id(id)
             .relative()
             .min_w_0()
-            .h(px(METRO_COMPACT_FORM_HEIGHT))
             .flex_shrink_0()
             .px(px(crate::METRO_INPUT_INSET)),
         ui,
@@ -121,365 +448,240 @@ pub fn create_form_text_input(
     .cursor_text()
     .text_size(crate::ui_text_size(12.0))
     .text_color(to_hsla(ui.ink))
+    .h(px(METRO_COMPACT_FORM_HEIGHT));
+    if let Some(anchor) = ime_anchor {
+        el = el.child(anchor);
+    }
+    el.child(content).child(
+        div()
+            .id(eye_id)
+            .w(px(crate::METRO_INPUT_ICON_BOX))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_end()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, crate::event::mouse::stop_mouse_down)
+            .on_click(on_toggle)
+            .child(create_icon(
+                if show { IconName::Eye } else { IconName::EyeOff },
+                14.0,
+                to_hsla(if show { ui.ink } else { ui.muted }),
+            )),
+    )
 }
 
-/// Fixed trailing icon slot for form controls. It right-aligns its child so the
-/// icon edge matches `METRO_INPUT_INSET`; the caller supplies interaction.
-#[must_use]
-pub fn create_input_icon_slot() -> gpui::Div {
-    div()
-        .w(px(crate::METRO_INPUT_ICON_BOX))
-        .h_full()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_end()
+/// Compact, square-cornered single-choice control track. Add two or more
+/// [`SegmentedOption`] children; the caller owns the selected value.
+#[derive(gpui::IntoElement)]
+pub struct SegmentedGroup {
+    line: Hsla,
+    track: Hsla,
+    style: StyleRefinement,
+    children: Vec<gpui::AnyElement>,
 }
 
-/// Password visibility eye for form inputs: icon slot with click and
-/// mouse-down affordances; callers chain `.on_click(...)` to flip their own
-/// visibility flag.
-#[must_use]
-pub fn create_password_eye_slot(
-    id: impl Into<gpui::ElementId>,
-    show: bool,
-    ui: &UiTokens,
-) -> gpui::Stateful<gpui::Div> {
-    create_input_icon_slot()
-        .id(id)
-        .cursor_pointer()
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(create_icon(
-            if show {
-                IconName::Eye
-            } else {
-                IconName::EyeOff
-            },
-            14.0,
-            to_hsla(if show { ui.ink } else { ui.muted }),
-        ))
+impl SegmentedGroup {
+    pub fn new(ui: &UiTokens) -> Self {
+        Self {
+            line: to_hsla(ui.segmented_line),
+            track: to_hsla(ui.segmented_track),
+            style: StyleRefinement::default(),
+            children: Vec::new(),
+        }
+    }
 }
 
-/// An explicitly non-interactive select display; use create_select_trigger for live menus.
-pub fn create_form_readonly_select(value: impl Into<SharedString>, ui: &UiTokens) -> gpui::Div {
-    div()
-        .w_full()
-        .h(px(METRO_COMPACT_FORM_HEIGHT))
-        .px(px(crate::METRO_INPUT_INSET))
-        .bg(to_hsla(ui.control_bg))
-        .border_1()
-        .border_color(to_hsla(ui.control_line))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(crate::METRO_SPACE_RELATED))
-        .min_w_0()
-        .overflow_hidden()
-        .text_size(crate::ui_text_size(12.0))
-        .text_color(to_hsla(ui.muted))
-        .child(create_select_value(value))
-        .child(create_select_indicator(
-            IconName::ChevronDown,
-            13.0,
-            to_hsla(ui.muted),
-        ))
-}
-/// Square switch geometry: generous hit area around a padded 31×18 track.
-pub const SWITCH_HIT_PADDING: f32 = 6.0;
-pub const SWITCH_TRACK_WIDTH: f32 = 31.0;
-pub const SWITCH_TRACK_HEIGHT: f32 = 18.0;
-pub const SWITCH_THUMB_SIZE: f32 = 13.0;
-pub const SWITCH_TRACK_INSET: f32 = 3.0;
-
-/// Compact square-cornered on/off switch. The caller owns state and behavior.
-pub fn create_switch(
-    id: impl Into<ElementId>,
-    checked: bool,
-    ui: &UiTokens,
-) -> gpui::Stateful<gpui::Div> {
-    let track = to_hsla(if checked {
-        ui.control_focus
-    } else {
-        ui.control_line
-    });
-    let thumb = to_hsla(if checked { ui.ink } else { ui.muted });
-    div()
-        .id(id)
-        .w(px(SWITCH_TRACK_WIDTH + 2.0 * SWITCH_HIT_PADDING))
-        .h(px(SWITCH_TRACK_HEIGHT + 2.0 * SWITCH_HIT_PADDING))
-        .p(px(SWITCH_HIT_PADDING))
-        .flex_shrink_0()
-        .cursor_pointer()
-        .child(
-            div()
-                .w(px(SWITCH_TRACK_WIDTH))
-                .h(px(SWITCH_TRACK_HEIGHT))
-                .px(px(SWITCH_TRACK_INSET))
-                .flex()
-                .items_center()
-                .when(checked, |el| el.justify_end())
-                .bg(track)
-                .child(
-                    div()
-                        .w(px(SWITCH_THUMB_SIZE))
-                        .h(px(SWITCH_THUMB_SIZE))
-                        .bg(thumb),
-                ),
-        )
+impl Styled for SegmentedGroup {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
 }
 
-/// Compact, square-cornered single-choice control track. Add two or more flexible
-/// `create_segmented_option` children; the caller owns the selected value.
-pub fn create_segmented_group(ui: &UiTokens) -> gpui::Div {
-    div()
-        .w_full()
-        .h(px(crate::METRO_SEGMENTED_HEIGHT))
-        .flex_shrink_0()
-        .p(px(2.0))
-        .border_1()
-        .border_color(to_hsla(ui.segmented_line))
-        .bg(to_hsla(ui.segmented_track))
-        .flex()
-        .items_stretch()
+impl ParentElement for SegmentedGroup {
+    fn extend(&mut self, elements: impl IntoIterator<Item = gpui::AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl gpui::RenderOnce for SegmentedGroup {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+        let mut el = div()
+            .w_full()
+            .h(px(crate::METRO_SEGMENTED_HEIGHT))
+            .flex_shrink_0()
+            .p(px(2.0))
+            .border_1()
+            .border_color(self.line)
+            .bg(self.track)
+            .flex()
+            .items_stretch();
+        el.style().refine(&self.style);
+        for child in self.children {
+            el = el.child(child);
+        }
+        el
+    }
 }
 
 /// An option in a compact segmented control. Only attach an action when
-/// `enabled` is true; callers may supply any number of children or labels.
-pub fn create_segmented_option(
-    id: impl Into<ElementId>,
+/// constructed enabled; callers may supply any number of children or labels.
+#[derive(gpui::IntoElement)]
+pub struct SegmentedOption {
+    id: ElementId,
     selected: bool,
     enabled: bool,
-    ui: &UiTokens,
-) -> gpui::Stateful<gpui::Div> {
-    let hover = to_hsla(ui.hover);
-    div()
-        .id(id)
-        .flex_auto()
-        .min_w_0()
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px(px(4.0))
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_size(crate::ui_text_size(12.0))
-        .text_color(to_hsla(if selected {
-            ui.segmented_selected_ink
-        } else {
-            ui.control_text
-        }))
-        .when(selected, |el| {
-            el.bg(to_hsla(ui.segmented_selected))
-                .border_1()
-                .border_color(to_hsla(ui.segmented_selected_line))
-                .shadow(vec![BoxShadow {
-                    color: to_hsla(ui.menu_shadow.with_alpha(20)),
-                    offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(2.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                }])
-        })
-        .when(enabled, |el| {
-            el.cursor_pointer()
-                .when(!selected, |el| el.hover(move |style| style.bg(hover)))
-        })
-        .when(!enabled, |el| el.opacity(0.55))
+    ink: Hsla,
+    selected_bg: Hsla,
+    selected_line: Hsla,
+    shadow_color: Hsla,
+    hover: Hsla,
+    style: StyleRefinement,
+    children: Vec<gpui::AnyElement>,
+    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+}
+
+impl SegmentedOption {
+    pub fn new(id: impl Into<ElementId>, selected: bool, enabled: bool, ui: &UiTokens) -> Self {
+        Self {
+            id: id.into(),
+            selected,
+            enabled,
+            ink: to_hsla(if selected {
+                ui.segmented_selected_ink
+            } else {
+                ui.control_text
+            }),
+            selected_bg: to_hsla(ui.segmented_selected),
+            selected_line: to_hsla(ui.segmented_selected_line),
+            shadow_color: to_hsla(ui.menu_shadow.with_alpha(20)),
+            hover: to_hsla(ui.hover),
+            style: StyleRefinement::default(),
+            children: Vec::new(),
+            on_click: None,
+        }
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl Styled for SegmentedOption {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl ParentElement for SegmentedOption {
+    fn extend(&mut self, elements: impl IntoIterator<Item = gpui::AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl gpui::RenderOnce for SegmentedOption {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+        let hover = self.hover;
+        let selected = self.selected;
+        let enabled = self.enabled;
+        let mut el = div()
+            .id(self.id)
+            .flex_auto()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(4.0))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(crate::ui_text_size(12.0))
+            .text_color(self.ink)
+            .when(selected, |el| {
+                el.bg(self.selected_bg)
+                    .border_1()
+                    .border_color(self.selected_line)
+                    .shadow(vec![BoxShadow {
+                        color: self.shadow_color,
+                        offset: point(px(0.0), px(1.0)),
+                        blur_radius: px(2.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }])
+            })
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .when(!selected, |el| el.hover(move |style| style.bg(hover)))
+            })
+            .when(!enabled, |el| el.opacity(0.55));
+        el.style().refine(&self.style);
+        for child in self.children {
+            el = el.child(child);
+        }
+        if let Some(handler) = &self.on_click {
+            let handler = Rc::clone(handler);
+            el = el.on_click(move |ev, window, cx| handler(ev, window, cx));
+        }
+        el
+    }
 }
 
 /// A bordered, theme-aware preview area for form content.
-pub fn create_form_preview(ui: &UiTokens) -> gpui::Div {
-    div()
-        .w_full()
-        .px(px(10.0))
-        .py(px(8.0))
-        .bg(to_hsla(ui.control_bg))
-        .border_1()
-        .border_color(to_hsla(ui.control_line))
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-}
-/// Read-only slider display, with caller-provided end label.
-pub fn create_form_readonly_slider(label: impl Into<SharedString>, ui: &UiTokens) -> gpui::Div {
-    div()
-        .h(px(METRO_COMPACT_FORM_HEIGHT))
-        .flex()
-        .items_center()
-        .gap(px(15.0))
-        .child(
-            div()
-                .relative()
-                .flex_1()
-                .h(px(2.0))
-                .bg(to_hsla(ui.control_line))
-                .child(
-                    div()
-                        .absolute()
-                        .right_0()
-                        .top(px(-5.0))
-                        .w(px(10.0))
-                        .h(px(12.0))
-                        .bg(to_hsla(ui.muted)),
-                ),
-        )
-        .child(
-            div()
-                .text_size(crate::ui_text_size(12.0))
-                .text_color(to_hsla(ui.muted))
-                .child(label.into()),
-        )
-}
-/// Numeric field shells and steppers. Editing, validation and callbacks stay with the caller.
-pub fn create_number_field(
-    id: impl Into<ElementId>,
-    width: f32,
-    height: f32,
+#[derive(gpui::IntoElement)]
+pub struct FormPreview {
     bg: Hsla,
     line: Hsla,
-    focus: Hsla,
-    hover: Hsla,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .w(px(width))
-        .h(px(height))
-        .bg(bg)
-        .border_1()
-        .border_color(line)
-        .hover(move |s| s.border_color(focus).bg(hover))
-        .flex()
-        .items_stretch()
-}
-/// Flexible numeric value area inside a number field.
-pub fn create_number_value_area() -> gpui::Div {
-    div()
-        .flex_1()
-        .h_full()
-        .px(px(crate::METRO_INPUT_INSET))
-        .flex()
-        .items_center()
-        .justify_between()
-        .text_size(crate::ui_text_size(12.0))
-}
-/// Bordered vertical rail for increment and decrement controls.
-pub fn create_number_stepper(width: f32, line: Hsla, bg: Hsla) -> gpui::Div {
-    div()
-        .w(px(width))
-        .flex_shrink_0()
-        .h_full()
-        .border_l_1()
-        .border_color(line)
-        .bg(bg)
-        .flex()
-        .flex_col()
-}
-/// Palette for a Metro number stepper box, shared by workbench and dialog inputs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NumberStepperColors {
-    pub line: Hsla,
-    pub focus: Hsla,
-    pub background: Hsla,
-    pub hover_background: Hsla,
-    pub button_hover_background: Hsla,
-    pub text: Hsla,
+    style: StyleRefinement,
+    children: Vec<gpui::AnyElement>,
 }
 
-/// Resolve the stepper palette for the active theme and interaction state.
-#[must_use]
-pub fn number_stepper_colors(
-    ui: &UiTokens,
-    dark: bool,
-    focused: bool,
-    box_hovered: bool,
-) -> NumberStepperColors {
-    NumberStepperColors {
-        line: to_hsla(if dark {
-            ui.control_line
-        } else {
-            ui.sender_field_line
-        }),
-        focus: to_hsla(ui.control_focus),
-        background: to_hsla(if focused || box_hovered {
-            ui.control_hover
-        } else {
-            ui.control_bg
-        }),
-        hover_background: to_hsla(ui.control_hover),
-        button_hover_background: to_hsla(if dark {
-            ui.menu_hover
-        } else {
-            ui.stepper_hover_bg
-        }),
-        text: to_hsla(if dark { ui.control_text } else { ui.ink }),
-    }
-}
-
-/// Resolve the stepper arrow color for the active theme and interaction state.
-#[must_use]
-pub fn number_stepper_arrow_color(
-    ui: &UiTokens,
-    dark: bool,
-    at_limit: bool,
-    focused: bool,
-    box_hovered: bool,
-    button_hovered: bool,
-) -> ColorRgba {
-    if dark {
-        if at_limit {
-            ui.muted.with_alpha(89)
-        } else if button_hovered {
-            ui.ink
-        } else {
-            ui.muted
+impl FormPreview {
+    pub fn new(ui: &UiTokens) -> Self {
+        Self {
+            bg: to_hsla(ui.control_bg),
+            line: to_hsla(ui.control_line),
+            style: StyleRefinement::default(),
+            children: Vec::new(),
         }
-    } else if at_limit {
-        ui.stepper_disabled
-    } else if button_hovered {
-        ui.ink
-    } else if focused || box_hovered {
-        ui.control_focus
-    } else {
-        ui.stepper_normal
     }
 }
 
-/// Paint a numeric value with its caret at the boundary between `before` and
-/// `after`, keeping fractional glyph rounding stable.
-pub fn render_number_value(
-    before: String,
-    after: String,
-    selection: Option<(usize, usize)>,
-    caret_visible: bool,
-    text_color: Hsla,
-    caret_color: Hsla,
-    selection_color: Hsla,
-) -> gpui::Div {
-    let cursor = before.len();
-    render_form_text(
-        format!("{before}{after}"),
-        cursor,
-        selection,
-        caret_visible,
-        text_color,
-        caret_color,
-        selection_color,
-    )
-    .pr(px(FORM_CARET_WIDTH))
+impl Styled for FormPreview {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
 }
 
-/// A single flexible stepper action slot; the caller supplies icon and action.
-pub fn create_number_step(id: impl Into<ElementId>) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex_1()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_center()
+impl ParentElement for FormPreview {
+    fn extend(&mut self, elements: impl IntoIterator<Item = gpui::AnyElement>) {
+        self.children.extend(elements);
+    }
 }
 
+impl gpui::RenderOnce for FormPreview {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let mut el = div()
+            .w_full()
+            .px(px(10.0))
+            .py(px(8.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.line)
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+        el.style().refine(&self.style);
+        for child in self.children {
+            el = el.child(child);
+        }
+        el
+    }
+}
 #[cfg(test)]
 mod segmented_tests {
     use super::*;
@@ -490,26 +692,32 @@ mod segmented_tests {
         for mode in MetroThemeMode::ALL {
             let ui = term_theme::MetroTheme::for_mode(mode).ui;
             for count in [2_usize, 3, 4, 5] {
-                let mut group = create_segmented_group(&ui).children((0..count).map(|index| {
-                    create_segmented_option(("segmented-test", index), index == 1, true, &ui)
+                let group = SegmentedGroup::new(&ui).children((0..count).map(|index| {
+                    SegmentedOption::new(("segmented-test", index), index == 1, true, &ui)
                         .child("Option")
                 }));
-                assert_eq!(group.style().size.height, Some(px(28.0).into()));
-                assert!(group.style().corner_radii.top_left.is_none());
+                assert_eq!(group.children.len(), count);
+                assert_eq!(group.line, to_hsla(ui.segmented_line));
+                assert_eq!(group.track, to_hsla(ui.segmented_track));
+                assert!(group.style.corner_radii.top_left.is_none());
                 for index in 0..count {
-                    let mut option =
-                        create_segmented_option(("style-test", index), index == 1, true, &ui);
-                    assert_eq!(option.style().flex_grow, Some(1.0));
-                    assert_eq!(option.style().flex_shrink, Some(1.0));
-                    assert_eq!(option.style().flex_basis, Some(gpui::Length::Auto));
-                    assert_eq!(option.style().padding.left, Some(px(4.0).into()));
-                    assert_eq!(option.style().padding.right, Some(px(4.0).into()));
-                    assert!(option.style().corner_radii.top_left.is_none());
-                    assert_eq!(option.style().background.is_some(), index == 1);
+                    let option =
+                        SegmentedOption::new(("style-test", index), index == 1, true, &ui);
+                    assert_eq!(option.selected, index == 1);
+                    assert!(option.enabled);
+                    assert_eq!(
+                        option.ink,
+                        to_hsla(if index == 1 {
+                            ui.segmented_selected_ink
+                        } else {
+                            ui.control_text
+                        })
+                    );
+                    assert!(option.style.padding.left.is_none());
                 }
             }
-            let mut disabled = create_segmented_option("disabled", true, false, &ui);
-            assert_eq!(disabled.style().opacity, Some(0.55));
+            let disabled = SegmentedOption::new("disabled", true, false, &ui);
+            assert!(!disabled.enabled);
         }
     }
 }
@@ -519,24 +727,69 @@ pub const FORM_CARET_WIDTH: f32 = 2.0;
 /// Height of the insertion caret in application form fields.
 pub const FORM_CARET_HEIGHT: f32 = 14.0;
 
+/// Colors for the shared form-text painter ([`render_form_text`]): the base
+/// text color, caret color, selection quad color and selected-run color.
+/// Text fields and number fields resolve these through one place
+/// ([`FormTextColors::from_ui`] or an explicit struct literal) so the
+/// selected-text style is identical everywhere.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FormTextColors {
+    pub text: Hsla,
+    pub caret: Hsla,
+    pub selection: Hsla,
+    pub selection_text: Hsla,
+}
+
+impl FormTextColors {
+    /// Theme-resolved colors for the standard form text field.
+    #[must_use]
+    pub fn from_ui(ui: &UiTokens) -> Self {
+        Self {
+            text: to_hsla(ui.ink),
+            caret: to_hsla(ui.caret),
+            selection: to_hsla(ui.control_focus),
+            selection_text: to_hsla(ui.ink),
+        }
+    }
+}
+
 /// Draw caret and selection without changing the layout of the shaped text.
+/// The selected run is recolored with `colors.selection_text` on top of the
+/// `colors.selection` quad, so text fields and number fields share exactly one
+/// selected-text style; unselected glyphs keep `colors.text`. The quad's height
+/// is the shaped line's ascent + descent, centered in the canvas bounds, so it
+/// leaves the line-height padding above and below the glyphs (and never fills
+/// the field height when a container stretches this element, as in number
+/// fields).
 pub fn render_form_text(
     text: String,
     cursor: usize,
     selection: Option<(usize, usize)>,
     caret_visible: bool,
-    text_color: Hsla,
-    caret_color: Hsla,
-    selection_color: Hsla,
+    colors: FormTextColors,
 ) -> gpui::Div {
+    // Normalize and clamp the span so the quad and the colored run always
+    // cover exactly the same glyphs (byte offsets on char boundaries).
+    let clamped = selection.and_then(|(a, b)| {
+        let (mut lo, mut hi) = if a <= b { (a, b) } else { (b, a) };
+        lo = lo.min(text.len());
+        hi = hi.min(text.len());
+        while lo > 0 && !text.is_char_boundary(lo) {
+            lo -= 1;
+        }
+        while hi > 0 && !text.is_char_boundary(hi) {
+            hi -= 1;
+        }
+        (lo < hi).then_some((lo, hi))
+    });
     let paint_text = text.clone();
     div()
         .relative()
         .flex_shrink_0()
         .min_w(px(FORM_CARET_WIDTH))
         .min_h(px(FORM_CARET_HEIGHT))
-        .text_color(text_color)
-        .when(selection.is_some() || caret_visible, |el| {
+        .text_color(colors.text)
+        .when(clamped.is_some() || caret_visible, |el| {
             el.child(
                 canvas(
                     move |_, window, _| {
@@ -544,7 +797,7 @@ pub fn render_form_text(
                         let run = TextRun {
                             len: paint_text.len(),
                             font: style.font(),
-                            color: text_color,
+                            color: colors.text,
                             background_color: None,
                             underline: None,
                             strikethrough: None,
@@ -557,17 +810,20 @@ pub fn render_form_text(
                         );
                         (
                             line.x_for_index(cursor),
-                            selection.map(|(a, b)| (line.x_for_index(a), line.x_for_index(b))),
+                            clamped.map(|(a, b)| (line.x_for_index(a), line.x_for_index(b))),
+                            line.ascent + line.descent,
                         )
                     },
-                    move |bounds, (x, selected), window, _| {
+                    move |bounds, (x, selected, text_height), window, _| {
                         if let Some((a, b)) = selected {
+                            let height = text_height.min(bounds.size.height);
+                            let y = bounds.origin.y + (bounds.size.height - height) / 2.0;
                             window.paint_quad(fill(
                                 window.pixel_snap_bounds(Bounds::new(
-                                    point(bounds.origin.x + a, bounds.origin.y),
-                                    size(b - a, bounds.size.height),
+                                    point(bounds.origin.x + a, y),
+                                    size(b - a, height),
                                 )),
-                                selection_color,
+                                colors.selection,
                             ));
                         } else if caret_visible {
                             let y = bounds.origin.y
@@ -577,7 +833,7 @@ pub fn render_form_text(
                                     point(bounds.origin.x + x, y),
                                     size(px(FORM_CARET_WIDTH), px(FORM_CARET_HEIGHT)),
                                 )),
-                                caret_color,
+                                colors.caret,
                             ));
                         }
                     },
@@ -588,122 +844,228 @@ pub fn render_form_text(
                 .size_full(),
             )
         })
-        .child(text)
-}
-
-/// Square checkbox and optional label; the caller owns and updates its checked state.
-pub fn create_checkbox(
-    id: impl Into<ElementId>,
-    checked: bool,
-    label: &'static str,
-    ui: &UiTokens,
-) -> gpui::Stateful<gpui::Div> {
-    let focus_col = ui.control_focus;
-    let hover_bg = ui.control_hover;
-    div()
-        .id(id)
-        .px(px(3.0))
-        .h(px(22.0))
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .hover(move |s| s.bg(to_hsla(hover_bg)))
-        .cursor_pointer()
-        .child(
-            div()
-                .w(px(14.0))
-                .h(px(14.0))
-                .bg(if checked {
-                    to_hsla(ui.active)
-                } else {
-                    to_hsla(ui.control_bg)
-                })
-                .border_1()
-                .border_color(if checked {
-                    to_hsla(ui.checkbox_checked_line)
-                } else {
-                    to_hsla(ui.sender_field_line)
-                })
-                .hover(move |s| s.border_color(to_hsla(focus_col)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(checked, |el| {
-                    el.child(create_icon(
-                        IconName::Check,
-                        12.0,
-                        to_hsla(ui.checkbox_mark),
-                    ))
-                }),
-        )
-        .when(!label.is_empty(), |el| {
-            el.child(
-                div()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .text_size(crate::ui_text_size(12.0))
-                    .text_color(to_hsla(if checked {
-                        ui.ink
-                    } else {
-                        ui.sender_controls_ink
-                    }))
-                    .child(label),
-            )
+        .child(match clamped {
+            Some((a, b)) => StyledText::new(text.clone())
+                .with_highlights([(
+                    a..b,
+                    HighlightStyle {
+                        color: Some(colors.selection_text),
+                        ..Default::default()
+                    },
+                )])
+                .into_any_element(),
+            None => text.into_any_element(),
         })
 }
 
-/// Square single-choice indicator and optional label; the caller owns selection.
-pub fn create_radio(
-    id: impl Into<ElementId>,
+/// Colors used by `TextField`'s editable-text painter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditableTextColors {
+    pub text: Hsla,
+    pub caret: Hsla,
+    pub selection: Hsla,
+    pub selection_text: Hsla,
+    pub placeholder: Hsla,
+}
+
+impl EditableTextColors {
+    /// Theme-resolved colors for the standard editable text field.
+    #[must_use]
+    pub fn from_ui(ui: &UiTokens) -> Self {
+        Self {
+            text: to_hsla(ui.ink),
+            caret: to_hsla(ui.caret),
+            selection: to_hsla(ui.control_focus),
+            selection_text: to_hsla(ui.ink),
+            placeholder: to_hsla(ui.placeholder),
+        }
+    }
+
+    /// The painter colors shared with number fields (placeholder excluded).
+    #[must_use]
+    pub fn form_colors(&self) -> FormTextColors {
+        FormTextColors {
+            text: self.text,
+            caret: self.caret,
+            selection: self.selection,
+            selection_text: self.selection_text,
+        }
+    }
+}
+
+/// Painter content for `TextField`: while focused and showing the live
+/// text, draw the selection/caret via the shared form text painter;
+/// otherwise render the supplied display value (placeholder/translated text).
+pub(crate) fn editable_text_content(
+    text: &str,
+    display: &str,
+    focused: bool,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    caret_visible: bool,
+    colors: EditableTextColors,
+) -> Div {
+    if !focused || text != display {
+        let result = div().child(display.to_string());
+        return if text.is_empty() && !display.is_empty() {
+            result.text_color(colors.placeholder)
+        } else {
+            result
+        };
+    }
+    render_form_text(
+        text.to_string(),
+        cursor,
+        selection,
+        caret_visible,
+        colors.form_colors(),
+    )
+}
+
+#[cfg(test)]
+mod editable_text_tests {
+    use super::*;
+    use term_theme::{MetroTheme, MetroThemeMode};
+
+    fn colors() -> EditableTextColors {
+        let ui = MetroTheme::for_mode(MetroThemeMode::Dark).ui;
+        EditableTextColors::from_ui(&ui)
+    }
+
+    #[test]
+    fn editable_text_uses_placeholder_color_when_empty_and_unfocused() {
+        let colors = colors();
+        let mut view = editable_text_content("", "Filter sessions", false, 0, None, false, colors);
+        assert_eq!(view.style().text.color, Some(colors.placeholder));
+    }
+
+    #[test]
+    fn editable_text_renders_live_value_when_focused() {
+        let colors = colors();
+        let mut view = editable_text_content("abc", "abc", true, 3, Some((0, 3)), true, colors);
+        assert_eq!(view.style().text.color, Some(colors.text));
+    }
+}
+
+/// Square single-choice indicator and optional label; the caller owns
+/// selection and attaches the action with `.on_click(...)`.
+#[derive(gpui::IntoElement)]
+pub struct Radio {
+    id: ElementId,
     selected: bool,
     label: &'static str,
-    ui: &UiTokens,
-) -> gpui::Stateful<gpui::Div> {
-    let colors = crate::MetroDesignColors::from_ui(ui);
-    let focus = colors.border_focus;
-    let hover = colors.control_hover;
-    div()
-        .id(id)
-        .px(px(3.0))
-        .h(px(22.0))
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .hover(move |s| s.bg(to_hsla(hover)))
-        .cursor_pointer()
-        .child(
-            div()
-                .size(px(14.0))
-                .bg(to_hsla(ui.control_bg))
-                .border_1()
-                .border_color(to_hsla(if selected {
-                    ui.control_focus
-                } else {
-                    ui.control_line
-                }))
-                .hover(move |s| s.border_color(to_hsla(focus)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(selected, |el| {
-                    el.child(div().size(px(6.0)).bg(to_hsla(ui.radio_dot)))
-                }),
-        )
-        .when(!label.is_empty(), |el| {
-            el.child(
+    box_bg: Hsla,
+    box_line: Hsla,
+    focus: Hsla,
+    hover: Hsla,
+    dot: Hsla,
+    label_ink: Hsla,
+    style: StyleRefinement,
+    children: Vec<gpui::AnyElement>,
+    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    tip: Option<(SharedString, UiTokens)>,
+}
+
+impl Radio {
+    pub fn new(id: impl Into<ElementId>, selected: bool, label: &'static str, ui: &UiTokens) -> Self {
+        let colors = crate::MetroDesignColors::from_ui(ui);
+        Self {
+            id: id.into(),
+            selected,
+            label,
+            box_bg: to_hsla(ui.control_bg),
+            box_line: to_hsla(if selected {
+                ui.control_focus
+            } else {
+                ui.control_line
+            }),
+            focus: to_hsla(colors.border_focus),
+            hover: to_hsla(colors.control_hover),
+            dot: to_hsla(ui.radio_dot),
+            label_ink: to_hsla(if selected { ui.ink } else { ui.sender_controls_ink }),
+            style: StyleRefinement::default(),
+            children: Vec::new(),
+            on_click: None,
+            tip: None,
+        }
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn tooltip(mut self, tip: impl Into<SharedString>, ui: &UiTokens) -> Self {
+        self.tip = Some((tip.into(), *ui));
+        self
+    }
+}
+
+impl ParentElement for Radio {
+    fn extend(&mut self, elements: impl IntoIterator<Item = gpui::AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl Styled for Radio {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl gpui::RenderOnce for Radio {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+        let focus = self.focus;
+        let hover = self.hover;
+        let selected = self.selected;
+        let dot = self.dot;
+        let mut el = div()
+            .id(self.id)
+            .px(px(3.0))
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .hover(move |s| s.bg(hover))
+            .cursor_pointer()
+            .child(
                 div()
-                    .h_full()
-                    .line_height(px(22.0))
-                    .text_size(crate::ui_text_size(12.0))
-                    .text_color(to_hsla(if selected {
-                        ui.ink
-                    } else {
-                        ui.sender_controls_ink
-                    }))
-                    .child(label),
+                    .size(px(14.0))
+                    .bg(self.box_bg)
+                    .border_1()
+                    .border_color(self.box_line)
+                    .hover(move |s| s.border_color(focus))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(selected, |el| el.child(div().size(px(6.0)).bg(dot))),
             )
-        })
+            .when(!self.label.is_empty(), |el| {
+                el.child(
+                    div()
+                        .h_full()
+                        .line_height(px(22.0))
+                        .text_size(crate::ui_text_size(12.0))
+                        .text_color(self.label_ink)
+                        .child(self.label),
+                )
+            });
+        el.style().refine(&self.style);
+        for child in self.children {
+            el = el.child(child);
+        }
+        if let Some(handler) = &self.on_click {
+            let handler = Rc::clone(handler);
+            el = el.on_click(move |ev, window, cx| handler(ev, window, cx));
+        }
+        match self.tip {
+            Some((tip, ui)) => with_tooltip(el, tip, &ui).into_any_element(),
+            None => el.into_any_element(),
+        }
+    }
 }
 
 type TextHitProbe = Option<(Bounds<Pixels>, gpui::ShapedLine, Pixels)>;
@@ -716,6 +1078,111 @@ pub struct TextViewport(Rc<RefCell<TextViewportData>>);
 struct TextViewportData {
     offset: Pixels,
     probe: TextHitProbe,
+    /// A press started on this hitbox and has not ended yet; keeps the
+    /// window-wide drag handlers (see `register_text_drag_handlers`) live.
+    dragging: bool,
+    /// Pointer x whose edge-scroll was already applied, so a repeated
+    /// delivery of the same move cannot scroll twice for one position.
+    drag_scroll_x: Option<Pixels>,
+}
+
+/// Per-field undo/redo history for value controls (switches, selects,
+/// sliders, checkboxes, radios, segmented options): a clone-shared pair
+/// of stacks (`past` for undo, `future` for redo), owned by the host per
+/// field — the same resident-state pattern as [`TextViewport`]. Host
+/// change handlers call [`record`](ValueHistory::record) with the value
+/// about to be replaced (which clears the redo stack); the host's
+/// Ctrl+Z route pops via [`undo`](ValueHistory::undo), pushes the
+/// just-replaced current value via [`push_future`](ValueHistory::push_future),
+/// and writes the restored value back through its own setter.
+/// Ctrl+Shift+Z mirrors this via [`redo`](ValueHistory::redo) /
+/// [`push_past`](ValueHistory::push_past).
+struct ValueHistoryData<T> {
+    past: Vec<T>,
+    future: Vec<T>,
+}
+
+impl<T> Default for ValueHistoryData<T> {
+    fn default() -> Self {
+        Self {
+            past: Vec::new(),
+            future: Vec::new(),
+        }
+    }
+}
+
+/// Maximum remembered steps per direction; older ones drop off the front.
+const VALUE_HISTORY_CAP: usize = 100;
+
+fn value_history_push<T>(stack: &mut Vec<T>, value: T) {
+    stack.push(value);
+    if stack.len() > VALUE_HISTORY_CAP {
+        stack.remove(0);
+    }
+}
+
+/// Clone-shared undo/redo stacks; see the type-level documentation.
+#[derive(Clone)]
+pub struct ValueHistory<T>(Rc<std::cell::RefCell<ValueHistoryData<T>>>);
+
+impl<T> Default for ValueHistory<T> {
+    fn default() -> Self {
+        Self(Rc::new(std::cell::RefCell::new(
+            ValueHistoryData::default(),
+        )))
+    }
+}
+
+impl<T> ValueHistory<T> {
+    /// Creates an empty history.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remembers `previous`, the value a change is about to replace.
+    /// Recording a fresh change clears the redo stack.
+    pub fn record(&self, previous: T) {
+        let mut data = self.0.borrow_mut();
+        value_history_push(&mut data.past, previous);
+        data.future.clear();
+    }
+
+    /// Pops the most recent previous value, if any.
+    pub fn undo(&self) -> Option<T> {
+        self.0.borrow_mut().past.pop()
+    }
+
+    /// Pops the most recently undone value, if any.
+    pub fn redo(&self) -> Option<T> {
+        self.0.borrow_mut().future.pop()
+    }
+
+    /// Remembers the value an undo just replaced, for redo.
+    pub fn push_future(&self, value: T) {
+        value_history_push(&mut self.0.borrow_mut().future, value);
+    }
+
+    /// Remembers the value a redo just replaced, for undo.
+    pub fn push_past(&self, value: T) {
+        value_history_push(&mut self.0.borrow_mut().past, value);
+    }
+
+    /// Whether an undo step is available.
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.0.borrow().past.is_empty()
+    }
+
+    /// Whether a redo step is available.
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.0.borrow().future.is_empty()
+    }
+
+    /// Drops all remembered steps (e.g. when the host reloads its draft).
+    pub fn clear(&self) {
+        *self.0.borrow_mut() = ValueHistoryData::default();
+    }
 }
 
 impl TextViewport {
@@ -750,365 +1217,345 @@ fn follow_caret(offset: Pixels, width: Pixels, text_width: Pixels, caret: Pixels
     next.max(px(0.0)).min(max_offset)
 }
 
+/// Scroll offset for a drag whose pointer sits at window-x `x`: inside the
+/// viewport nothing changes; beyond an edge the view scrolls by the overflow
+/// amount, clamped to the text extent, so the selection can follow the
+/// pointer into the off-screen text.
+fn drag_scroll_offset(
+    offset: Pixels,
+    bounds: Bounds<Pixels>,
+    text_width: Pixels,
+    x: Pixels,
+) -> Pixels {
+    let max_offset = (text_width + px(FORM_CARET_WIDTH) - bounds.size.width).max(px(0.0));
+    let offset = offset.max(px(0.0)).min(max_offset);
+    if x > bounds.right() {
+        (offset + (x - bounds.right())).min(max_offset)
+    } else if x < bounds.left() {
+        (offset - (bounds.left() - x)).max(px(0.0))
+    } else {
+        offset
+    }
+}
+
+/// Byte index under a drag pointer at window-x `x`, first edge-scrolling the
+/// viewport (and its hit-test probe) when `x` lies beyond the bounds.
+/// Returns the index plus whether the offset changed.
+fn drag_index(
+    data: &mut TextViewportData,
+    x: Pixels,
+    align_right: bool,
+) -> (Option<usize>, bool) {
+    let Some((bounds, line, _)) = data.probe.clone() else {
+        return (None, false);
+    };
+    let aligned = if align_right {
+        (bounds.size.width - line.width - px(FORM_CARET_WIDTH)).max(px(0.0))
+    } else {
+        px(0.0)
+    };
+    let beyond_edge = x > bounds.right() || x < bounds.left();
+    if !beyond_edge {
+        data.drag_scroll_x = None;
+    }
+    let next_offset = if beyond_edge && data.drag_scroll_x == Some(x) {
+        data.offset
+    } else {
+        drag_scroll_offset(data.offset, bounds, line.width, x)
+    };
+    let scrolled = next_offset != data.offset;
+    if scrolled {
+        data.offset = next_offset;
+        data.probe = Some((bounds, line.clone(), bounds.left() + aligned - next_offset));
+    }
+    if beyond_edge {
+        data.drag_scroll_x = Some(x);
+    }
+    (
+        Some(line.closest_index_for_x(x - (bounds.left() + aligned - next_offset))),
+        scrolled,
+    )
+}
+
+/// Window-wide capture handlers that keep a text drag alive after the
+/// pointer leaves the hitbox. Registered from the hitbox canvas paint while
+/// `dragging` holds (the same paint-phase pattern the terminal scrollbar
+/// drag uses): moves keep feeding `on_drag` with edge-scrolled indexes, and
+/// the release — or a lost release, seen as a move with no button pressed —
+/// ends the drag through `on_up` exactly once.
+fn register_text_drag_handlers(
+    viewport: TextViewport,
+    align_right: bool,
+    on_drag: Rc<dyn Fn(usize, &mut App)>,
+    on_up: Rc<dyn Fn(&mut App)>,
+    window: &mut Window,
+) {
+    let move_viewport = viewport.clone();
+    let move_up = on_up.clone();
+    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+        if phase != DispatchPhase::Capture {
+            return;
+        }
+        let mut data = move_viewport.0.borrow_mut();
+        if !data.dragging {
+            return;
+        }
+        if ev.pressed_button != Some(MouseButton::Left) {
+            data.dragging = false;
+            drop(data);
+            move_up(cx);
+            cx.stop_propagation();
+            return;
+        }
+        let (pos, scrolled) = drag_index(&mut data, ev.position.x, align_right);
+        drop(data);
+        if scrolled {
+            window.refresh();
+        }
+        if let Some(pos) = pos {
+            on_drag(pos, cx);
+            cx.stop_propagation();
+        }
+    });
+    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+        if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+            return;
+        }
+        let was_dragging = {
+            let mut data = viewport.0.borrow_mut();
+            let was = data.dragging;
+            data.dragging = false;
+            was
+        };
+        if was_dragging {
+            on_up(cx);
+            cx.stop_propagation();
+        }
+    });
+}
+
 /// An editable viewport that clips its content and follows the caret horizontally.
 /// Cursor and pointer indexes are UTF-8 byte offsets in `text`. A `None` cursor
 /// leaves the viewport at its previous position. State is reusable across frames.
-#[allow(clippy::too_many_arguments)]
-pub fn create_scrolling_text_hitbox(
-    id: impl Into<ElementId>,
+/// Pressing and dragging selects text through `on_drag`; the drag keeps
+/// receiving moves after the pointer leaves the hitbox, and dragging past
+/// either edge scrolls the viewport so the selection extends into the
+/// off-screen text.
+#[derive(gpui::IntoElement)]
+pub struct ScrollingTextHitbox {
+    id: ElementId,
     text: String,
     content: gpui::Div,
     align_right: bool,
     viewport: TextViewport,
     cursor: Option<usize>,
-    on_down: impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static,
-    on_drag: impl Fn(usize, &mut App) + 'static,
-    on_up: impl Fn(&mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    let down_probe = viewport.clone();
-    let move_probe = viewport.clone();
-    let paint_probe = viewport.clone();
-    let paint_text = text.clone();
-    let offset = viewport.offset();
-    let index_for = |state: &TextViewportData, x: Pixels| {
-        state
-            .probe
-            .as_ref()
-            .map(|(_, line, origin)| line.closest_index_for_x(x - *origin))
-    };
-    div()
-        .id(id)
-        .relative()
-        .flex_1()
-        .h_full()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .when(align_right, |el| el.justify_end())
-        .cursor_text()
-        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-            let pos = index_for(&down_probe.0.borrow(), ev.position.x).unwrap_or(text.len());
-            on_down(pos, ev, window, cx);
-            cx.stop_propagation();
-        })
-        .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
-            if !cx.has_active_drag() && ev.pressed_button == Some(MouseButton::Left) {
-                if let Some(pos) = index_for(&move_probe.0.borrow(), ev.position.x) {
-                    on_drag(pos, cx);
-                    cx.stop_propagation();
-                }
-            }
-        })
-        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-            if !cx.has_active_drag() {
-                on_up(cx);
-                cx.stop_propagation();
-            }
-        })
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .relative()
-                .left(-offset)
-                .flex_shrink_0()
-                .child(content),
-        )
-        .child(
-            canvas(
-                move |bounds, window, _| {
-                    let style = window.text_style();
-                    let run = TextRun {
-                        len: paint_text.len(),
-                        font: style.font(),
-                        color: style.color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let line = window.text_system().shape_line(
-                        SharedString::from(paint_text.clone()),
-                        style.font_size.to_pixels(window.rem_size()),
-                        &[run],
-                        None,
-                    );
-                    (bounds, line)
-                },
-                move |_, (bounds, line), window, cx| {
-                    let mut data = paint_probe.0.borrow_mut();
-                    let aligned = if align_right {
-                        (bounds.size.width - line.width - px(FORM_CARET_WIDTH)).max(px(0.0))
-                    } else {
-                        px(0.0)
-                    };
-                    // The current child is positioned with the offset from render; use that
-                    // exact offset for hit-testing until the next refreshed frame.
-                    data.probe = Some((bounds, line.clone(), bounds.left() + aligned - offset));
-                    let next = if let Some(index) = cursor {
-                        follow_caret(
-                            data.offset,
-                            bounds.size.width,
-                            line.width,
-                            line.x_for_index(index.min(line.len)),
-                        )
-                    } else {
-                        data.offset.min(
-                            (line.width + px(FORM_CARET_WIDTH) - bounds.size.width).max(px(0.0)),
-                        )
-                    };
-                    if (next - data.offset).abs() > px(0.1) {
-                        data.offset = next;
-                        let handle = window.window_handle();
-                        cx.defer(move |app| {
-                            let _ = handle.update(app, |_, window, _| window.refresh());
-                        });
-                    }
-                },
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        )
+    style: StyleRefinement,
+    on_down: Rc<dyn Fn(usize, &MouseDownEvent, &mut Window, &mut App)>,
+    on_drag: Rc<dyn Fn(usize, &mut App)>,
+    on_up: Rc<dyn Fn(&mut App)>,
 }
 
-/// Shared geometry and appearance for select controls and their detached menus.
-pub const METRO_SELECT_GAP: f32 = 6.0;
-/// Height of one compact select option.
-pub const METRO_SELECT_ROW_HEIGHT: f32 = 26.0;
-/// Vertical inset surrounding a detached select menu.
-pub const METRO_SELECT_MENU_PADDING: f32 = 4.0;
+impl ScrollingTextHitbox {
+    pub fn new(
+        id: impl Into<ElementId>,
+        text: String,
+        content: gpui::Div,
+        align_right: bool,
+        viewport: TextViewport,
+        cursor: Option<usize>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            text,
+            content,
+            align_right,
+            viewport,
+            cursor,
+            style: StyleRefinement::default(),
+            on_down: Rc::new(|_, _, _, _| {}),
+            on_drag: Rc::new(|_, _| {}),
+            on_up: Rc::new(|_| {}),
+        }
+    }
 
-/// Position a menu to the same width as its trigger, with a visible gap; flip
-/// above only if there is insufficient room below. Coordinates share an origin.
-#[must_use]
-pub fn create_select_popup_rect(
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    menu_height: f32,
-    viewport_height: f32,
-) -> (f32, f32, f32, bool) {
-    let below = viewport_height - (y + height);
-    if below < menu_height + METRO_SELECT_GAP && y > below {
-        (
-            x,
-            width.max(1.0),
-            (y - menu_height - METRO_SELECT_GAP).max(4.0),
-            false,
-        )
-    } else {
-        (x, width.max(1.0), y + height + METRO_SELECT_GAP, true)
+    pub fn on_down(
+        mut self,
+        handler: impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_down = Rc::new(handler);
+        self
+    }
+
+    pub fn on_drag(
+        mut self,
+        handler: impl Fn(usize, &mut App) + 'static,
+    ) -> Self {
+        self.on_drag = Rc::new(handler);
+        self
+    }
+
+    pub fn on_up(mut self, handler: impl Fn(&mut App) + 'static) -> Self {
+        self.on_up = Rc::new(handler);
+        self
     }
 }
 
-/// Fit a scrolling popup on the roomier side of its trigger without covering it.
-/// Returns (x, width, top, actual height, opens below) in viewport coordinates.
-#[must_use]
-pub fn create_select_popup_rect_fit(
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    desired_height: f32,
-    viewport_height: f32,
-) -> (f32, f32, f32, f32, bool) {
-    let above = (y - METRO_SELECT_GAP - 4.0).max(0.0);
-    let below = (viewport_height - y - height - METRO_SELECT_GAP - 4.0).max(0.0);
-    let opens_below = below >= desired_height || (above < desired_height && below >= above);
-    let actual = desired_height
-        .min(if opens_below { below } else { above })
-        .max(1.0);
-    let top = if opens_below {
-        y + height + METRO_SELECT_GAP
-    } else {
-        y - METRO_SELECT_GAP - actual
-    };
-    (x, width.max(1.0), top, actual, opens_below)
+impl Styled for ScrollingTextHitbox {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
 }
 
-#[must_use]
-/// Compute the height of a select popup including its border and insets.
-pub fn create_select_menu_height(option_count: usize) -> f32 {
-    option_count as f32 * METRO_SELECT_ROW_HEIGHT + 2.0 * METRO_SELECT_MENU_PADDING + 2.0
-}
-
-/// Match independently rounded option, padding and frame lengths at display scale.
-#[must_use]
-pub fn create_select_menu_height_at_scale(option_count: usize, scale: f32) -> f32 {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    let device = |length: f32| (length * scale - 0.5).ceil();
-    (option_count as f32 * device(METRO_SELECT_ROW_HEIGHT)
-        + 2.0 * (device(METRO_SELECT_MENU_PADDING) + device(1.0).max(1.0)))
-        / scale
-}
-
-/// Natural menu height unless the caller explicitly supplies a height limit.
-/// Viewport fitting is separate; when content exceeds the actual viewport, show a scrollbar.
-#[must_use]
-pub fn create_select_requested_height(option_count: usize, height_limit: Option<f32>) -> f32 {
-    let natural = create_select_menu_height(option_count);
-    height_limit.map_or(natural, |limit| natural.min(limit.max(1.0)))
-}
-
-/// Clip a select label to its inner content area, leaving padding and any trailing icon clear.
-pub fn create_select_value(value: impl Into<SharedString>) -> gpui::Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .child(value.into())
-}
-
-/// A select's trailing icon keeps its size while the adjacent value truncates.
-pub fn create_select_indicator(name: IconName, size_px: f32, color: Hsla) -> gpui::Svg {
-    create_icon(name, size_px, color).flex_shrink_0()
-}
-
-/// Themed select trigger shell with explicit open and hover feedback.
-pub fn create_select_trigger(
-    id: impl Into<ElementId>,
-    ui: &UiTokens,
-    open: bool,
-) -> gpui::Stateful<gpui::Div> {
-    create_select_trigger_configured(
-        id,
-        ui,
-        SelectTriggerConfig {
-            open,
-            ..Default::default()
-        },
-    )
-}
-
-/// Presentation configuration for a reusable select. Editable controls supply their own
-/// text hitbox and IME handler; the indicator remains a separately clickable menu trigger.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SelectTriggerConfig {
-    pub open: bool,
-    pub editable: bool,
-    pub focused: bool,
-}
-
-pub fn create_select_trigger_configured(
-    id: impl Into<ElementId>,
-    ui: &UiTokens,
-    config: SelectTriggerConfig,
-) -> gpui::Stateful<gpui::Div> {
-    let colors = crate::MetroDesignColors::from_ui(ui);
-    let focus = colors.border_focus;
-    let hover = colors.control_hover;
-    let open = config.open;
-    div()
-        .id(id)
-        .h(px(METRO_COMPACT_FORM_HEIGHT))
-        .flex_shrink_0()
-        .min_w_0()
-        .overflow_hidden()
-        .px(px(crate::METRO_INPUT_INSET))
-        .bg(to_hsla(if open { hover } else { colors.surface_control }))
-        .border_1()
-        .border_color(to_hsla(if open || config.focused {
-            focus
-        } else {
-            colors.border_control
-        }))
-        .hover(move |s| s.border_color(to_hsla(focus)).bg(to_hsla(hover)))
-        .when(!config.editable, |el| el.cursor_pointer())
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(crate::METRO_SPACE_RELATED))
-}
-
-/// Bordered and shadowed select popup; the caller supplies position and options.
-pub fn create_select_menu(id: impl Into<ElementId>, ui: &UiTokens) -> gpui::Stateful<gpui::Div> {
-    let colors = crate::MetroDesignColors::from_ui(ui);
-    let primary = colors.overlay_shadow;
-    let contact = primary.with_alpha((primary.a / 2).max(16));
-    div()
-        .id(id)
-        .occlude()
-        .bg(to_hsla(colors.surface_overlay))
-        .border_1()
-        .border_color(to_hsla(colors.border_overlay))
-        .shadow(vec![
-            BoxShadow {
-                color: to_hsla(primary),
-                offset: point(px(0.0), px(6.0)),
-                blur_radius: px(18.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-            BoxShadow {
-                color: to_hsla(contact),
-                offset: point(px(0.0), px(2.0)),
-                blur_radius: px(6.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-        ])
-        .py(px(METRO_SELECT_MENU_PADDING))
-        .flex()
-        .flex_col()
-}
-
-/// Positioned select popup surface used by in-window dropdowns. The caller
-/// supplies scroll handling, rows and any animation.
-pub fn create_positioned_select_menu(
-    id: impl Into<ElementId>,
-    ui: &UiTokens,
-    left: f32,
-    top: f32,
-    width: f32,
-    height: f32,
-) -> gpui::Stateful<gpui::Div> {
-    create_select_menu(id, ui)
-        .absolute()
-        .top(px(top))
-        .left(px(left))
-        .w(px(width))
-        .h(px(height))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-}
-
-/// Compact select row with selected and hover feedback; caller attaches action.
-pub fn create_select_option(
-    id: impl Into<ElementId>,
-    ui: &UiTokens,
-    selected: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let hover = ui.menu_hover;
-    div()
-        .id(id)
-        .h(px(METRO_SELECT_ROW_HEIGHT))
-        .min_w_0()
-        .flex_shrink_0()
-        .overflow_hidden()
-        .px(px(10.0))
-        .bg(if selected {
-            to_hsla(ui.active)
-        } else {
-            gpui::transparent_black()
-        })
-        .hover(move |s| s.bg(to_hsla(hover)))
-        .text_color(to_hsla(ui.ink))
-        .text_size(crate::ui_text_size(12.0))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(crate::METRO_SPACE_RELATED))
+impl gpui::RenderOnce for ScrollingTextHitbox {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            text,
+            content,
+            align_right,
+            viewport,
+            cursor,
+            style,
+            on_down,
+            on_drag,
+            on_up,
+        } = self;
+        let down_probe = viewport.clone();
+        let move_probe = viewport.clone();
+        let up_probe = viewport.clone();
+        let paint_probe = viewport.clone();
+        let paint_viewport = viewport.clone();
+        let paint_text = text.clone();
+        let paint_drag = on_drag.clone();
+        let paint_up = on_up.clone();
+        let offset = viewport.offset();
+        let index_for = |state: &TextViewportData, x: Pixels| {
+            state
+                .probe
+                .as_ref()
+                .map(|(_, line, origin)| line.closest_index_for_x(x - *origin))
+        };
+        let mut el = div()
+            .id(id)
+            .relative()
+            .flex_1()
+            .h_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .when(align_right, |el| el.justify_end())
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                let pos = index_for(&down_probe.0.borrow(), ev.position.x).unwrap_or(text.len());
+                {
+                    let mut data = down_probe.0.borrow_mut();
+                    data.dragging = true;
+                    data.drag_scroll_x = None;
+                }
+                on_down(pos, ev, window, cx);
+                cx.stop_propagation();
+            })
+            .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
+                if !cx.has_active_drag() && ev.pressed_button == Some(MouseButton::Left) {
+                    let (pos, scrolled) =
+                        drag_index(&mut move_probe.0.borrow_mut(), ev.position.x, align_right);
+                    if scrolled {
+                        window.refresh();
+                    }
+                    if let Some(pos) = pos {
+                        on_drag(pos, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                if !cx.has_active_drag() {
+                    up_probe.0.borrow_mut().dragging = false;
+                    on_up(cx);
+                    cx.stop_propagation();
+                }
+            })
+            .on_click(crate::event::mouse::stop_click)
+            .child(
+                div()
+                    .relative()
+                    .left(-offset)
+                    .flex_shrink_0()
+                    .child(content),
+            )
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        let style = window.text_style();
+                        let run = TextRun {
+                            len: paint_text.len(),
+                            font: style.font(),
+                            color: style.color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line = window.text_system().shape_line(
+                            SharedString::from(paint_text.clone()),
+                            style.font_size.to_pixels(window.rem_size()),
+                            &[run],
+                            None,
+                        );
+                        (bounds, line)
+                    },
+                    move |_, (bounds, line), window, cx| {
+                        let mut data = paint_probe.0.borrow_mut();
+                        let aligned = if align_right {
+                            (bounds.size.width - line.width - px(FORM_CARET_WIDTH)).max(px(0.0))
+                        } else {
+                            px(0.0)
+                        };
+                        // The current child is positioned with the offset from render; use that
+                        // exact offset for hit-testing until the next refreshed frame.
+                        data.probe = Some((bounds, line.clone(), bounds.left() + aligned - offset));
+                        let next = if let Some(index) = cursor {
+                            follow_caret(
+                                data.offset,
+                                bounds.size.width,
+                                line.width,
+                                line.x_for_index(index.min(line.len)),
+                            )
+                        } else {
+                            data.offset.min(
+                                (line.width + px(FORM_CARET_WIDTH) - bounds.size.width).max(px(0.0)),
+                            )
+                        };
+                        if (next - data.offset).abs() > px(0.1) {
+                            data.offset = next;
+                            let handle = window.window_handle();
+                            cx.defer(move |app| {
+                                let _ = handle.update(app, |_, window, _| window.refresh());
+                            });
+                        }
+                        if data.dragging {
+                            register_text_drag_handlers(
+                                paint_viewport.clone(),
+                                align_right,
+                                paint_drag.clone(),
+                                paint_up.clone(),
+                                window,
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        el.style().refine(&style);
+        el
+    }
 }
 
 /// Shared appearance for standard single-line form controls.
-pub fn create_form_field<E: StatefulInteractiveElement + Styled>(
+pub fn form_field_surface<E: StatefulInteractiveElement + Styled>(
     el: E,
     ui: &UiTokens,
     focused: bool,
@@ -1132,25 +1579,6 @@ pub fn create_form_field<E: StatefulInteractiveElement + Styled>(
 mod select_tests {
     use super::*;
     #[test]
-    fn compact_text_and_select_shells_have_the_same_fixed_height() {
-        use term_theme::{MetroTheme, MetroThemeMode};
-        for theme in MetroThemeMode::ALL {
-            let ui = MetroTheme::for_mode(theme).ui;
-            let mut field = create_form_text_input("field", &ui, false);
-            let mut select = create_select_trigger("select", &ui, false);
-            assert_eq!(
-                field.style().size.height,
-                Some(px(METRO_COMPACT_FORM_HEIGHT).into())
-            );
-            assert_eq!(
-                select.style().size.height,
-                Some(px(METRO_COMPACT_FORM_HEIGHT).into())
-            );
-            assert_eq!(field.style().flex_shrink, Some(0.0));
-        }
-    }
-
-    #[test]
     fn viewport_keeps_caret_visible_and_clamps_after_shrinking() {
         assert_eq!(
             follow_caret(px(0.0), px(100.0), px(300.0), px(300.0)),
@@ -1171,121 +1599,42 @@ mod select_tests {
     }
 
     #[test]
-    fn select_height_is_natural_without_an_explicit_limit() {
+    fn drag_scroll_offset_follows_pointer_beyond_edges_and_clamps() {
+        let bounds = Bounds::new(point(px(10.0), px(0.0)), size(px(100.0), px(20.0)));
+        // Inside the viewport the offset is unchanged.
         assert_eq!(
-            create_select_menu_height_at_scale(3, 1.0),
-            create_select_menu_height(3)
+            drag_scroll_offset(px(50.0), bounds, px(300.0), px(60.0)),
+            px(50.0)
+        );
+        // 30px past the right edge (110) scrolls by the overflow.
+        assert_eq!(
+            drag_scroll_offset(px(50.0), bounds, px(300.0), px(140.0)),
+            px(80.0)
+        );
+        // Far past the right edge clamps to text width + caret - viewport.
+        assert_eq!(
+            drag_scroll_offset(px(50.0), bounds, px(300.0), px(500.0)),
+            px(202.0)
+        );
+        // 30px past the left edge (10) scrolls back by the overflow.
+        assert_eq!(
+            drag_scroll_offset(px(50.0), bounds, px(300.0), px(-20.0)),
+            px(20.0)
         );
         assert_eq!(
-            create_select_menu_height_at_scale(3, 1.1),
-            (3.0 * 29.0 + 2.0 * 5.0) / 1.1
+            drag_scroll_offset(px(50.0), bounds, px(300.0), px(-500.0)),
+            px(0.0)
         );
+        // Text that fits never scrolls.
         assert_eq!(
-            create_select_requested_height(20, None),
-            create_select_menu_height(20)
-        );
-        assert_eq!(create_select_requested_height(20, Some(320.0)), 320.0);
-        assert_eq!(
-            create_select_requested_height(2, Some(320.0)),
-            create_select_menu_height(2)
-        );
-    }
-
-    #[test]
-    fn tall_popup_is_clipped_on_roomier_side_without_overlapping_trigger() {
-        let (_, _, y, height, below) =
-            create_select_popup_rect_fit(10.0, 250.0, 100.0, 26.0, 320.0, 450.0);
-        assert!(!below);
-        assert!(height < 320.0);
-        assert!(y >= 4.0);
-        assert_eq!(y + height + METRO_SELECT_GAP, 250.0);
-        let (_, _, y, height, below) =
-            create_select_popup_rect_fit(10.0, 50.0, 100.0, 26.0, 320.0, 450.0);
-        assert!(below);
-        assert_eq!((y, height), (82.0, 320.0));
-    }
-
-    #[test]
-    fn popup_uses_shared_gap_alignment_and_flips() {
-        let h = create_select_menu_height(6);
-        assert_eq!(
-            create_select_popup_rect(20.0, 40.0, 120.0, 26.0, h, 400.0),
-            (20.0, 120.0, 72.0, true)
-        );
-        assert_eq!(
-            create_select_popup_rect(20.0, 330.0, 120.0, 26.0, h, 400.0),
-            (20.0, 120.0, 330.0 - h - METRO_SELECT_GAP, false)
+            drag_scroll_offset(px(0.0), bounds, px(40.0), px(500.0)),
+            px(0.0)
         );
     }
 
     #[test]
     fn settings_fieldset_returns_a_div() {
         let ui = term_theme::MetroTheme::for_mode(term_theme::MetroThemeMode::Dark).ui;
-        let _: gpui::Div = create_fieldset("Category", &ui, gpui::div());
-    }
-}
-
-#[cfg(test)]
-mod number_stepper_tests {
-    use super::*;
-    use term_theme::{MetroTheme, MetroThemeMode};
-
-    #[test]
-    fn stepper_palette_and_arrow_colors_follow_theme_tokens() {
-        for mode in MetroThemeMode::ALL {
-            let ui = MetroTheme::for_mode(mode).ui;
-            let colors = number_stepper_colors(&ui, false, false, false);
-            assert_eq!(colors.line, to_hsla(ui.sender_field_line));
-            assert_eq!(colors.focus, to_hsla(ui.control_focus));
-            assert_eq!(colors.background, to_hsla(ui.control_bg));
-            assert_eq!(colors.hover_background, to_hsla(ui.control_hover));
-            assert_eq!(colors.button_hover_background, to_hsla(ui.stepper_hover_bg));
-            assert_eq!(colors.text, to_hsla(ui.ink));
-
-            let dark = number_stepper_colors(&ui, true, true, false);
-            assert_eq!(dark.line, to_hsla(ui.control_line));
-            assert_eq!(dark.background, to_hsla(ui.control_hover));
-            assert_eq!(dark.button_hover_background, to_hsla(ui.menu_hover));
-            assert_eq!(dark.text, to_hsla(ui.control_text));
-        }
-    }
-
-    #[test]
-    fn stepper_arrows_distinguish_disabled_normal_focus_and_hover() {
-        let ui = MetroTheme::for_mode(MetroThemeMode::Dark).ui;
-        let disabled = number_stepper_arrow_color(&ui, false, true, true, true, true);
-        let normal = number_stepper_arrow_color(&ui, false, false, false, false, false);
-        let focused = number_stepper_arrow_color(&ui, false, false, true, false, false);
-        let box_hov = number_stepper_arrow_color(&ui, false, false, false, true, false);
-        let btn_hov = number_stepper_arrow_color(&ui, false, false, true, true, true);
-        assert_eq!(disabled, ui.stepper_disabled);
-        assert_eq!(normal, ui.stepper_normal);
-        assert_eq!(focused, ui.control_focus);
-        assert_eq!(box_hov, ui.control_focus);
-        assert_eq!(btn_hov, ui.ink);
-
-        assert_eq!(
-            number_stepper_arrow_color(&ui, true, true, false, false, false),
-            ui.muted.with_alpha(89)
-        );
-        assert_eq!(
-            number_stepper_arrow_color(&ui, true, false, false, false, true),
-            ui.ink
-        );
-        assert_eq!(
-            number_stepper_arrow_color(&ui, true, false, false, false, false),
-            ui.muted
-        );
-    }
-
-    #[test]
-    fn positioned_select_menu_keeps_square_absolute_geometry() {
-        let ui = MetroTheme::for_mode(MetroThemeMode::Dark).ui;
-        let mut menu = create_positioned_select_menu("select-test", &ui, 10.0, 20.0, 148.0, 88.0);
-        let style = menu.style();
-        assert_eq!(style.position, Some(gpui::Position::Absolute));
-        assert_eq!(style.size.width, Some(px(148.0).into()));
-        assert_eq!(style.size.height, Some(px(88.0).into()));
-        assert!(style.corner_radii.top_left.is_none());
+        let _: Fieldset = Fieldset::new("Category", &ui).child(gpui::div());
     }
 }

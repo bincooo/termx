@@ -152,17 +152,17 @@ impl Render for Workbench {
                 {
                     cx.stop_propagation();
                 } else if matches!(this.dialog_state.window_dialog, Some(WindowDialog::Exit)) {
-                    match ev.keystroke.key.as_str() {
-                        "escape" => this.cancel_window_dialog(window, cx),
-                        "enter" | "return" => this.submit_window_dialog(window, cx),
+                    match () {
+                        _ if term_ui::event::is_escape_key(&ev.keystroke) => this.cancel_window_dialog(window, cx),
+                        _ if term_ui::event::is_enter_key(&ev.keystroke) => this.submit_window_dialog(window, cx),
                         _ => {}
                     }
                     cx.stop_propagation();
                 } else if this.ssh_password_prompt.is_some() && this.lock_state.lock_view.is_none()
                 {
-                    match ev.keystroke.key.as_str() {
-                        "escape" => this.respond_ssh_password(false, window, cx),
-                        "enter" | "return" => this.respond_ssh_password(true, window, cx),
+                    match () {
+                        _ if term_ui::event::is_escape_key(&ev.keystroke) => this.respond_ssh_password(false, window, cx),
+                        _ if term_ui::event::is_enter_key(&ev.keystroke) => this.respond_ssh_password(true, window, cx),
                         _ => {
                             this.active_input = ActiveTextInput::SshPassword;
                             this.edit_field_key(&ev.keystroke, cx);
@@ -170,12 +170,12 @@ impl Render for Workbench {
                     }
                     cx.stop_propagation();
                 } else if this.ssh_prompt.is_some() && this.lock_state.lock_view.is_none() {
-                    if ev.keystroke.key == "escape" {
+                    if term_ui::event::is_escape_key(&ev.keystroke) {
                         this.respond_ssh_prompt(false, window, cx);
                     }
                     cx.stop_propagation();
                 } else if this.active_popover == Some(FloatingPopover::MonitorProcessContext)
-                    && ev.keystroke.key == "delete"
+                    && term_ui::event::is_delete_key(&ev.keystroke)
                     && !ev.keystroke.modifiers.control
                     && !ev.keystroke.modifiers.alt
                     && !ev.keystroke.modifiers.platform
@@ -348,7 +348,7 @@ impl Workbench {
             window.defer(cx, move |window, cx| {
                 panel.update(cx, |panel, pcx| {
                     panel.apply_filer_action_with_window(
-                        term_files::FilerAction::OpenSearch,
+                        term_filer::FilerAction::OpenSearch,
                         window,
                         pcx,
                     );

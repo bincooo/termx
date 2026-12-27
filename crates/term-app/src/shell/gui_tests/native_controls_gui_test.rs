@@ -21,17 +21,17 @@ impl Render for ControlsProbe {
             .flex_col()
             .gap(px(8.0))
             // Equal labels must not collide as stateful element IDs.
-            .child(create_form_label("Repeated", &ui))
-            .child(create_form_label("Repeated", &ui))
+            .child(FormLabel::new("Repeated", &ui))
+            .child(FormLabel::new("Repeated", &ui))
             .child(
-                create_dialog_primary_button("native-primary", &ui)
+                Button::primary("native-primary", &ui)
                     .child("Apply")
                     .on_click(move |_, _, _| {
                         first.fetch_add(1, Ordering::SeqCst);
                     }),
             )
             .child(
-                create_dialog_secondary_button("native-secondary", &ui)
+                Button::secondary("native-secondary", &ui)
                     .child("Cancel")
                     .on_click(move |_, _, _| {
                         second.fetch_add(1, Ordering::SeqCst);

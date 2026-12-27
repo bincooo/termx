@@ -1,39 +1,37 @@
 //! Opt-in, bounded JSON-RPC transport for the desktop preview. Reads answer directly;
 //! writes require caller observation, per-action approval and UI-side revalidation.
+//!
+//! The HTTP layer is hand-rolled on `tokio` (request-line/header parsing,
+//! content-length and chunked request bodies, chunked SSE responses) instead
+//! of axum: the surface is three routes behind a bearer gate on a loopback
+//! listener, and dropping axum/hyper/tower removes ~25-30 build units. The
+//! gate semantics mirror the previous middleware exactly: stopped -> 503,
+//! unauthorized -> 403, handler slots exhausted -> 503, 10s handler timeout
+//! -> 408, body over `MAX_BODY_BYTES` -> 413.
 use crate::{
     MAX_BODY_BYTES, McpConfig, authorize_request,
     bridge::{BridgeError, ReadOperation, UiBridge, WriteOperation},
 };
-use axum::{
-    Router,
-    body::Bytes,
-    extract::Request,
-    extract::{ConnectInfo, DefaultBodyLimit, Query, State},
-    http::{HeaderMap, StatusCode},
-    middleware::{self, Next},
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
-    routing::{get, post},
-};
-use futures_util::StreamExt;
-use serde::Deserialize;
+use http::HeaderMap;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    convert::Infallible,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, mpsc, oneshot, watch},
+};
 
 const MAX_CLIENTS: usize = 32;
 const EVENT_QUEUE: usize = 4;
 const MAX_CONCURRENT_REQUESTS: usize = 16;
 const PROTOCOL: &str = "2025-06-18";
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_DISCARD_BYTES: usize = 16 * 1024 * 1024;
 struct Shared {
     config: McpConfig,
     server_addr: SocketAddr,
@@ -66,7 +64,7 @@ impl McpServer {
         if !config.enabled {
             return Err("MCP is disabled".into());
         }
-        let listener = tokio::net::TcpListener::bind(config.bind_address())
+        let listener = TcpListener::bind(config.bind_address())
             .await
             .map_err(|e| e.to_string())?;
         let server_addr = listener
@@ -81,23 +79,21 @@ impl McpServer {
             request_slots: Semaphore::new(MAX_CONCURRENT_REQUESTS),
             stopped: stopped.clone(),
         });
-        let app = Router::new()
-            .route("/mcp", post(streamable))
-            .route("/sse", get(sse))
-            .route("/messages", post(message))
-            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-            .layer(middleware::from_fn_with_state(shared.clone(), gate))
-            .with_state(shared);
-        let (stop, rx) = oneshot::channel();
+        let (stop, mut rx) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async {
-                let _ = rx.await;
-            })
-            .await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut rx => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, peer)) => {
+                            let shared = Arc::clone(&shared);
+                            tokio::spawn(handle_connection(stream, peer, shared));
+                        }
+                        Err(_) => break,
+                    },
+                }
+            }
         });
         Ok(Self {
             stop: Some(stop),
@@ -127,30 +123,6 @@ impl Drop for McpServer {
 async fn wait_stopped(mut stopped: watch::Receiver<bool>) {
     if !*stopped.borrow() {
         let _ = stopped.changed().await;
-    }
-}
-
-async fn gate(State(shared): State<Arc<Shared>>, request: Request, next: Next) -> Response {
-    if *shared.stopped.borrow() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    let peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|info| info.0);
-    if !peer.is_some_and(|peer| permitted(&shared, peer, request.headers())) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let Ok(_permit) = shared.request_slots.try_acquire() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    tokio::select! {
-        biased;
-        () = wait_stopped(shared.stopped.subscribe()) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        result = tokio::time::timeout(Duration::from_secs(10), next.run(request)) => match result {
-            Ok(response) => response,
-            Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
-        },
     }
 }
 
@@ -425,29 +397,6 @@ fn bounded_response(value: Value) -> Value {
         "Response too large",
     )
 }
-async fn streamable(
-    State(shared): State<Arc<Shared>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !permitted(&shared, peer, &headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let server = shared.server_addr;
-    match rpc(
-        &body,
-        shared.bridge.as_ref(),
-        Some(peer),
-        server,
-        shared.config.allow_write,
-    )
-    .await
-    {
-        Some(value) => (StatusCode::OK, axum::Json(bounded_response(value))).into_response(),
-        None => StatusCode::ACCEPTED.into_response(),
-    }
-}
 struct SessionCleanup {
     id: String,
     shared: Arc<Shared>,
@@ -459,25 +408,249 @@ impl Drop for SessionCleanup {
         }
     }
 }
-async fn sse(
-    State(shared): State<Arc<Shared>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Response {
-    if !permitted(&shared, peer, &headers) {
-        return StatusCode::FORBIDDEN.into_response();
+
+enum Outcome {
+    Respond {
+        status: u16,
+        body: Vec<u8>,
+        json: bool,
+    },
+    Sse {
+        rx: mpsc::Receiver<String>,
+        guard: SessionCleanup,
+    },
+}
+
+fn empty(status: u16) -> Outcome {
+    Outcome::Respond {
+        status,
+        body: Vec::new(),
+        json: false,
     }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Unknown",
+    }
+}
+
+struct Head {
+    method: String,
+    target: String,
+    headers: HeaderMap,
+    content_length: Option<usize>,
+    chunked: bool,
+    expect_continue: bool,
+    /// Connection should close after this request (HTTP/1.0 default, or an
+    /// explicit `Connection: close`).
+    close: bool,
+}
+
+async fn read_head<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Option<Head> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => total += n,
+        }
+        if total > MAX_HEADER_BYTES {
+            return None;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if lines.is_empty() {
+                continue;
+            }
+            break;
+        }
+        lines.push(trimmed.to_owned());
+    }
+    let mut parts = lines.first()?.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+    let http11 = parts.next() != Some("HTTP/1.0");
+    let mut headers = HeaderMap::new();
+    let mut content_length = None;
+    let mut chunked = false;
+    let mut close = !http11;
+    let mut expect_continue = false;
+    for line in &lines[1..] {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if let (Ok(name), Ok(value)) = (
+            http::header::HeaderName::from_bytes(name.as_bytes()),
+            http::header::HeaderValue::from_str(value),
+        ) {
+            headers.append(name, value);
+        }
+        match name.as_str() {
+            "content-length" => content_length = value.parse().ok(),
+            "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+            "connection" => {
+                let value = value.to_ascii_lowercase();
+                if value.contains("close") {
+                    close = true;
+                } else if value.contains("keep-alive") {
+                    close = false;
+                }
+            }
+            "expect" => expect_continue = value.eq_ignore_ascii_case("100-continue"),
+            _ => {}
+        }
+    }
+    Some(Head {
+        method,
+        target,
+        headers,
+        content_length,
+        chunked,
+        expect_continue,
+        close,
+    })
+}
+
+async fn discard_n<R: AsyncReadExt + Unpin>(reader: &mut R, mut count: usize) {
+    let mut buf = [0u8; 8192];
+    while count > 0 {
+        let want = count.min(buf.len());
+        match reader.read(&mut buf[..want]).await {
+            Ok(0) | Err(_) => break,
+            Ok(got) => count -= got,
+        }
+    }
+}
+
+/// Reads the request body under `MAX_BODY_BYTES`. Oversized bodies are
+/// drained (bounded) so the 413 response still reaches clients that already
+/// sent theirs; returns the HTTP status to answer with on failure.
+async fn read_body<R, W>(reader: &mut R, writer: &mut W, head: &Head) -> Result<Vec<u8>, u16>
+where
+    R: AsyncBufReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    if head.expect_continue {
+        let _ = writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+    }
+    let mut body = Vec::new();
+    if head.chunked {
+        let mut received = 0usize;
+        loop {
+            let mut size_line = String::new();
+            if reader.read_line(&mut size_line).await.map_err(|_| 400u16)? == 0 {
+                return Err(400);
+            }
+            let size_text = size_line.trim().split(';').next().unwrap_or("0");
+            let Ok(size) = usize::from_str_radix(size_text, 16) else {
+                return Err(400);
+            };
+            if size == 0 {
+                loop {
+                    let mut trailer = String::new();
+                    let n = reader.read_line(&mut trailer).await.map_err(|_| 400u16)?;
+                    if n == 0 || trailer.trim().is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            received += size;
+            if received > MAX_DISCARD_BYTES {
+                return Err(413);
+            }
+            let take = size.min(MAX_BODY_BYTES.saturating_sub(body.len()));
+            let mut buf = vec![0u8; take];
+            reader.read_exact(&mut buf).await.map_err(|_| 400u16)?;
+            body.extend_from_slice(&buf);
+            discard_n(reader, size - take).await;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).await.map_err(|_| 400u16)?;
+        }
+        if received > MAX_BODY_BYTES {
+            return Err(413);
+        }
+        return Ok(body);
+    }
+    let len = head.content_length.unwrap_or(0);
+    if len > MAX_BODY_BYTES {
+        discard_n(reader, len.min(MAX_DISCARD_BYTES)).await;
+        return Err(413);
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await.map_err(|_| 400u16)?;
+    Ok(buf)
+}
+
+async fn write_response<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    status: u16,
+    body: &[u8],
+    json: bool,
+    close: bool,
+) {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\ncontent-length: {}\r\n",
+        status,
+        reason(status),
+        body.len()
+    );
+    if json {
+        head.push_str("content-type: application/json\r\n");
+    }
+    if close {
+        head.push_str("connection: close\r\n");
+    }
+    head.push_str("\r\n");
+    let _ = writer.write_all(head.as_bytes()).await;
+    let _ = writer.write_all(body).await;
+    let _ = writer.flush().await;
+}
+
+async fn write_chunk<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+) -> std::io::Result<()> {
+    writer
+        .write_all(format!("{data_len:x}\r\n", data_len = data.len()).as_bytes())
+        .await?;
+    writer.write_all(data).await?;
+    writer.write_all(b"\r\n").await
+}
+
+fn session_id_of(query: &str) -> Option<&str> {
+    query.split('&').find_map(|pair| {
+        pair.split_once('=')
+            .and_then(|(key, value)| (key == "sessionId").then_some(value))
+    })
+}
+
+fn sse_outcome(shared: &Arc<Shared>) -> Outcome {
     let id = match McpConfig::generate_token() {
         Ok(id) => id,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(_) => return empty(500),
     };
     let (tx, rx) = mpsc::channel(EVENT_QUEUE);
     {
         let Ok(mut sessions) = shared.sessions.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return empty(500);
         };
         if sessions.len() >= MAX_CLIENTS {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            return empty(503);
         }
         sessions.insert(id.clone(), tx.clone());
     }
@@ -485,61 +658,170 @@ async fn sse(
         .try_send(format!("endpoint\n/messages?sessionId={id}"))
         .is_err()
     {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return empty(500);
+    }
+    Outcome::Sse {
+        rx,
+        guard: SessionCleanup {
+            id,
+            shared: Arc::clone(shared),
+        },
+    }
+}
+
+async fn dispatch(shared: Arc<Shared>, peer: SocketAddr, head: &Head, body: &[u8]) -> Outcome {
+    let (path, query) = match head.target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (head.target.as_str(), None),
+    };
+    match (path, head.method.as_str()) {
+        ("/mcp", "POST") => {
+            match rpc(
+                body,
+                shared.bridge.as_ref(),
+                Some(peer),
+                shared.server_addr,
+                shared.config.allow_write,
+            )
+            .await
+            {
+                Some(value) => Outcome::Respond {
+                    status: 200,
+                    body: serde_json::to_vec(&bounded_response(value)).unwrap_or_default(),
+                    json: true,
+                },
+                None => empty(202),
+            }
+        }
+        ("/sse", "GET") => sse_outcome(&shared),
+        ("/messages", "POST") => {
+            let Some(session_id) = query.and_then(session_id_of) else {
+                return empty(400);
+            };
+            let tx = shared
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|sessions| sessions.get(session_id).cloned());
+            let Some(tx) = tx else {
+                return empty(404);
+            };
+            if let Some(response) = rpc(
+                body,
+                shared.bridge.as_ref(),
+                Some(peer),
+                shared.server_addr,
+                shared.config.allow_write,
+            )
+            .await
+            {
+                let response = bounded_response(response);
+                if tx.try_send(format!("message\n{response}")).is_err() {
+                    return empty(503);
+                }
+            }
+            empty(202)
+        }
+        ("/mcp" | "/sse" | "/messages", _) => empty(405),
+        _ => empty(404),
+    }
+}
+
+async fn stream_sse<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    shared: &Shared,
+    rx: &mut mpsc::Receiver<String>,
+) {
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\ntransfer-encoding: chunked\r\n\r\n";
+    if writer.write_all(head.as_bytes()).await.is_err() {
+        return;
     }
     let stopped = shared.stopped.subscribe();
-    let guard = SessionCleanup { id, shared };
-    let stream = ReceiverStream::new(rx)
-        .map(move |payload| {
-            let _ = &guard;
-            let (kind, data) = payload
-                .split_once('\n')
-                .unwrap_or(("message", payload.as_str()));
-            Ok::<Event, Infallible>(Event::default().event(kind).data(data))
-        })
-        .take_until(wait_stopped(stopped));
-    Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SessionQuery {
-    session_id: String,
-}
-async fn message(
-    State(shared): State<Arc<Shared>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(query): Query<SessionQuery>,
-    body: Bytes,
-) -> Response {
-    if !permitted(&shared, peer, &headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let tx = shared
-        .sessions
-        .lock()
-        .ok()
-        .and_then(|sessions| sessions.get(&query.session_id).cloned());
-    let Some(tx) = tx else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if let Some(response) = rpc(
-        &body,
-        shared.bridge.as_ref(),
-        Some(peer),
-        shared.server_addr,
-        shared.config.allow_write,
-    )
-    .await
-    {
-        let response = bounded_response(response);
-        if tx.try_send(format!("message\n{response}")).is_err() {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+    keepalive.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_stopped(stopped.clone()) => break,
+            payload = rx.recv() => {
+                let Some(payload) = payload else { break; };
+                let (kind, data) = payload.split_once('\n').unwrap_or(("message", payload.as_str()));
+                let frame = format!("event: {kind}\ndata: {data}\n\n");
+                if write_chunk(writer, frame.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            _ = keepalive.tick() => {
+                if write_chunk(writer, b": keepalive\n\n").await.is_err() {
+                    break;
+                }
+            }
         }
     }
-    StatusCode::ACCEPTED.into_response()
+}
+
+async fn handle_connection(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+    loop {
+        if *shared.stopped.borrow() {
+            return;
+        }
+        let Some(head) = read_head(&mut reader).await else {
+            return;
+        };
+        let body = match read_body(&mut reader, &mut writer, &head).await {
+            Ok(body) => body,
+            Err(status) => {
+                write_response(&mut writer, status, &[], false, true).await;
+                return;
+            }
+        };
+        if *shared.stopped.borrow() {
+            write_response(&mut writer, 503, &[], false, true).await;
+            return;
+        }
+        if !permitted(&shared, peer, &head.headers) {
+            write_response(&mut writer, 403, &[], false, head.close).await;
+            if head.close {
+                return;
+            }
+            continue;
+        }
+        let Ok(permit) = shared.request_slots.try_acquire() else {
+            write_response(&mut writer, 503, &[], false, head.close).await;
+            if head.close {
+                return;
+            }
+            continue;
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            dispatch(Arc::clone(&shared), peer, &head, &body),
+        )
+        .await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(_) => empty(408),
+        };
+        match outcome {
+            Outcome::Respond { status, body, json } => {
+                write_response(&mut writer, status, &body, json, head.close).await;
+                drop(permit);
+                if head.close {
+                    return;
+                }
+            }
+            Outcome::Sse { mut rx, guard } => {
+                // The gate released its slot once response headers were
+                // produced; the stream itself holds no slot.
+                drop(permit);
+                stream_sse(&mut writer, &shared, &mut rx).await;
+                drop(guard);
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

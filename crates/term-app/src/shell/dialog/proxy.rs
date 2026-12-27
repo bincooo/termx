@@ -182,7 +182,7 @@ impl MetroDialogWindow {
                     (_, ProxyKind::Global) => wb.proxy_state.global_proxy == spec,
                     _ => false,
                 } && if is_global_dialog {
-                    tested_global_target == wb.proxy_state.global_proxy_test_target
+                    wb.proxy_state.global_proxy_test_target == tested_global_target
                 } else if wb.proxy_state.draft_proxy_kind == ProxyKind::JumpHost {
                     target_host == wb.draft_state.draft_session_host.trim()
                         && target_port == wb.draft_state.draft_session_port
@@ -222,94 +222,63 @@ impl MetroDialogWindow {
         let field_focused = wb.field_focused(focus, ActiveTextInput::ProxyTestPassword);
         // One visibility flag serves both the session form and the global proxy dialog.
         let show = self.proxy_password_visible;
-        let mask = masked_text(&wb.proxy_state.proxy_test_password);
-        let (anchor, cursor) = wb.edit_selection(
-            ActiveTextInput::ProxyTestPassword,
-            &wb.proxy_state.proxy_test_password,
-        );
-        let raw_selection = term_ui::selection_range(anchor, cursor);
-        let masked_selection = raw_selection.map(|(lo, hi)| {
-            (
-                masked_offset(&wb.proxy_state.proxy_test_password, lo),
-                masked_offset(&wb.proxy_state.proxy_test_password, hi),
-            )
-        });
-        let caret_visible =
-            wb.caret_paintable(focus, ActiveTextInput::ProxyTestPassword, raw_selection);
-        let masked_cursor = masked_offset(&wb.proxy_state.proxy_test_password, cursor);
-        create_form_text_input("ns-proxy-test-password", ui, field_focused)
-            .when(field_focused, |el| {
-                el.child(ime::anchor(cx.entity(), self.focus_handle.clone()))
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, window, dcx| {
-                    window.focus(&this.focus_handle, dcx);
-                    this.workbench.update(dcx, |wb, wcx| {
-                        wb.commit_number_edit(wcx);
-                        wb.active_input = ActiveTextInput::ProxyTestPassword;
-                        wb.edit_field = ActiveTextInput::None;
-                        wb.init_edit_selection(&*wcx);
-                        if ev.click_count >= 2 {
-                            wb.edit_anchor = 0;
-                            wb.edit_cursor = wb.proxy_state.proxy_test_password.len();
-                        }
-                        wb.reset_caret();
-                        wcx.notify();
-                    });
-                    dcx.stop_propagation();
-                }),
-            )
-            .child({
+        passwd(
+            "ns-proxy-test-password",
+            "ns-proxy-password-eye",
+            show,
+            ui,
+            field_focused,
+            field_focused.then(|| ime::anchor(cx.entity(), self.focus_handle.clone()).into_any_element()),
+            {
                 if show {
-                    let text = wb.proxy_state.proxy_test_password.to_string();
-                    wb.interactive_edit_value(
+                    wb.text_field(
+                        focus,
                         ActiveTextInput::ProxyTestPassword,
-                        text.clone(),
+                        (*wb.proxy_state.proxy_test_password).clone(),
+                        (*wb.proxy_state.proxy_test_password).clone(),
                         0,
-                        wb.edit_value_view(focus, ActiveTextInput::ProxyTestPassword, &text, &text),
                         self.workbench.clone(),
                         self.focus_handle.clone(),
                     )
                 } else {
-                    let content = if mask.is_empty() && !field_focused && !show {
-                        div()
-                            .text_color(to_hsla(ui.placeholder))
-                            .child(i18n("Temporary test password"))
-                    } else {
-                        render_form_text(
-                            mask,
-                            masked_cursor,
-                            term_ui::visible_selection(
-                                field_focused,
-                                focus.window_active,
-                                masked_selection,
-                            ),
-                            caret_visible,
-                            to_hsla(ui.ink),
-                            to_hsla(ui.caret),
-                            to_hsla(ui.control_focus),
-                        )
-                    };
-                    wb.interactive_masked_value(
+                    wb.masked_text_field(
+                        focus,
                         ActiveTextInput::ProxyTestPassword,
                         &wb.proxy_state.proxy_test_password,
-                        content,
+                        i18n("Temporary test password"),
                         self.workbench.clone(),
                         self.focus_handle.clone(),
                     )
                 }
                 .flex_1()
                 .min_w_0()
-            })
-            .child(
-                create_password_eye_slot("ns-proxy-password-eye", show, ui).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.proxy_password_visible = !this.proxy_password_visible;
-                        cx.notify();
-                        cx.stop_propagation();
-                    },
-                )),
+            },
+            cx.listener(|this, _, _, cx| {
+                this.proxy_password_visible = !this.proxy_password_visible;
+                cx.notify();
+                cx.stop_propagation();
+            }),
+        )
+        .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, dcx| {
+                    window.focus(&this.focus_handle, dcx);
+                    this.workbench.update(dcx, |wb, wcx| {
+                        wb.commit_number_edit(wcx);
+                        wb.active_input = ActiveTextInput::ProxyTestPassword;
+                        wb.reset_field_selection(ActiveTextInput::ProxyTestPassword, &*wcx);
+                        if ev.click_count >= 2 {
+                            wb.set_field_selection(
+                                ActiveTextInput::ProxyTestPassword,
+                                0,
+                                wb.proxy_state.proxy_test_password.len(),
+                            );
+                        }
+                        wb.reset_caret();
+                        wcx.notify();
+                    });
+                    dcx.stop_propagation();
+                }),
             )
     }
 
@@ -336,68 +305,72 @@ impl MetroDialogWindow {
         let cancel_probe = self.preferences_cancel_bounds.clone();
         #[cfg(test)]
         let save_probe = self.preferences_save_bounds.clone();
-        let section = || create_form_section().min_w_0();
-        let label = |text: &'static str| create_form_label(i18n(text).to_uppercase(), &ui);
-        create_dialog_body()
-            .child(create_dialog_content().child(create_dialog_scroll_content("global-proxy-scroll")
+        Dialog::new(&ui)
+            .scroll("global-proxy-scroll")
                 .track_scroll(&self.scroll_handle)
                 .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| this.dismiss_dialog_select_popups(cx)))
-                .child(create_segmented_group(&ui).children([
+                .child(SegmentedGroup::new(&ui).children([
                     (ProxyKind::None, "No proxy"), (ProxyKind::Socks5, "SOCKS5"), (ProxyKind::HttpConnect, "HTTP CONNECT"),
-                ].into_iter().enumerate().map(|(i, (choice, label))| create_segmented_option(("global-proxy-kind", i), kind == choice, true, &ui)
+                ].into_iter().enumerate().map(|(i, (choice, label))| SegmentedOption::new(("global-proxy-kind", i), kind == choice, true, &ui)
                     .on_click(cx.listener(move |this, _, _, dcx| this.workbench.update(dcx, |wb, wcx| {
                         wb.commit_number_edit(wcx);
-                        if wb.proxy_state.draft_proxy_kind != choice { wb.proxy_state.draft_proxy_port = if choice == ProxyKind::HttpConnect { 8080 } else { 1080 }; }
+                        if wb.proxy_state.draft_proxy_kind != choice { let old = wb.proxy_state.draft_proxy_kind; wb.record_value_change(ValueField::GlobalProxyKindSeg, ValueUndo::ProxyKind(old)); wb.proxy_state.draft_proxy_port = if choice == ProxyKind::HttpConnect { 8080 } else { 1080 }; }
                         wb.proxy_state.draft_proxy_kind = choice;
                         wb.active_input = ActiveTextInput::None;
-                        wb.edit_field = ActiveTextInput::None;
                         wb.status_message.clear(); wcx.notify();
                     }))).child(i18n(label).to_uppercase()))))
-                .when(kind == ProxyKind::None, |el| el.child(create_form_hint(
+                .when(kind == ProxyKind::None, |el| el.child(FormHint::new(
                     i18n("No global proxy is configured. Sessions set to use the global proxy cannot connect until one is configured."), &ui)))
                 .when(kind != ProxyKind::None, |el| el
                 .child(div().w_full().flex().gap(px(12.0)).items_start()
-                    .child(section().flex_1().child(label("Proxy host"))
-                        .child(self.session_text_field_with_placeholder(focus, "global-proxy-host", ActiveTextInput::NewSessionProxyHost, host, "127.0.0.1", &ui, cx))
-                        .when(invalid, |el| el.child(create_form_hint(i18n("Proxy host cannot be empty"), &ui))))
-                    .child(section().w(px(120.0)).child(label("Port"))
-                        .child(self.render_dialog_number_input(focus, "ns-proxy-port", 120.0, METRO_COMPACT_FORM_HEIGHT,
+                    .child(div().flex_1().min_w(px(0.0))
+                        .child(FormField::new(&ui).label(i18n("Proxy host").to_uppercase())
+                            .when(invalid, |el| el.error(i18n("Proxy host cannot be empty")))
+                            .child(self.session_text_field_with_placeholder(focus, "global-proxy-host", ActiveTextInput::NewSessionProxyHost, host, "127.0.0.1", &ui, cx))))
+                    .child(div().w(px(120.0)).flex_shrink_0()
+                        .child(FormField::new(&ui).label(i18n("Port").to_uppercase())
+                            .child(self.render_dialog_number_input(focus, "ns-proxy-port", 120.0, METRO_COMPACT_FORM_HEIGHT,
                             port.to_string(), None, port <= 1, port == u16::MAX,
                             &ui,
-                            |wb, delta, wcx| { wb.proxy_state.draft_proxy_port = (i32::from(wb.proxy_state.draft_proxy_port)+delta).clamp(1, 65535) as u16; wcx.notify(); }, cx))))
+                            |wb, delta, wcx| { wb.proxy_state.draft_proxy_port = (i32::from(wb.proxy_state.draft_proxy_port)+delta).clamp(1, 65535) as u16; wcx.notify(); }, cx)))))
                 .child(div().w_full().flex().gap(px(12.0)).items_start()
-                    .child(section().flex_1().child(label("User (optional)"))
-                        .child(self.session_text_field(focus, "global-proxy-user", ActiveTextInput::NewSessionProxyUser, username, &ui, cx)))
-                    .child(section().flex_1().child(label("Password"))
-                        .child(self.proxy_test_password_field(focus, &ui, cx))))
-                .child(create_checkbox("global-proxy-remember", remember, i18n("Remember password (stored securely)"), &ui)
+                    .child(div().flex_1().min_w(px(0.0))
+                        .child(FormField::new(&ui).label(i18n("User (optional)").to_uppercase())
+                            .child(self.session_text_field(focus, "global-proxy-user", ActiveTextInput::NewSessionProxyUser, username, &ui, cx))))
+                    .child(div().flex_1().min_w(px(0.0))
+                        .child(FormField::new(&ui).label(i18n("Password").to_uppercase())
+                            .child(self.proxy_test_password_field(focus, &ui, cx)))))
+                .child(Checkbox::new("global-proxy-remember", remember, i18n("Remember password (stored securely)"), &ui)
                     .when(saving, |el| el.opacity(0.5))
                     .on_click(cx.listener(|this, _, _, dcx| this.workbench.update(dcx, |wb, wcx| {
                         if !wb.proxy_state.global_proxy_saving {
-                            wb.proxy_state.draft_proxy_remember_password = !wb.proxy_state.draft_proxy_remember_password; wcx.notify();
+                            let old = wb.proxy_state.draft_proxy_remember_password;
+                            wb.record_value_change(ValueField::GlobalProxyRemember, ValueUndo::Bool(old));
+                            wb.proxy_state.draft_proxy_remember_password = !old; wcx.notify();
                         }
                     }))))
                 .child(div().w_full().flex().gap(px(12.0)).items_end()
-                    .child(section().flex_1().child(label("Test target"))
-                        .child(self.session_text_field(focus, "global-proxy-target", ActiveTextInput::GlobalProxyTestTarget, target, &ui, cx)))
-                    .child(create_dialog_secondary_button("global-proxy-test", &ui).w(px(120.0))
+                    .child(div().flex_1().min_w(px(0.0))
+                        .child(FormField::new(&ui).label(i18n("Test target").to_uppercase())
+                            .child(self.session_text_field(focus, "global-proxy-target", ActiveTextInput::GlobalProxyTestTarget, target, &ui, cx))))
+                    .child(Button::secondary("global-proxy-test", &ui).w(px(120.0))
                         .when(kind == ProxyKind::None || testing, |el| el.opacity(0.5))
                         .when(kind != ProxyKind::None && !testing, |el| el.on_click(cx.listener(|this, _, _, dcx| this.test_proxy(dcx))))
                         .child(i18n(if testing { "Testing..." } else { "Test" }).to_uppercase())))
-                .when(!test_message.is_empty(), |el| el.child(create_form_hint(test_message, &ui)))
-                .child(term_ui::create_form_preview(&ui).min_h(px(96.0))
-                    .child(create_form_hint(i18n("SSH, Telnet and TCP sessions set to Global use this proxy. The proxy resolves destination host names. Changes affect new sessions only. Test opens a tunnel; it does not verify the remote endpoint."), &ui))))
-                .when_some(validation_error, |el, error| el.child(create_form_hint(i18n(&error).to_owned(), &ui))))
-                .child(self.render_dialog_scrollbar(&ui, cx)))
-            .child(create_dialog_footer(&ui)
+                .when(!test_message.is_empty(), |el| el.child(FormHint::new(test_message, &ui)))
+                .child(term_ui::FormPreview::new(&ui).min_h(px(96.0))
+                    .child(FormHint::new(i18n("SSH, Telnet and TCP sessions set to Global use this proxy. The proxy resolves destination host names. Changes affect new sessions only. Test opens a tunnel; it does not verify the remote endpoint."), &ui))))
+                .when_some(validation_error, |el, error| el.child(FormHint::new(i18n(&error).to_owned(), &ui)))
+                .scrollbar(self.render_dialog_scrollbar(&ui, cx))
+            .footer(DialogFooter::new(&ui)
                 .child({
-                    let button = create_dialog_secondary_button("global-proxy-cancel", &ui).relative();
+                    let button = Button::secondary("global-proxy-cancel", &ui).relative();
                     #[cfg(test)]
                     let button = button.child(settings_button_probe(cancel_probe));
                     button.on_click(cx.listener(|this, _, window, dcx| this.close_self(window, dcx))).child(i18n("Cancel").to_uppercase())
                 })
                 .child({
-                    let button = create_dialog_primary_button("global-proxy-save", &ui).relative();
+                    let button = Button::primary("global-proxy-save", &ui).relative();
                     #[cfg(test)]
                     let button = button.child(settings_button_probe(save_probe));
                     button.on_click(cx.listener(|this, _, _, dcx| this.workbench.update(dcx, |wb, wcx| wb.save_global_proxy(wcx))))

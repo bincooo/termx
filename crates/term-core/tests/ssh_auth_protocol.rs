@@ -562,26 +562,13 @@ fn desktop_password_session_child() {
         assert!(session.is_alive());
         session.disconnect();
         wait(&mut || session.runtime_state() == SessionRuntimeState::Disconnected);
+        // A stored password is used directly on reconnect: no prompt appears.
         session.reconnect();
-        wait_prompt(&session, &mut password, deadline);
-        assert!(session.use_stored_ssh_password(password.take().unwrap()));
         wait(&mut || session.is_alive());
         session.disconnect();
         wait(&mut || session.runtime_state() == SessionRuntimeState::Disconnected);
         session.reconnect();
-        wait_prompt(&session, &mut password, deadline);
-        assert!(session.forget_stored_ssh_password(password.take().unwrap()));
-        wait_prompt(&session, &mut password, deadline);
-        assert_eq!(
-            password.as_ref().unwrap().notice,
-            Some(CredentialNotice::Deleted)
-        );
-        assert!(session.use_stored_ssh_password(password.take().unwrap()));
-        wait_prompt(&session, &mut password, deadline);
-        assert_eq!(
-            password.as_ref().unwrap().notice,
-            Some(CredentialNotice::NotFound)
-        );
+        wait(&mut || session.is_alive());
         session.shutdown();
         return;
     }
@@ -638,7 +625,7 @@ fn desktop_password_session_child() {
     session.disconnect();
     assert!(!session.answer_ssh_password(stale, Some(Zeroizing::new("must-not-send".into()))));
     wait(&mut || session.runtime_state() == SessionRuntimeState::Disconnected);
-    let dir = std::path::Path::new(&std::env::var("HOME").unwrap()).join(".metroterm/ssh");
+    let dir = std::path::Path::new(&std::env::var("HOME").unwrap()).join(".termx.d/ssh");
     for entry in std::fs::read_dir(dir).unwrap() {
         let content = std::fs::read(entry.unwrap().path()).unwrap();
         assert!(
@@ -815,8 +802,8 @@ fn desktop_mfa_child() {
         session.disconnect();
         wait(&mut || session.runtime_state() == SessionRuntimeState::Disconnected);
         session.reconnect();
-        wait_prompt(&session, &mut prompt, mfa_deadline());
-        assert!(session.use_stored_ssh_password(prompt.take().unwrap()));
+        // The stored password authenticates the first factor automatically;
+        // the first prompt is the keyboard-interactive second factor.
         wait_prompt(&session, &mut prompt, mfa_deadline());
         assert_eq!(
             prompt.as_ref().unwrap().notice,

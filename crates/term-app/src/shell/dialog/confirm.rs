@@ -83,47 +83,34 @@ impl Render for NativeCloseConfirmation {
                 return div().into_any_element();
             }
         };
-        div()
+        Dialog::native(&ui, i18n("Window"), title)
             .id("native-close-confirmation")
             .track_focus(&self.focus)
-            .size_full()
-            .flex()
-            .flex_col()
             .font_family(Workbench::ui_font_family(window))
             .text_color(to_hsla(ui.ink))
             .bg(to_hsla(ui.menu_bg))
             .border_1()
             .border_color(to_hsla(ui.window_border))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                match ev.keystroke.key.as_str() {
-                    "escape" => this.finish(false, window, cx),
-                    "enter" | "return" => this.finish(true, window, cx),
+                match () {
+                    _ if term_ui::event::is_escape_key(&ev.keystroke) => this.finish(false, window, cx),
+                    _ if term_ui::event::is_enter_key(&ev.keystroke) => this.finish(true, window, cx),
                     _ => {}
                 }
             }))
-            .child(create_dialog_titlebar(
-                &ui,
-                to_hsla(ui.ink),
-                i18n("Window"),
-                title,
-                div(),
-            ))
-            .child(
-                create_dialog_padded_content()
-                    .flex_1()
-                    .child(div().text_size(term_ui::ui_text_size(12.0)).child(message)),
-            )
-            .child(
-                create_dialog_footer(&ui)
+            .padded()
+            .child(div().text_size(term_ui::ui_text_size(12.0)).child(message))
+            .footer(
+                DialogFooter::new(&ui)
                     .child(
-                        create_dialog_secondary_button("native-confirm-cancel", &ui)
+                        Button::secondary("native-confirm-cancel", &ui)
                             .child(i18n("Cancel"))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.finish(false, window, cx)),
                             ),
                     )
                     .child(
-                        create_dialog_primary_button("native-confirm-submit", &ui)
+                        Button::primary("native-confirm-submit", &ui)
                             .child(action)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.finish(true, window, cx)),
@@ -146,7 +133,6 @@ impl Workbench {
         };
         let bounds = window.bounds();
         let wb = cx.entity();
-        let native = self.native_titlebar && cfg!(target_os = "linux");
         let generation = self.dialog_state.confirmation_generation;
         cx.defer(move |app| {
             if wb.read(app).dialog_state.window_dialog != Some(dialog)
@@ -165,11 +151,10 @@ impl Workbench {
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
-                window_decorations: Some(if native {
-                    WindowDecorations::Server
-                } else {
-                    WindowDecorations::Client
-                }),
+                // Dialog windows always hide the native titlebar and draw
+                // their own chrome; the native-titlebar preference applies
+                // to the main window only.
+                window_decorations: Some(WindowDecorations::Client),
                 kind: WindowKind::Dialog,
                 focus: true,
                 show: true,

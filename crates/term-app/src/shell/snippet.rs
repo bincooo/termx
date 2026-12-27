@@ -37,7 +37,7 @@ impl Workbench {
                         let cmd = snip.command.clone();
                         let title = snip.title.clone();
                         let cat = snip.category.clone();
-                        with_metro_tooltip(
+                        with_tooltip(
                             div()
                                 .id(("snip-card", i))
                                 .p(px(8.0))

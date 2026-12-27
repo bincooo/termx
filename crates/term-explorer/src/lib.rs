@@ -14,10 +14,9 @@ pub use view::{ExplorerDrag, context_menu_rows};
 use gpui::{App, Context, FocusHandle, Focusable, ScrollHandle, Window};
 use serde_json::Value;
 use std::cell::RefCell;
-use std::ops::Range;
 use std::rc::Rc;
 use term_core::ConnectionProfile;
-use term_panel_api::{PANEL_STATE_SETTINGS, PANEL_STATE_WORKSPACE, PanelState};
+use term_core::panel_api::{PANEL_STATE_SETTINGS, PANEL_STATE_WORKSPACE, PanelState};
 use term_theme::MetroTheme;
 
 /// Context-menu target inside the Explorer tree.
@@ -59,6 +58,14 @@ pub trait Host {
         cx: &mut App,
     );
     fn set_status(&self, cx: &mut App, message: String);
+    /// Clean persistent data owned by profiles the user just deleted
+    /// (stored passwords, host pins). Default: host keeps nothing extra.
+    fn cleanup_deleted_profiles(
+        &self,
+        _deleted: Vec<ConnectionProfile>,
+        _cx: &mut App,
+    ) {
+    }
     fn persist(&self, cx: &mut App);
     fn open_context_popup(&self, window: &mut Window, cx: &mut App);
     fn close_popovers(&self, cx: &mut App);
@@ -68,11 +75,11 @@ pub trait Host {
 /// Explorer panel state. Owned by the [`Panel`] entity.
 pub struct State {
     pub tree: ExplorerTree,
-    pub filter: String,
+    pub filter: term_ui::TextField<'static>,
     pub recent_profile_ids: Vec<String>,
     pub context_target: Option<ExplorerTarget>,
     pub context_pos: (f32, f32),
-    pub name_draft: String,
+    pub name_draft: term_ui::TextField<'static>,
     pub hovered_profile: Option<String>,
     pub selected_profile: Option<String>,
     pub selected_folder: Option<String>,
@@ -85,11 +92,11 @@ impl State {
     pub fn new() -> Self {
         Self {
             tree: ExplorerTree::default(),
-            filter: String::new(),
+            filter: term_ui::TextField::default(),
             recent_profile_ids: Vec::new(),
             context_target: None,
             context_pos: (0.0, 0.0),
-            name_draft: String::new(),
+            name_draft: term_ui::TextField::default(),
             hovered_profile: None,
             selected_profile: None,
             selected_folder: None,
@@ -107,7 +114,7 @@ impl State {
     #[must_use]
     pub fn snapshot(&self) -> PanelState {
         PanelState::from_fragments(
-            Some(serde_json::json!({ "filter": self.filter })),
+            Some(serde_json::json!({ "filter": self.filter.text() })),
             None,
             Some(serde_json::json!({
                 "explorer": self.tree,
@@ -163,11 +170,12 @@ impl State {
             .fragment(PANEL_STATE_WORKSPACE)
             .and_then(Value::as_object)
         {
-            self.filter = workspace
-                .get("filter")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+            self.filter.set_text(
+                workspace
+                    .get("filter")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            );
             self.reset_transient();
         }
     }
@@ -201,33 +209,32 @@ pub struct Panel {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) scroll_handle: ScrollHandle,
     pub(crate) active_field: ActiveField,
-    pub(crate) edit_anchor: usize,
-    pub(crate) edit_cursor: usize,
     pub(crate) edit_dragging: bool,
-    pub(crate) ime_marked: Option<Range<usize>>,
-    pub(crate) ime_field: ActiveField,
     /// Shared caret blink phase, advanced by the single global 530ms tick.
     pub(crate) caret_blink: term_ui::CaretBlink,
     pub(crate) text_viewport: RefCell<term_ui::TextViewport>,
+    /// Registrar routing this panel's native events (key dispatch).
+    pub(crate) events: term_ui::event::EventRegistrar,
 }
 
 impl Panel {
     #[must_use]
     pub fn new(host: Rc<dyn Host>, cx: &mut Context<Self>) -> Self {
-        Self {
+        let panel = Self {
             state: State::new(),
             host,
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
             active_field: ActiveField::None,
-            edit_anchor: 0,
-            edit_cursor: 0,
             edit_dragging: false,
-            ime_marked: None,
-            ime_field: ActiveField::None,
             caret_blink: term_ui::CaretBlink::new(),
             text_viewport: RefCell::new(term_ui::TextViewport::default()),
-        }
+            events: term_ui::event::EventRegistrar::new(),
+        };
+        panel.events.register_for::<Self, gpui::KeyDownEvent, _>(|panel, event, window, cx| {
+            term_ui::event::TextFieldHost::dispatch_text_key(panel, event, window, cx)
+        });
+        panel
     }
 
     #[must_use]
@@ -300,7 +307,8 @@ impl Panel {
         self.state.dialog = None;
         self.state.dialog_error.clear();
         self.active_field = ActiveField::None;
-        self.ime_marked = None;
+        self.state.filter.clear_marked();
+        self.state.name_draft.clear_marked();
         cx.notify();
     }
 
@@ -366,11 +374,11 @@ impl Panel {
     pub fn restore(&mut self, state: &PanelState) {
         self.state.restore(state);
         self.active_field = ActiveField::None;
-        self.edit_anchor = 0;
-        self.edit_cursor = 0;
+        self.state.filter.set_selection(0, 0);
+        self.state.filter.clear_marked();
+        self.state.name_draft.set_selection(0, 0);
+        self.state.name_draft.clear_marked();
         self.edit_dragging = false;
-        self.ime_marked = None;
-        self.ime_field = ActiveField::None;
         self.reset_caret();
     }
 
@@ -390,16 +398,12 @@ impl Panel {
     /// is active, so an idle panel never toggles. Called from the single
     /// 530ms tick in the application shell, never from a private timer.
     pub fn tick_caret(&mut self, cx: &mut Context<Self>) {
-        if self.active_field != ActiveField::None {
-            self.caret_blink.tick();
-            cx.notify();
-        }
+        self.caret_blink
+            .tick_notify(self.active_field != ActiveField::None, cx);
     }
 
-    /// Whether the caret of `field` should be painted: focused field, active
-    /// window, collapsed selection and a visible blink phase. Render-time
-    /// focus facts are the source of truth, so stale active-field flags can
-    /// never keep a caret on screen.
+    /// Whether the caret of `field` should be painted (see
+    /// [`term_ui::CaretBlink::paintable`]).
     #[doc(hidden)]
     #[must_use]
     pub fn caret_paintable(
@@ -408,11 +412,8 @@ impl Panel {
         focus: term_ui::CaretFocus,
         selection: Option<(usize, usize)>,
     ) -> bool {
-        focus.caret_paintable(
-            self.active_field == field,
-            selection,
-            self.caret_blink.visible(),
-        )
+        self.caret_blink
+            .paintable(focus, self.active_field == field, selection)
     }
 
     /// Drop stale input focus after the panel loses focus. Text and selection
@@ -428,9 +429,8 @@ impl Panel {
     /// Focus the filter input and place the caret at the end.
     pub fn activate_filter(&mut self, cx: &mut Context<Self>) {
         self.active_field = ActiveField::Filter;
-        self.edit_cursor = self.state.filter.len();
-        self.edit_anchor = self.edit_cursor;
-        self.ime_marked = None;
+        self.state.filter.move_to_end();
+        self.state.filter.clear_marked();
         self.reset_caret();
         cx.notify();
     }
@@ -481,7 +481,7 @@ impl Panel {
     ) {
         self.host.close_popovers(&mut *cx);
         self.host.set_status(cx, String::new());
-        self.state.name_draft = match &dialog {
+        self.state.name_draft.set_text(match &dialog {
             ExplorerDialog::NewFolder(_) => String::new(),
             ExplorerDialog::Rename(ExplorerTarget::Folder(id)) => self
                 .state
@@ -500,15 +500,14 @@ impl Panel {
                 .map(|p| p.name.clone())
                 .unwrap_or_default(),
             ExplorerDialog::Delete(_) => String::new(),
-        };
+        });
         self.active_field = if matches!(dialog, ExplorerDialog::Delete(_)) {
             ActiveField::None
         } else {
             ActiveField::DialogName
         };
-        self.edit_anchor = 0;
-        self.edit_cursor = self.state.name_draft.len();
-        self.ime_marked = None;
+        self.state.name_draft.set_selection(0, self.state.name_draft.len());
+        self.state.name_draft.clear_marked();
         self.reset_caret();
         self.state.dialog = Some(dialog);
         self.state.dialog_error.clear();
@@ -577,7 +576,24 @@ impl Panel {
                 }
             }
             ExplorerDialog::Delete(ExplorerTarget::Folder(id)) => {
+                let folder_ids = self.state.tree.descendant_folder_ids(&id);
+                let deleted: Vec<ConnectionProfile> = self
+                    .state
+                    .tree
+                    .profiles
+                    .iter()
+                    .filter(|p| {
+                        p.folder_id.as_ref().is_some_and(|f| folder_ids.contains(f))
+                    })
+                    .cloned()
+                    .collect();
+                let deleted_ids: std::collections::HashSet<&str> =
+                    deleted.iter().map(|p| p.id.as_str()).collect();
+                self.state
+                    .recent_profile_ids
+                    .retain(|pid| !deleted_ids.contains(pid.as_str()));
                 self.state.tree.delete_folder_subtree(&id);
+                self.host.cleanup_deleted_profiles(deleted, cx);
                 self.host.set_status(
                     cx,
                     "Folder and its session configurations deleted (running terminals are unaffected)"
@@ -585,7 +601,17 @@ impl Panel {
                 );
             }
             ExplorerDialog::Delete(ExplorerTarget::Profile(id)) => {
+                let deleted: Vec<ConnectionProfile> = self
+                    .state
+                    .tree
+                    .profiles
+                    .iter()
+                    .filter(|p| p.id == id)
+                    .cloned()
+                    .collect();
+                self.state.recent_profile_ids.retain(|pid| pid != &id);
                 self.state.tree.profiles.retain(|p| p.id != id);
+                self.host.cleanup_deleted_profiles(deleted, cx);
                 self.host.set_status(
                     cx,
                     "Session configuration deleted (running terminals are unaffected)".to_string(),
@@ -595,7 +621,7 @@ impl Panel {
         self.state.dialog = None;
         self.state.dialog_error.clear();
         self.active_field = ActiveField::None;
-        self.ime_marked = None;
+        self.state.name_draft.clear_marked();
         self.host.persist(&mut *cx);
         self.host.focus_terminal(window, &mut *cx);
         cx.notify();
@@ -605,7 +631,7 @@ impl Panel {
         self.state.dialog = None;
         self.state.dialog_error.clear();
         self.active_field = ActiveField::None;
-        self.ime_marked = None;
+        self.state.name_draft.clear_marked();
         self.host.focus_terminal(window, &mut *cx);
         cx.notify();
     }

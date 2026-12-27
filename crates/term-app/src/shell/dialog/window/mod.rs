@@ -9,15 +9,6 @@ use crate::shell::settings::settings_button_probe;
 
 /// Next highlight index for a select menu's arrow/home/end navigation.
 /// `last` is the highest valid index; an empty menu returns 0.
-fn select_highlight_next(highlight: usize, key: &str, last: usize) -> usize {
-    match key {
-        "up" => highlight.saturating_sub(1),
-        "down" => (highlight + 1).min(last),
-        "home" => 0,
-        _ => last,
-    }
-}
-
 struct PaletteCommand {
     title: String,
     keywords: String,
@@ -111,8 +102,10 @@ impl MetroDialogWindow {
         }
     }
 
-    // On Linux, honor the decoration mode actually granted by the window manager,
-    // not just the preference: server decorations already provide the frame.
+    // Dialog windows always request client decorations (the native-titlebar
+    // preference is main-window-only), but honor the mode actually granted by
+    // the window manager: if server decorations are imposed anyway, they
+    // already provide the frame and the embedded heading is used instead.
     pub(in crate::shell) fn uses_custom_chrome(decorations: Decorations) -> bool {
         !cfg!(target_os = "linux") || !matches!(decorations, Decorations::Server)
     }
@@ -141,7 +134,6 @@ impl MetroDialogWindow {
             render_focus: CaretFocus::default(),
             scroll_handle: ScrollHandle::new(),
             snippet_add_open: false,
-            hovered_stepper: None,
             log_folder_choosing: false,
             session_popup: None,
             session_shell_bounds: Rc::new(Cell::new(None)),
@@ -163,6 +155,7 @@ impl MetroDialogWindow {
             font_select_bounds: Rc::new(Cell::new(None)),
             ui_font_select_bounds: Rc::new(Cell::new(None)),
             font_picker_fonts: Vec::new(),
+            font_select_scroll: SelectScrollState::default(),
             scheme_error: None,
             scheme_preview: None,
             #[cfg(test)]
@@ -244,237 +237,6 @@ impl MetroDialogWindow {
         });
         window.remove_window();
     }
-
-    pub(in crate::shell) fn show_select_popup(
-        &mut self,
-        kind: DialogSelectPopup,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let folder_count = self
-            .workbench
-            .read(cx)
-            .explorer_picker_rows(cx, &self.folder_picker_folded)
-            .len();
-        if kind == DialogSelectPopup::TerminalFont {
-            self.font_picker_fonts = term_terminal::enumerate_terminal_fonts(window);
-        } else if kind == DialogSelectPopup::UiFont {
-            self.font_picker_fonts = window.text_system().all_font_names();
-            self.font_picker_fonts.sort_unstable();
-            self.font_picker_fonts.dedup();
-        }
-        if kind == DialogSelectPopup::TerminalColors {
-            self.refresh_terminal_themes(cx);
-        }
-        let count = if kind == DialogSelectPopup::TerminalColors {
-            self.terminal_theme_choices.len()
-        } else if kind == DialogSelectPopup::JumpProfile {
-            self.workbench.read(cx).ssh_explorer_profiles(cx).len()
-        } else {
-            dialog_select_popup_row_count(
-                kind,
-                folder_count,
-                available_local_shells().len(),
-                self.font_picker_fonts.len(),
-                self.workbench
-                    .read(cx)
-                    .tabs
-                    .iter()
-                    .filter(|tab| tab.profile.transport == TransportKind::Ssh)
-                    .count(),
-            )
-        };
-        let anchor = match kind {
-            DialogSelectPopup::Folder => self.session_folder_bounds.get(),
-            DialogSelectPopup::Shell => self.session_shell_bounds.get(),
-            DialogSelectPopup::Term => self.session_term_bounds.get(),
-            DialogSelectPopup::LogLevel => self.log_select_bounds.get(),
-            DialogSelectPopup::AgentSound => self.agent_sound_select_bounds.get(),
-            DialogSelectPopup::TunnelSession => self.tunnel_session_select_bounds.get(),
-            DialogSelectPopup::TerminalColors => self.terminal_colors_bounds.get(),
-            DialogSelectPopup::TerminalFont => self.font_select_bounds.get(),
-            DialogSelectPopup::UiFont => self.ui_font_select_bounds.get(),
-            DialogSelectPopup::AuthMethod => self.auth_method_select_bounds.get(),
-            DialogSelectPopup::ProxyKind => self.proxy_kind_select_bounds.get(),
-            DialogSelectPopup::JumpProfile => self.jump_profile_select_bounds.get(),
-            DialogSelectPopup::JumpAuth => self.jump_auth_select_bounds.get(),
-        };
-        let Some(anchor) = anchor else {
-            self.close_dialog_select_popups();
-            self.workbench.update(cx, |wb, wcx| {
-                wb.log_level_open = false;
-                wcx.notify();
-            });
-            return;
-        };
-        let parent_handle = window.window_handle();
-        let parent_origin = window.bounds().origin;
-        let mut width = anchor.size.width;
-        if matches!(
-            kind,
-            DialogSelectPopup::AuthMethod | DialogSelectPopup::JumpAuth
-        ) {
-            // The authentication list carries a label plus a short description
-            // on every row; follow the text instead of the narrow trigger.
-            width = width.max(Self::auth_popup_text_width(window));
-        }
-        let natural_height = create_select_menu_height_at_scale(count, window.scale_factor());
-        let desired = if matches!(
-            kind,
-            DialogSelectPopup::TerminalFont
-                | DialogSelectPopup::UiFont
-                | DialogSelectPopup::TerminalColors
-        ) {
-            natural_height.min(320.0)
-        } else {
-            natural_height
-        };
-        // Right edge of the trigger in screen coordinates; the panel shares it
-        // when the text makes it wider than the box.
-        let anchor_right_x = parent_origin.x + anchor.origin.x + anchor.size.width;
-        let mut origin = parent_origin
-            + point(
-                anchor.origin.x,
-                anchor.origin.y + anchor.size.height + px(METRO_SELECT_GAP),
-            );
-        let mut height = px(desired);
-        let mut opens_below = true;
-        let screen = window.display(cx).map(|display| display.visible_bounds());
-        if let Some(screen) = screen {
-            let (_, _, top, actual, below) = create_select_popup_rect_fit(
-                f32::from(origin.x - screen.origin.x),
-                f32::from(parent_origin.y + anchor.origin.y - screen.origin.y),
-                f32::from(width),
-                f32::from(anchor.size.height),
-                desired,
-                f32::from(screen.size.height),
-            );
-            origin.y = screen.origin.y + px(top);
-            height = px(actual);
-            opens_below = below;
-            width = width.min(screen.size.width - px(8.0));
-        }
-        // Keep the selection area attached to the trigger box: when it is wider
-        // than the box, align its right edge with the trigger's right edge
-        // instead of overhanging. Then keep it inside the screen.
-        if width > anchor.size.width {
-            origin.x = anchor_right_x - width;
-        }
-        if let Some(screen) = screen {
-            origin.x = origin.x.max(screen.origin.x);
-            if origin.x + width > screen.origin.x + screen.size.width {
-                origin.x = screen.origin.x + screen.size.width - width;
-            }
-        }
-        // Never let the dropdown extend into a system panel's reserved region.
-        let origin =
-            clamp_popup_to_work_area(window, cx, Bounds::new(origin, size(width, height))).origin;
-        let select_scroll = if kind == DialogSelectPopup::Folder {
-            SelectScrollState::new(self.folder_picker_scroll.clone())
-        } else if kind == DialogSelectPopup::TerminalColors {
-            SelectScrollState::new(self.terminal_theme_scroll.clone())
-        } else {
-            SelectScrollState::default()
-        };
-        let dialog = cx.entity();
-        cx.defer(move |app| {
-            let dlg = dialog.read(app);
-            let wb = dlg.workbench.read(app);
-            let still_open = !wb.dialog_state.native_confirmation_open
-                && wb.layout.active_modal == Some(dlg.modal)
-                && match kind {
-                    DialogSelectPopup::Folder => dlg.session_popup == Some(SessionPopup::Folder),
-                    DialogSelectPopup::Shell => dlg.session_popup == Some(SessionPopup::Shell),
-                    DialogSelectPopup::Term => dlg.session_popup == Some(SessionPopup::Term),
-                    DialogSelectPopup::LogLevel => wb.log_level_open,
-                    DialogSelectPopup::AgentSound => dlg.agent_sound_select_open,
-                    DialogSelectPopup::TunnelSession => dlg.tunnel_session_select_open,
-                    DialogSelectPopup::TerminalColors => dlg.terminal_colors_select_open,
-                    DialogSelectPopup::TerminalFont => wb.font_select_open,
-                    DialogSelectPopup::UiFont => wb.ui_font_select_open,
-                    DialogSelectPopup::AuthMethod => dlg.auth_method_select_open,
-                    DialogSelectPopup::ProxyKind => dlg.proxy_kind_select_open,
-                    DialogSelectPopup::JumpProfile => dlg.jump_profile_select_open,
-                    DialogSelectPopup::JumpAuth => dlg.jump_auth_select_open,
-                };
-            if !still_open {
-                return;
-            }
-            use gpui::popup::{PopupAnchor, PopupConstraintAdjustment, PopupGravity, PopupOptions};
-            let make_options = |kind| WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    origin,
-                    size(width, height),
-                ))),
-                titlebar: None,
-                kind,
-                focus: false,
-                show: true,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Opaque,
-                ..Default::default()
-            };
-            let anchored = WindowKind::AnchoredPopup(PopupOptions {
-                parent: parent_handle,
-                anchor_rect: anchor,
-                anchor: if opens_below {
-                    PopupAnchor::BottomLeft
-                } else {
-                    PopupAnchor::TopLeft
-                },
-                gravity: if opens_below {
-                    PopupGravity::BottomRight
-                } else {
-                    PopupGravity::TopRight
-                },
-                constraint_adjustment: PopupConstraintAdjustment::FLIP_Y
-                    | PopupConstraintAdjustment::SLIDE_Y
-                    | PopupConstraintAdjustment::SLIDE_X,
-                offset: point(
-                    px(0.0),
-                    px(if opens_below {
-                        METRO_SELECT_GAP
-                    } else {
-                        -METRO_SELECT_GAP
-                    }),
-                ),
-                grab: false,
-            });
-            let open = |app: &mut App, options| {
-                let parent = dialog.clone();
-                let select_scroll = select_scroll.clone();
-                app.open_window(options, move |_, pcx| {
-                    pcx.new(|cx| {
-                        cx.observe(&parent, |_, _, cx| cx.notify()).detach();
-                        DialogSelectPopupWindow {
-                            dialog: parent.downgrade(),
-                            last_natural_height: px(natural_height),
-                            kind,
-                            select_scroll: select_scroll.clone(),
-                        }
-                    })
-                })
-            };
-            if open(app, make_options(anchored)).is_err()
-                && open(app, make_options(WindowKind::PopUp)).is_err()
-            {
-                dialog.update(app, |dlg, cx| {
-                    dlg.close_dialog_select_popups();
-                    dlg.workbench.update(cx, |wb, wcx| {
-                        wb.log_level_open = false;
-                        wb.font_select_open = false;
-                        wb.ui_font_select_open = false;
-                        wcx.notify();
-                    });
-                    cx.notify();
-                });
-            }
-        });
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
 }
 
 impl Drop for MetroDialogWindow {
@@ -495,7 +257,7 @@ impl Render for MetroDialogWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = CaretFocus::new(&self.focus_handle, window);
         self.render_focus = focus;
-        let (ui, m, accent) = {
+        let (ui, m, _accent) = {
             let wb = self.workbench.read(cx);
             (wb.theme.ui, wb.theme.metrics, wb.active_accent())
         };
@@ -551,7 +313,7 @@ impl Render for MetroDialogWindow {
                 .render_command_palette_body(focus, cx)
                 .into_any_element(),
             ActiveModal::FocusMode => self.render_focus_settings(cx).into_any_element(),
-            ActiveModal::NewSession => self.render_new_session_body(focus, cx).into_any_element(),
+            ActiveModal::NewSession => self.render_new_session_body(focus, window, cx).into_any_element(),
             ActiveModal::Settings => self
                 .render_settings_body(focus, window, cx)
                 .into_any_element(),
@@ -568,7 +330,7 @@ impl Render for MetroDialogWindow {
             ActiveModal::About => self.render_about_dialog_body(&ui, cx).into_any_element(),
             ActiveModal::McpApproval => self.render_mcp_approval_body(&ui, cx).into_any_element(),
             ActiveModal::JumpHost => self
-                .render_jump_host_body(focus, &ui, cx)
+                .render_jump_host_body(focus, &ui, window, cx)
                 .into_any_element(),
         };
 
@@ -612,7 +374,13 @@ impl Render for MetroDialogWindow {
         } else {
             None
         };
-        let content = dialog_surface(div().id("metro-dialog-window-root"), &ui)
+        // `Dialog::titled` picks the native-drag vs embedded titlebar from the
+        // decorations actually granted: dialog windows request client
+        // decorations (native titlebar hidden; the preference only governs
+        // the main window), so the embedded heading is just a fallback for
+        // window managers that impose server decorations regardless.
+        let mut content = Dialog::titled(&ui, category, title, custom_chrome)
+            .id("metro-dialog-window-root")
             .key_context("MetroDialogWindow")
             .track_focus(&self.focus_handle)
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -764,39 +532,25 @@ impl Render for MetroDialogWindow {
                     }
                 }),
             )
-            .when(custom_chrome, |el| {
-                el.child(create_dialog_titlebar(
-                    &ui,
-                    to_hsla(accent),
-                    category,
-                    title,
-                    div(),
-                ))
-            })
-            // Server-decorated windows keep their system titlebar and close button;
-            // the in-content heading still provides the same themed dialog identity.
-            .when(!custom_chrome, |el| {
-                el.child(create_dialog_embedded_titlebar(&ui, category, title, div()))
-            })
-            .child(body)
-            .when(custom_chrome, |el| el.child(dialog_border(&ui)))
-            .when(!self.is_top_dialog(window, cx), |el| {
-                el.child(
-                    div()
-                        .id("suspended-dialog-shield")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .on_scroll(cx.listener(|this, _, _, cx| {
-                            this.workbench
-                                .update(cx, |wb, cx| wb.activate_top_dialog(cx));
-                            cx.stop_propagation();
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()),
-                )
-            });
+            .bordered(custom_chrome)
+            .child(body);
+        if !self.is_top_dialog(window, cx) {
+            content = content.child(
+                div()
+                    .id("suspended-dialog-shield")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        this.workbench
+                            .update(cx, |wb, cx| wb.activate_top_dialog(cx));
+                        cx.stop_propagation();
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()),
+            );
+        }
         // Unpadded window root so the resize handle layer's corners cover the
         // transparent shadow margin, not just the inset panel.
         Workbench::window_root_with_inset(content, left, right, top, bottom, &ui)

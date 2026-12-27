@@ -115,10 +115,9 @@ impl MetroDialogWindow {
         let primary_text = to_hsla(term_ui::MetroDesignColors::from_ui(&ui).primary_text);
         let muted = to_hsla(ui.muted);
 
-        create_dialog_body()
-            .relative()
+        Dialog::new(&ui)
             .child(
-                create_dialog_content()
+                DialogContent::new()
                     .child(
                         div()
                             .flex_1()
@@ -189,7 +188,7 @@ impl MetroDialogWindow {
                                             ),
                                     )
                                     .child(
-                                        create_dialog_primary_button("snippet-add-open", &ui)
+                                        Button::primary("snippet-add-open", &ui)
                                             .when(!has_profile, |button| button.opacity(0.5))
                                             .on_click(cx.listener(|this, _, window, dcx| {
                                                 this.open_snippet_form(window, dcx);
@@ -205,7 +204,7 @@ impl MetroDialogWindow {
                                     ),
                             )
                             .child(
-                                create_dialog_scroll_content("dlg-snippets-scroll")
+                                DialogScrollContent::new("dlg-snippets-scroll")
                                     .flex_1()
                                     .min_h_0()
                                     .track_scroll(&self.scroll_handle)
@@ -244,7 +243,7 @@ impl MetroDialogWindow {
                                         let title_for_run = title.clone();
                                         let id = snip.id.clone();
                                         let snippet_profile_id = snip.profile_id.clone();
-                                        with_metro_tooltip(
+                                        with_tooltip(
                                             div()
                                                 .id(("dlg-snip-card", i))
                                                 .p(px(10.0))
@@ -324,17 +323,7 @@ impl MetroDialogWindow {
                                                         ),
                                                 )
                                                 .child(
-                                                    create_icon_button(
-                                                        ("snippet-delete", i),
-                                                        IconName::Trash,
-                                                        13.0,
-                                                        24.0,
-                                                        24.0,
-                                                        to_hsla(ui.muted),
-                                                        to_hsla(ui.active),
-                                                        i18n("Delete snippet"),
-                                                        &ui,
-                                                    )
+                                                    Button::new(("snippet-delete", i), gpui::transparent_black(), to_hsla(ui.muted), to_hsla(ui.active), to_hsla(ui.active)).w(px(24.0)).h(px(24.0)).px(px(0.0)).active_bg(to_hsla(ui.active)).tab_stop(false).tooltip(i18n("Delete snippet"), &ui).leading_icon(IconName::Trash, 13.0, to_hsla(ui.muted))
                                                     .on_click(cx.listener(move |this, _, _, dcx| {
                                                         this.workbench.update(dcx, |wb, wcx| {
                                                             wb.snippets.retain(|entry| entry.id != id);
@@ -351,9 +340,9 @@ impl MetroDialogWindow {
                     )
                     .child(self.render_dialog_scrollbar(&ui, cx)),
             )
-            .child(
-                create_dialog_footer(&ui).child(
-                    create_dialog_secondary_button("snippets-close", &ui)
+            .footer(
+                DialogFooter::new(&ui).child(
+                    Button::secondary("snippets-close", &ui)
                         .on_click(cx.listener(|this, _, window, dcx| this.close_self(window, dcx)))
                         .child(i18n("Close")),
                 ),
@@ -383,12 +372,8 @@ impl MetroDialogWindow {
         let primary_text = to_hsla(term_ui::MetroDesignColors::from_ui(ui).primary_text);
         modal_backdrop("snippet-form-backdrop").child(
             modal_card(ui, 380.0)
-                .child(create_dialog_embedded_titlebar(
-                    ui,
-                    i18n("Snippets"),
-                    i18n("New snippet"),
-                    div(),
-                ))
+                .child(
+                    Dialog::embedded(ui, i18n("Snippets"), i18n("New snippet"))
                 .child(
                     div()
                         .w_full()
@@ -398,8 +383,8 @@ impl MetroDialogWindow {
                         .flex_col()
                         .gap(px(12.0))
                         .child(
-                            create_form_section()
-                                .child(create_form_label(i18n("Name"), ui))
+                            FormField::new(ui)
+                                .label(i18n("Name"))
                                 .child(self.session_text_field_with_placeholder(
                                     focus,
                                     "snippet-title",
@@ -411,8 +396,9 @@ impl MetroDialogWindow {
                                 )),
                         )
                         .child(
-                            create_form_section()
-                                .child(create_form_label(i18n("Command"), ui))
+                            FormField::new(ui)
+                                .label(i18n("Command"))
+                                .hint(i18n("Runs in the current terminal for this profile."))
                                 .child(self.session_text_field_with_placeholder(
                                     focus,
                                     "snippet-command",
@@ -423,22 +409,18 @@ impl MetroDialogWindow {
                                     cx,
                                 )),
                         )
-                        .child(create_form_hint(
-                            i18n("Runs in the current terminal for this profile."),
-                            ui,
-                        )),
-                )
-                .child(
-                    create_dialog_footer(ui)
+                        )
+                .footer(
+                    DialogFooter::new(ui)
                         .child(
-                            create_dialog_secondary_button("snippet-form-cancel", ui)
+                            Button::secondary("snippet-form-cancel", ui)
                                 .on_click(cx.listener(|this, _, _, dcx| {
                                     this.close_snippet_form(dcx);
                                 }))
                                 .child(i18n("Cancel")),
                         )
                         .child(
-                            create_dialog_primary_button("snippet-form-add", ui)
+                            Button::primary("snippet-form-add", ui)
                                 .when(!add_enabled, |button| button.opacity(0.5))
                                 .on_click(cx.listener(|this, _, _, dcx| {
                                     this.submit_snippet_form(dcx);
@@ -452,7 +434,7 @@ impl MetroDialogWindow {
                                         .child(i18n("Add snippet")),
                                 ),
                         ),
-                ),
+                ))
         )
     }
 
@@ -469,7 +451,6 @@ impl MetroDialogWindow {
             wb.snippet_draft_title.clear();
             wb.snippet_draft_command.clear();
             wb.active_input = ActiveTextInput::SnippetTitle;
-            wb.edit_field = ActiveTextInput::None;
             wb.reset_caret();
             wcx.notify();
         });
@@ -589,20 +570,18 @@ impl MetroDialogWindow {
                     )
             })
             .collect::<Vec<_>>();
-        create_dialog_body()
-            .child(create_dialog_content().child(
-                create_dialog_padded_content()
-                    .text_size(term_ui::ui_text_size(12.5))
-                    .text_color(to_hsla(ui.ink))
-                    .child(div().flex().items_baseline().gap(px(10.0))
+        Dialog::new(ui)
+            .padded()
+            .text_size(term_ui::ui_text_size(12.5))
+            .text_color(to_hsla(ui.ink))
+            .child(div().flex().items_baseline().gap(px(10.0))
                         .child(div().text_size(px(22.0)).child("MetroTerm"))
                         .child(div().text_size(term_ui::ui_text_size(12.0)).text_color(to_hsla(ui.muted)).child(env!("CARGO_PKG_VERSION"))))
                     .child(div().w_full().flex().flex_col().children(row_elements))
                     .child(div().w_full().border_1().border_color(to_hsla(ui.line)).bg(to_hsla(ui.bg))
                         .px(px(12.0)).py(px(10.0)).text_size(term_ui::ui_text_size(12.0)).text_color(to_hsla(ui.muted))
                         .child(i18n("A desktop terminal workbench for local shell, SSH, TCP, Telnet and serial sessions — Rust, GPUI and alacritty_terminal. Serial support is experimental.")))
-            ))
-            .child(create_dialog_footer(ui).child(create_dialog_primary_button("about-close", ui)
+            .footer(DialogFooter::new(ui).child(Button::primary("about-close", ui)
                 .on_click(cx.listener(|this, _, window, dcx| this.close_self(window, dcx))).child(i18n("OK"))))
     }
 
@@ -614,46 +593,43 @@ impl MetroDialogWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pending = self.workbench.read(cx).mcp.pending_write.as_ref();
-        let label = |text: &'static str| create_form_label(i18n(text), ui);
-        let hint = |text: String| create_form_hint(text, ui);
+        let label = |text: &'static str| FormLabel::new(i18n(text), ui);
+        let hint = |text: String| FormHint::new(text, ui);
         let content = match pending {
-            Some(pending) => create_dialog_content()
-                .child(
-                    create_dialog_padded_content()
-                        .text_size(term_ui::ui_text_size(12.5))
-                        .text_color(to_hsla(ui.ink))
-                        .child(label("An external MCP client requests a desktop write action."))
+            Some(pending) => Dialog::new(ui)
+                .padded()
+                .text_size(term_ui::ui_text_size(12.5))
+                .text_color(to_hsla(ui.ink))
+                .child(label("An external MCP client requests a desktop write action."))
                         .child(hint(i18n("Nothing happens unless you explicitly allow this exact action; the request times out and is refused otherwise.").to_owned()))
                         .child(hint(format!("{}: {}", i18n("Action"), pending.action())))
                         .child(hint(format!("{}: {}", i18n("Detail"), pending.summary())))
                         .child(hint(format!("{}: {}", i18n("Target"), pending.target_label())))
                         .child(hint(format!("{}: {}", i18n("Affected window"), pending.window_label())))
                         .child(hint(format!("{}: {}", i18n("Caller"), pending.caller_label())))
-                        .child(hint(format!("{}: {}s", i18n("Auto-deny in"), pending.seconds_left()))),
-                )
-                .child(create_dialog_footer(ui)
-                    .child(create_dialog_danger_button("mcp-approval-deny", ui)
+                        .child(hint(format!("{}: {}s", i18n("Auto-deny in"), pending.seconds_left())))
+                .footer(DialogFooter::new(ui)
+                    .child(Button::danger("mcp-approval-deny", ui)
                         .on_click(cx.listener(|this, _, _, dcx| {
                             this.mcp_deny_write_from_dialog(dcx);
                         }))
                         .child(i18n("Deny")))
-                    .child(create_dialog_primary_button("mcp-approval-allow", ui)
+                    .child(Button::primary("mcp-approval-allow", ui)
                         .on_click(cx.listener(|this, _, _, dcx| {
                             this.mcp_allow_write_from_dialog(dcx);
                         }))
                         .child(i18n("Allow")))),
-            None => create_dialog_content().child(
-                create_dialog_padded_content()
-                    .text_size(term_ui::ui_text_size(12.5))
-                    .text_color(to_hsla(ui.ink))
-                    .child(label("No pending MCP write request."))
-                    .child(hint(i18n("The request was decided, revoked or expired. This window can be closed.").to_owned()))
-                    .child(create_dialog_footer(ui).child(create_dialog_secondary_button("mcp-approval-close", ui)
-                        .on_click(cx.listener(|this, _, window, dcx| this.close_self(window, dcx)))
-                        .child(i18n("Close")))),
-            ),
+            None => Dialog::new(ui)
+                .padded()
+                .text_size(term_ui::ui_text_size(12.5))
+                .text_color(to_hsla(ui.ink))
+                .child(label("No pending MCP write request."))
+                .child(hint(i18n("The request was decided, revoked or expired. This window can be closed.").to_owned()))
+                .footer(DialogFooter::new(ui).child(Button::secondary("mcp-approval-close", ui)
+                    .on_click(cx.listener(|this, _, window, dcx| this.close_self(window, dcx)))
+                    .child(i18n("Close")))),
         };
-        create_dialog_body().child(content)
+        content
     }
 }
 
@@ -731,33 +707,32 @@ impl Workbench {
         modal_backdrop("window-dialog-backdrop")
             .child(
                 modal_card(ui, 390.0)
-                    .child(create_dialog_embedded_titlebar(
-                        ui,
-                        i18n(if close_tabs || rename_tab || replace_export {
-                            "Terminal"
-                        } else {
-                            "Window"
-                        }),
-                        i18n(if signal_process {
-                            "Confirm process signal"
-                        } else if exit {
-                            "Exit MetroTerm?"
-                        } else if replace_export {
-                            "Replace existing file?"
-                        } else if close_tabs {
-                            "Close terminal tabs"
-                        } else if rename_tab {
-                            "Rename terminal tab"
-                        } else if rename {
-                            "Rename workspace"
-                        } else {
-                            "Close window"
-                        }),
-                        div(),
-                    ))
                     .child(
-                        create_dialog_padded_content()
-                            .child(div().text_size(term_ui::ui_text_size(12.0)).text_color(to_hsla(ui.ink)).child(
+                        Dialog::embedded(
+                            ui,
+                            i18n(if close_tabs || rename_tab || replace_export {
+                                "Terminal"
+                            } else {
+                                "Window"
+                            }),
+                            i18n(if signal_process {
+                                "Confirm process signal"
+                            } else if exit {
+                                "Exit MetroTerm?"
+                            } else if replace_export {
+                                "Replace existing file?"
+                            } else if close_tabs {
+                                "Close terminal tabs"
+                            } else if rename_tab {
+                                "Rename terminal tab"
+                            } else if rename {
+                                "Rename workspace"
+                            } else {
+                                "Close window"
+                            }),
+                        )
+                        .padded()
+                        .child(div().text_size(term_ui::ui_text_size(12.0)).text_color(to_hsla(ui.ink)).child(
                                 if signal_process {
                                     let pending = self.monitor_panel.read(&*cx).pending_signal();
                                     pending.map_or_else(String::new, |(target, signal)|
@@ -783,7 +758,7 @@ impl Workbench {
                             ))
                             .when(rename, |el| {
                                 el.child(
-                                    create_form_field(
+                                    form_field_surface(
                                         div()
                                             .id("window-name-input")
                                             .relative()
@@ -799,33 +774,28 @@ impl Workbench {
                                         .text_color(to_hsla(ui.ink))
                                         .cursor_text()
                                         .child(ime::anchor(cx.entity(), self.focus_handle.clone()))
-                                        .child(self.interactive_edit_value(
+                                        .child(self.text_field(
+                                            focus,
                                             ActiveTextInput::WindowName,
                                             self.window_name_draft.clone(),
+                                            self.window_name_draft.clone(),
                                             0,
-                                            self.edit_value_view(
-                                                focus,
-                                                ActiveTextInput::WindowName,
-                                                &self.window_name_draft,
-                                                &self.window_name_draft,
-                                            ),
                                             cx.entity(),
                                             self.focus_handle.clone(),
                                         )),
                                 )
-                            }),
-                    )
-                    .child(
-                        create_dialog_footer(ui)
+                            })
+                    .footer(
+                        DialogFooter::new(ui)
                             .child(
-                                create_dialog_secondary_button("window-dialog-cancel", ui)
+                                Button::secondary("window-dialog-cancel", ui)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.cancel_window_dialog(window, cx);
                                     }))
                                     .child(i18n("Cancel")),
                             )
                             .child(
-                                create_dialog_primary_button("window-dialog-confirm", ui)
+                                Button::primary("window-dialog-confirm", ui)
                                     .child(i18n(if signal_process {
                                         "Send signal"
                                     } else if exit {
@@ -843,7 +813,7 @@ impl Workbench {
                                         this.submit_window_dialog(window, cx)
                                     })),
                             ),
-                    ),
+                    ))
             )
     }
 
@@ -913,43 +883,44 @@ impl Workbench {
         match modal {
             ActiveModal::CommandPalette => {
                 self.active_input = ActiveTextInput::PaletteSearch;
-                self.edit_field = ActiveTextInput::None;
                 self.palette_query.clear();
             }
             ActiveModal::NewSession => {
                 if self.draft_state.editing_profile_id.is_none()
                     && self.draft_state.draft_session_name.is_empty()
                 {
-                    self.draft_state.draft_session_name = i18n("New session").to_owned();
+                    self.draft_state.draft_session_name.set_text(i18n("New session").to_owned());
                 }
                 self.active_input = ActiveTextInput::NewSessionName;
-                self.edit_field = ActiveTextInput::None;
+                self.draft_state.draft_session_name.move_to_end();
+                self.draft_state.draft_session_name.clear_marked();
             }
             ActiveModal::McpApproval => {
-                self.active_input = ActiveTextInput::None;
-                self.edit_field = ActiveTextInput::None;
             }
             ActiveModal::ProxySettings => {
                 self.proxy_state.global_proxy_save_seq =
                     self.proxy_state.global_proxy_save_seq.wrapping_add(1);
                 self.proxy_state.global_proxy_saving = false;
                 self.proxy_state.proxy_test_password.zeroize();
-                (
-                    self.proxy_state.draft_proxy_kind,
-                    self.proxy_state.draft_proxy_host,
-                    self.proxy_state.draft_proxy_port,
-                ) = match &self.proxy_state.global_proxy {
-                    ProxySpec::None => (ProxyKind::None, String::new(), 1080),
-                    ProxySpec::Socks5 { host, port } => (ProxyKind::Socks5, host.clone(), *port),
-                    ProxySpec::HttpConnect { host, port } => {
-                        (ProxyKind::HttpConnect, host.clone(), *port)
-                    }
-                };
-                self.proxy_state.draft_proxy_username = self
-                    .proxy_state
-                    .global_proxy_username
-                    .clone()
-                    .unwrap_or_default();
+                let (draft_proxy_kind, draft_proxy_host, draft_proxy_port) =
+                    match &self.proxy_state.global_proxy {
+                        ProxySpec::None => (ProxyKind::None, String::new(), 1080),
+                        ProxySpec::Socks5 { host, port } => {
+                            (ProxyKind::Socks5, host.clone(), *port)
+                        }
+                        ProxySpec::HttpConnect { host, port } => {
+                            (ProxyKind::HttpConnect, host.clone(), *port)
+                        }
+                    };
+                self.proxy_state.draft_proxy_kind = draft_proxy_kind;
+                self.proxy_state.draft_proxy_host.set_text(draft_proxy_host);
+                self.proxy_state.draft_proxy_port = draft_proxy_port;
+                self.proxy_state.draft_proxy_username.set_text(
+                    self.proxy_state
+                        .global_proxy_username
+                        .clone()
+                        .unwrap_or_default(),
+                );
                 self.proxy_state.draft_proxy_remember_password =
                     self.proxy_state.global_proxy_credential_id.is_some();
                 self.proxy_state.global_proxy_test_target = "www.gstatic.com/generate_204".into();
@@ -975,14 +946,14 @@ impl Workbench {
             }
             ActiveModal::JumpHost => {
                 self.active_input = ActiveTextInput::JumpHostUser;
-                self.edit_field = ActiveTextInput::None;
+                self.draft_state.jump_user.move_to_end();
+                self.draft_state.jump_user.clear_marked();
             }
         }
         self.reset_caret();
         self.layout.active_modal = Some(modal);
 
         let parent_bounds = self.last_window_bounds;
-        let native_titlebar = self.native_titlebar && cfg!(target_os = "linux");
         let title =
             if modal == ActiveModal::NewSession && self.draft_state.saving_as_profile.is_some() {
                 i18n("Save Session As…")
@@ -1027,11 +998,10 @@ impl Workbench {
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
-                window_decorations: Some(if native_titlebar {
-                    WindowDecorations::Server
-                } else {
-                    WindowDecorations::Client
-                }),
+                // Dialog windows always hide the native titlebar and draw
+                // their own chrome; the native-titlebar preference applies
+                // to the main window only.
+                window_decorations: Some(WindowDecorations::Client),
                 window_background: WindowBackgroundAppearance::Transparent,
                 window_min_size: Some(size(
                     px(360.0 + 2.0 * WINDOW_SHADOW_INSET),
@@ -1249,8 +1219,6 @@ impl Workbench {
                         | ActiveTextInput::JumpHostIdentityFile
                 )
             {
-                self.active_input = ActiveTextInput::None;
-                self.edit_field = ActiveTextInput::None;
             }
         }
         if matches!(modal, ActiveModal::NewSession | ActiveModal::ProxySettings) {

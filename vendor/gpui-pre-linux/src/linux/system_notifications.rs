@@ -1,5 +1,6 @@
-//! System notifications over the XDG notifications D-Bus interface, via
-//! `notify-rust`.
+//! System notifications through the XDG desktop notification portal
+//! (`ashpd`); this replaces the previous direct `notify-rust` D-Bus client
+//! so the `zbus` 6 tree leaves the build graph.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -36,56 +37,63 @@ impl SystemNotificationState {
     }
 
     pub(crate) fn show(&self, app_name: Option<&str>, notification: SystemNotification) {
-        let mut builder = notify_rust::Notification::new();
-        if let Some(app_name) = app_name {
-            builder.appname(app_name);
-        }
-        builder
-            .summary(&notification.title)
-            .body(&notification.body)
-            .action(DEFAULT_ACTION, DEFAULT_ACTION);
+        // Through the XDG notification portal (ashpd). Buttons are shown with
+        // transport-id action names and matched back when the portal reports
+        // an invocation; MetroTerm does not currently use GPUI system
+        // notifications, so this path only needs to stay harmless.
+        let app_id = app_name.unwrap_or("gpui").to_owned();
+        let title = notification.title.to_string();
+        let body = notification.body.to_string();
+        let tag = notification.tag.clone();
+        let mut portal_notification = ashpd::desktop::notification::Notification::new(title.as_str())
+            .body(body.as_str())
+            .default_action(DEFAULT_ACTION);
         let mut action_ids = HashMap::new();
         for (index, action) in notification.actions.iter().enumerate() {
             let transport_id = format!("gpui-action-{index}");
-            builder.action(&transport_id, &action.label);
+            portal_notification = portal_notification.button(
+                ashpd::desktop::notification::Button::new(&action.label, &transport_id),
+            );
             action_ids.insert(transport_id, action.id.clone());
         }
-        let built = builder.finalize();
 
         let sender = self.response_sender.clone();
-        let tag = notification.tag.clone();
-        // `show` connects to the session bus and `wait_for_action` blocks
-        // until the notification closes, so both run off the UI thread.
         let spawn_result = std::thread::Builder::new()
             .name("system-notification".to_string())
-            .spawn(move || match built.show() {
-                Ok(handle) => handle.wait_for_action(|action| {
-                    let action_id = match action {
-                        // Sent by `notify-rust` when the notification closes
-                        // without being activated.
-                        "__closed" => return,
-                        transport_id => {
-                            let Some(action_id) = response_action_id(transport_id, &action_ids)
-                            else {
-                                log::warn!(
-                                    "system notification returned unknown action {transport_id:?}"
-                                );
-                                return;
-                            };
-                            action_id
-                        }
-                    };
-                    sender
-                        .unbounded_send(SystemNotificationResponse { tag, action_id })
-                        .ok();
-                }),
-                Err(error) => log::warn!("failed to show system notification: {error}"),
+            .spawn(move || {
+                let result = futures::executor::block_on(async move {
+                    use futures::StreamExt as _;
+                    let proxy = ashpd::desktop::notification::NotificationProxy::new().await?;
+                    proxy
+                        .add_notification(&app_id, portal_notification)
+                        .await?;
+                    let mut actions = proxy.receive_action_invoked().await?;
+                    while let Some(action) = actions.next().await {
+                        let transport_id = action.name().to_owned();
+                        let Some(action_id) = response_action_id(&transport_id, &action_ids)
+                        else {
+                            log::warn!(
+                                "system notification returned unknown action {transport_id:?}"
+                            );
+                            continue;
+                        };
+                        sender
+                            .unbounded_send(SystemNotificationResponse {
+                                tag: tag.clone(),
+                                action_id,
+                            })
+                            .ok();
+                    }
+                    Ok::<(), ashpd::Error>(())
+                });
+                if let Err(error) = result {
+                    log::warn!("failed to show system notification: {error}");
+                }
             });
         if let Err(error) = spawn_result {
             log::warn!("failed to spawn system notification thread: {error}");
         }
     }
-
     pub(crate) fn dismiss(&self, _tag: &str) {
         // The XDG notifications protocol only allows closing via the
         // server-assigned id on a live handle, which `wait_for_action`

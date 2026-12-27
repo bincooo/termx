@@ -1,8 +1,6 @@
 //! Sampling, remote polling and process actions for the Monitor panel.
 use crate::domain::remote_domain::RemoteMonitorSampler;
-use crate::{
-    MonitorProcessAction, MonitorProcessTarget, MonitorSource, Panel, RemoteProcessAction,
-};
+use crate::{MonitorProcessAction, MonitorProcessTarget, MonitorSource, Panel, RemoteProcessAction};
 use gpui::{Context, ParentElement, Styled};
 use std::time::{Duration, Instant};
 use term_i18n::{i18n, i18n_args};

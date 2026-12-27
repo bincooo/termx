@@ -35,15 +35,13 @@ fn main() -> Result<()> {
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join(".metroterm");
-    // One-time migration: early GPUI builds persisted into `~/.metrotermGpu`.
-    // Adopt that data only when the shared `~/.metroterm` directory is absent,
-    // so an existing mainline install is never overwritten.
-    let legacy_dir = config_dir.with_file_name(".metrotermGpu");
-    if !config_dir.exists() && legacy_dir.exists() {
-        let _ = std::fs::rename(&legacy_dir, &config_dir);
-    }
-    term_logging::install_panic_reporter(config_dir);
+        .join(term_core::PERSISTENCE_DIR_NAME);
+    // First install: seed the bundled faces (`Maple Mono`,
+    // `JetBrains Mono`, `RobotoMono Nerd Font Mono`) into
+    // `~/.termx.d/fonts/` so users can inspect or replace them and drop in
+    // additional font files. Existing files are never overwritten.
+    term_terminal::seed_default_fonts_in(&config_dir.join("fonts"));
+    term_log::install_panic_reporter(config_dir);
     info!("Starting MetroTerm v{}", env!("CARGO_PKG_VERSION"));
 
     #[cfg(unix)]

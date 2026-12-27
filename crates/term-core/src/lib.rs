@@ -24,6 +24,7 @@ pub mod ssh_jump;
 mod ssh_pool;
 pub use ssh_pool::SharedSshLease;
 pub mod monitor;
+pub mod panel_api;
 pub mod sftp;
 mod ssh_transport;
 mod tcp;
@@ -33,6 +34,13 @@ pub mod tunnel;
 
 pub use domain::*;
 pub use runtime::*;
+
+/// Name of the per-user persistence directory created directly under the
+/// home directory (`~/.termx.d/`): settings, sessions, fonts, themes,
+/// logs, the SSH trust store, the MCP config, and agent manifest
+/// overrides all live below it. Earlier builds used `~/.metroterm/`;
+/// the old directories are not migrated.
+pub const PERSISTENCE_DIR_NAME: &str = ".termx.d";
 
 #[cfg(test)]
 mod tests;

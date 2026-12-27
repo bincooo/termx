@@ -144,7 +144,7 @@ fn preferences_apply_persist_and_restore_round_trip() {
                         phase = 1;
                     }
                     1 => {
-                        let path = home_for_test.join(".metroterm/settings.json");
+                        let path = home_for_test.join(".termx.d/settings.json");
                         let saved = std::fs::read_to_string(&path)
                             .map_err(|e| format!("persisted file: {e}"))?;
                         let v: serde_json::Value = serde_json::from_str(&saved)
@@ -240,7 +240,7 @@ fn preferences_apply_persist_and_restore_round_trip() {
 fn preferences_check_cancel_and_save_via_x11_mouse() {
     let home = tempfile::tempdir().unwrap();
     unsafe { std::env::set_var("HOME", home.path()) };
-    let folder = home.path().join(".metroterm/themes/black");
+    let folder = home.path().join(".termx.d/themes/black");
     std::fs::create_dir_all(&folder).unwrap();
     let path = folder.join("Mouse.itermcolors");
     std::fs::write(&path, sample_scheme_text()).unwrap();
@@ -274,41 +274,53 @@ fn preferences_check_cancel_and_save_via_x11_mouse() {
         Some(Box::new(|phase| *phase)),
         move |phase, app, handle| {
             if *phase == 2 || *phase == 6 {
-                let popup = app.update(|cx| {
-                    cx.windows()
-                        .into_iter()
-                        .find_map(|h| h.downcast::<DialogSelectPopupWindow>())
-                });
-                if let Some(popup) = popup {
-                    let check = handle
-                        .update(app, |wb, _, cx| {
-                            let (_, dialog) = wb.dialog_state.dialog_window.unwrap();
-                            dialog
-                                .update(cx, |dlg, _, _| {
-                                    if dlg.terminal_theme_choices.len() != 2
-                                        || dlg.terminal_theme_choices[1].scheme.as_ref()
-                                            != Some(&expected)
-                                    {
-                                        Err("theme list or preview incorrect".to_owned())
-                                    } else {
-                                        Ok(())
-                                    }
-                                })
-                                .unwrap()
-                        })
-                        .unwrap();
-                    check?;
-                    let click = app.update_window(popup.into(), |_, window, _| {
-                        physical_settings_click(
-                            window,
-                            Some(Bounds::new(
-                                point(px(25.0), px(5.0 + 1.5 * term_ui::METRO_SELECT_ROW_HEIGHT)),
-                                size(px(4.0), px(4.0)),
-                            )),
-                        )
-                    });
-                    click.unwrap()?;
-                    *phase += 1;
+                // The popup is anchored inside the dialog window now; click
+                // the second row relative to the measured trigger bounds.
+                let row_click = handle
+                    .update(app, |wb, _, cx| {
+                        let Some((_, dialog)) = wb.dialog_state.dialog_window else {
+                            return None;
+                        };
+                        dialog
+                            .update(cx, |dlg, window, _| {
+                                if dlg.terminal_theme_choices.len() != 2
+                                    || dlg.terminal_theme_choices[1].scheme.as_ref()
+                                        != Some(&expected)
+                                {
+                                    return Some(Err(
+                                        "theme list or preview incorrect".to_owned()
+                                    ));
+                                }
+                                if !dlg.terminal_colors_select_open {
+                                    return None;
+                                }
+                                let bounds = dlg.terminal_colors_bounds.get()?;
+                                let point = point(
+                                    bounds.origin.x + px(25.0),
+                                    bounds.origin.y
+                                        + bounds.size.height
+                                        + px(
+                                            term_ui::METRO_SELECT_GAP
+                                                + term_ui::METRO_SELECT_MENU_PADDING
+                                                + 1.5 * term_ui::METRO_SELECT_ROW_HEIGHT,
+                                        ),
+                                );
+                                Some(physical_settings_click(
+                                    window,
+                                    Some(Bounds::new(point, size(px(4.0), px(4.0)))),
+                                ))
+                            })
+                            .ok()
+                            .flatten()
+                    })
+                    .ok()
+                    .flatten();
+                match row_click {
+                    Some(Ok(())) => {
+                        *phase += 1;
+                    }
+                    Some(Err(e)) => return Err(e),
+                    None => {}
                 }
                 return Ok(false);
             }
@@ -435,34 +447,46 @@ fn ui_font_picker_opens_and_selects_with_mouse() {
                     .timer(Duration::from_millis(100))
                     .await;
                 if phase == 3 {
-                    let popup = app.update(|cx| {
-                        cx.windows()
-                            .into_iter()
-                            .find_map(|h| h.downcast::<DialogSelectPopupWindow>())
-                    });
-                    if let Some(popup) = popup {
-                        let clicked = app.update_window(popup.into(), |_, window, _| {
-                            physical_settings_click(
-                                window,
-                                Some(Bounds::new(
-                                    point(px(15.0), px(40.0)),
-                                    size(px(10.0), px(10.0)),
-                                )),
-                            )
-                        });
-                        match clicked {
-                            Ok(Ok(())) => {
-                                phase = 4;
-                            }
-                            Ok(Err(e)) => {
-                                outcome = Err(e);
-                                break;
-                            }
-                            Err(e) => {
-                                outcome = Err(e.to_string());
-                                break;
-                            }
+                    let clicked = handle
+                        .update(app, |wb, _, cx| {
+                            let Some((_, dialog)) = wb.dialog_state.dialog_window else {
+                                return None;
+                            };
+                            dialog
+                                .update(cx, |dlg, window, cx| {
+                                    if !dlg.workbench.read(cx).ui_font_select_open {
+                                        return None;
+                                    }
+                                    let bounds = dlg.ui_font_select_bounds.get()?;
+                                    let point = point(
+                                        bounds.origin.x + px(15.0),
+                                        bounds.origin.y
+                                            + bounds.size.height
+                                            + px(
+                                                term_ui::METRO_SELECT_GAP
+                                                    + term_ui::METRO_SELECT_MENU_PADDING
+                                                    + 1.5 * term_ui::METRO_SELECT_ROW_HEIGHT,
+                                            ),
+                                    );
+                                    Some(physical_settings_click(
+                                        window,
+                                        Some(Bounds::new(point, size(px(10.0), px(10.0)))),
+                                    ))
+                                })
+                                .ok()
+                                .flatten()
+                        })
+                        .ok()
+                        .flatten();
+                    match clicked {
+                        Some(Ok(())) => {
+                            phase = 4;
                         }
+                        Some(Err(e)) => {
+                            outcome = Err(e);
+                            break;
+                        }
+                        None => {}
                     }
                     continue;
                 }
@@ -650,18 +674,14 @@ fn editable_font_popup_closes_when_the_settings_list_scrolls() {
                         }
                     }
                     3 if wb.ui_font_select_open => {
-                        let has_popup = cx
-                            .windows()
-                            .into_iter()
-                            .any(|h| h.downcast::<DialogSelectPopupWindow>().is_some());
-                        if !has_popup {
-                            return Ok(false);
-                        }
-                        // Wheel the outer settings list while the popup is open.
                         let (_, dialog) = wb
                             .dialog_state
                             .dialog_window
                             .ok_or("settings dialog missing")?;
+                        if dialog.read(cx).unwrap().ui_font_select_bounds.get().is_none() {
+                            return Ok(false);
+                        }
+                        // Wheel the outer settings list while the popup is open.
                         dialog
                             .update(cx, |_, window, dcx| {
                                 window.dispatch_event(
@@ -685,13 +705,6 @@ fn editable_font_popup_closes_when_the_settings_list_scrolls() {
                         }
                         if wb.ui_font_select_open {
                             return Err("editable font popup stayed open after scrolling".into());
-                        }
-                        let has_popup = cx
-                            .windows()
-                            .into_iter()
-                            .any(|h| h.downcast::<DialogSelectPopupWindow>().is_some());
-                        if has_popup {
-                            return Err("editable font popup window stayed open".into());
                         }
                         return Ok(true);
                     }
@@ -745,22 +758,23 @@ fn font_dropdown_scrollbar_responds_to_wheel_and_thumb_drag() {
         Some(Box::new(|phase| *phase)),
         move |phase, app, handle| {
             if (3..=6).contains(&*phase) || *phase == 51 || *phase == 52 {
-                let popup = app.update(|cx| {
-                    cx.windows()
-                        .into_iter()
-                        .find_map(|h| h.downcast::<DialogSelectPopupWindow>())
+                // The anchored popup lives in the dialog window; its scroll
+                // state is the dialog-owned font select state.
+                let data = handle.update(app, |wb, _, cx| {
+                    let (_, dialog) = wb.dialog_state.dialog_window?;
+                    dialog
+                        .update(cx, |dlg, window, _| {
+                            (
+                                dlg.font_select_scroll.clone(),
+                                window.bounds(),
+                                window.viewport_size(),
+                                dialog,
+                            )
+                        })
+                        .ok()
                 });
-                if let Some(popup) = popup {
-                    let data = popup.update(app, |p, window, _| {
-                        (
-                            p.select_scroll.clone(),
-                            window.bounds(),
-                            window.viewport_size(),
-                        )
-                    });
-                    let Ok((state, bounds, viewport_size)) = data else {
-                        return Err("popup unavailable".into());
-                    };
+                let data = data.ok().flatten();
+                if let Some((state, bounds, viewport_size, popup)) = data {
                     let sh = state.handle();
                     let max = f32::from(sh.max_offset().y);
                     if max <= 1.0 || state.track_bounds().is_none() {
@@ -1279,12 +1293,7 @@ fn scrollback_number_wheel_edit_step_and_save() {
         Some(Box::new(|phase| *phase)),
         move |phase, app, handle| {
             update_workbench(handle, app, |wb, _, cx| -> Result<bool, String> {
-                let number_text = |wb: &Workbench| {
-                    wb.number_draft
-                        .as_ref()
-                        .filter(|d| d.field == "pref-scrollback")
-                        .map(|d| d.text.clone())
-                };
+                let number_text = |wb: &Workbench| wb.number_field_text("pref-scrollback");
                 let action = |wb: &Workbench,
                               cx: &mut Context<Workbench>,
                               button: &str|
@@ -1487,32 +1496,45 @@ fn agent_sound_dropdown_preview_cancel_and_save() {
                     .timer(Duration::from_millis(100))
                     .await;
                 if phase == 3 || phase == 9 {
-                    let popup = app.update(|cx| {
-                        cx.windows()
-                            .into_iter()
-                            .find_map(|h| h.downcast::<DialogSelectPopupWindow>())
-                    });
-                    if let Some(popup) = popup {
-                        let click = app.update_window(popup.into(), |_, window, _| {
-                            let y = 5.0
-                                + 3.0 * term_ui::METRO_SELECT_ROW_HEIGHT
-                                + term_ui::METRO_SELECT_ROW_HEIGHT / 2.0;
-                            physical_settings_click(
-                                window,
-                                Some(Bounds::new(point(px(20.0), px(y)), size(px(4.0), px(4.0)))),
-                            )
-                        });
-                        match click {
-                            Ok(Ok(())) => phase = if phase == 3 { 4 } else { 10 },
-                            Ok(Err(e)) => {
-                                outcome = Err(e);
-                                break;
-                            }
-                            Err(e) => {
-                                outcome = Err(e.to_string());
-                                break;
-                            }
+                    let clicked = handle
+                        .update(app, |wb, _, cx| {
+                            let Some((_, dialog)) = wb.dialog_state.dialog_window else {
+                                return None;
+                            };
+                            dialog
+                                .update(cx, |dlg, window, _| {
+                                    if !dlg.agent_sound_select_open {
+                                        return None;
+                                    }
+                                    let bounds = dlg.agent_sound_select_bounds.get()?;
+                                    let y = bounds.origin.y
+                                        + bounds.size.height
+                                        + px(
+                                            term_ui::METRO_SELECT_GAP
+                                                + term_ui::METRO_SELECT_MENU_PADDING
+                                                + 3.0 * term_ui::METRO_SELECT_ROW_HEIGHT
+                                                + term_ui::METRO_SELECT_ROW_HEIGHT / 2.0,
+                                        );
+                                    Some(physical_settings_click(
+                                        window,
+                                        Some(Bounds::new(
+                                            point(bounds.origin.x + px(20.0), y),
+                                            size(px(4.0), px(4.0)),
+                                        )),
+                                    ))
+                                })
+                                .ok()
+                                .flatten()
+                        })
+                        .ok()
+                        .flatten();
+                    match clicked {
+                        Some(Ok(())) => phase = if phase == 3 { 4 } else { 10 },
+                        Some(Err(e)) => {
+                            outcome = Err(e);
+                            break;
                         }
+                        None => {}
                     }
                     continue;
                 }

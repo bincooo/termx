@@ -56,7 +56,7 @@ impl Workbench {
         ));
         let inset = px(term_ui::METRO_COMPACT_SHADOW_INSET);
         let origin = native_popup_origin(
-            window.bounds().origin,
+            window_screen_origin(window, cx),
             anchor,
             term_ui::METRO_COMPACT_SHADOW_INSET,
             false,
@@ -136,7 +136,7 @@ impl Workbench {
             window,
             cx,
             submenu_shadowed_popup_bounds_scaled(
-                window.bounds().origin,
+                window_screen_origin(window, cx),
                 anchor,
                 size(width, height),
                 window.scale_factor(),
@@ -295,7 +295,7 @@ pub(in crate::shell) fn menu_entry(
     div()
         .flex()
         .flex_col()
-        .when(separator_before, |el| el.child(create_menu_separator(ui)))
+        .when(separator_before, |el| el.child(MenuSeparator::new(ui)))
         .child(row)
 }
 
@@ -334,7 +334,7 @@ where
     terminal_text_context_rows(selected, has_line)
         .into_iter()
         .map(|item| {
-            let row = term_ui::create_icon_menu_row(
+            let row = term_ui::IconMenuRow::new(
                 (id, item.action),
                 item.icon,
                 i18n(item.label),
@@ -355,8 +355,8 @@ pub(in crate::shell) fn pane_switch_row(
     checked: bool,
     label: gpui::SharedString,
     ui: &UiTokens,
-) -> gpui::Stateful<gpui::Div> {
-    create_menu_row(id, gpui::transparent_black())
+) -> MenuRow {
+    MenuRow::new(id, gpui::transparent_black())
         .gap(px(8.0))
         .cursor_pointer()
         .hover(|s| s.bg(to_hsla(ui.menu_hover)))
@@ -390,14 +390,14 @@ pub(in crate::shell) fn tab_menu_row(
     hint: &'static str,
     enabled: bool,
     ui: &UiTokens,
-) -> gpui::Stateful<gpui::Div> {
+) -> MenuRow {
     let color = if enabled { ui.ink } else { ui.stepper_disabled };
     let muted = if enabled {
         ui.muted
     } else {
         ui.stepper_disabled
     };
-    create_menu_row(id, gpui::transparent_black())
+    MenuRow::new(id, gpui::transparent_black())
         .pr(px(10.0))
         .gap(px(8.0))
         .when(enabled, |el| {

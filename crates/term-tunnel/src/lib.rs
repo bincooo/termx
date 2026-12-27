@@ -16,7 +16,7 @@ use gpui::{App, Context, FocusHandle, Focusable};
 use std::rc::Rc;
 use term_core::{ConnectionProfile, SharedSshLease, tunnel};
 use term_i18n::i18n;
-use term_panel_api::{PANEL_STATE_SETTINGS, PanelState};
+use term_core::panel_api::{PANEL_STATE_SETTINGS, PanelState};
 use term_theme::MetroTheme;
 
 /// Minimal host contract the application implements for the Tunnels panel.

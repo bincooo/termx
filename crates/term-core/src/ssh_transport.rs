@@ -42,7 +42,7 @@ impl SshTransport {
     ) -> anyhow::Result<Self> {
         let parent = dirs::home_dir()
             .ok_or_else(|| anyhow::anyhow!("Cannot locate the SSH trust directory"))?
-            .join(".metroterm");
+            .join(crate::PERSISTENCE_DIR_NAME);
         std::fs::create_dir_all(&parent)?;
         let trust = parent.join("ssh");
         let pool_key = PoolKey::new(profile, &trust);
@@ -295,6 +295,27 @@ async fn emit(
 ) -> bool {
     tokio::select! { r = events.send(ev) => r.is_ok(), _ = stop.changed() => false }
 }
+/// Read a stored password: the fingerprint-bound slot first, then the
+/// fallback slot written when a config was saved before its host was ever
+/// trusted. `Err` means the credential store itself is unavailable.
+async fn read_stored_password(
+    slot: &PasswordSlot,
+    fallback: &PasswordSlot,
+    owner: Arc<AtomicU64>,
+    epoch: u64,
+) -> Result<Option<zeroize::Zeroizing<String>>, ()> {
+    match credential_store::call(slot.clone(), StoreAction::Read, owner.clone(), epoch).await {
+        Ok(StoreOutcome::Read(Some(value))) => Ok(Some(value)),
+        Ok(StoreOutcome::Read(None)) => {
+            match credential_store::call(fallback.clone(), StoreAction::Read, owner, epoch).await {
+                Ok(StoreOutcome::Read(value)) => Ok(value),
+                _ => Err(()),
+            }
+        }
+        _ => Err(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn authenticate_connection(
     mut session: SshConnection,
@@ -357,6 +378,7 @@ async fn authenticate_connection(
     }
     let mut accepted = matches!(initial, Some(AuthResult::Success));
     let slot = PasswordSlot::new(&host, port, &username, session.server_fingerprint());
+    let fallback_slot = PasswordSlot::new(&host, port, &username, "");
     let mut pending_save: Option<zeroize::Zeroizing<String>> = None;
     let mut attempt = 1;
     let mut progress = 0u8;
@@ -385,6 +407,49 @@ async fn authenticate_connection(
     // A password typed in the connection form answers the first password prompt
     // directly, so the dialog does not reopen for a value the user just entered.
     let mut initial_password = initial_password;
+    // Presence decides: a stored password for this host/fingerprint/account
+    // logs in directly, without reopening the prompt. A missing or
+    // unavailable entry falls through to the prompt silently; a rejected
+    // entry prompts with the `Rejected` notice so the user can retype or
+    // forget it. Key-first and keyboard-interactive preferences keep their
+    // first-factor behaviour, and a just-typed form password wins.
+    if initial_password.is_none()
+        && preferred_reply.is_none()
+        && remaining
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&russh::MethodKind::Password))
+    {
+        if let Ok(Some(value)) =
+            read_stored_password(&slot, &fallback_slot, owner.clone(), epoch).await
+        {
+            match session.password_result(&username, value.to_string()).await? {
+                AuthResult::Success => accepted = true,
+                AuthResult::Failure {
+                    partial_success: true,
+                    remaining_methods,
+                } => {
+                    progress += 1;
+                    if progress > 16 || !supports_next_factor(&remaining_methods) {
+                        anyhow::bail!(
+                            "SSH server did not provide a usable next authentication factor"
+                        );
+                    }
+                    notice = Some(next_factor_notice(&remaining_methods));
+                    remaining = Some(remaining_methods);
+                    attempt = 1;
+                }
+                AuthResult::Failure {
+                    partial_success: false,
+                    remaining_methods,
+                } => {
+                    notice = Some(CredentialNotice::Rejected);
+                    if remaining.is_some() && !remaining_methods.is_empty() {
+                        remaining = Some(remaining_methods);
+                    }
+                }
+            }
+        }
+    }
     while !accepted && attempt <= 5 {
         let reply = if let Some(reply) = preferred_reply.take() {
             reply
@@ -446,26 +511,32 @@ async fn authenticate_connection(
                 result
             }
             SessionPasswordAnswer::UseStored => {
-                match credential_store::call(slot.clone(), StoreAction::Read, owner.clone(), epoch)
-                    .await
-                {
-                    Ok(StoreOutcome::Read(Some(value))) => {
+                match read_stored_password(&slot, &fallback_slot, owner.clone(), epoch).await {
+                    Ok(Some(value)) => {
                         stored = true;
                         session
                             .password_result(&username, value.to_string())
                             .await?
                     }
-                    Ok(StoreOutcome::Read(None)) => {
+                    Ok(None) => {
                         notice = Some(CredentialNotice::NotFound);
                         continue;
                     }
-                    _ => {
+                    Err(()) => {
                         notice = Some(CredentialNotice::Unavailable);
                         continue;
                     }
                 }
             }
             SessionPasswordAnswer::ForgetStored => {
+                // Forget both the fingerprint slot and the fallback slot.
+                let _ = credential_store::call(
+                    fallback_slot.clone(),
+                    StoreAction::Delete,
+                    owner.clone(),
+                    epoch,
+                )
+                .await;
                 notice = Some(
                     if credential_store::call(
                         slot.clone(),
@@ -532,27 +603,6 @@ async fn authenticate_connection(
                         _ => anyhow::bail!("Invalid SSH authentication response"),
                     }
                 };
-                let passphrase = match request_auth(
-                    &password_prompts,
-                    attempt,
-                    SessionAuthPromptKind::PrivateKeyPassphrase,
-                    None,
-                    epoch,
-                    &owner,
-                    Some(&endpoint),
-                )
-                .await?
-                {
-                    SessionPasswordAnswer::Secret { value, .. } => value,
-                    SessionPasswordAnswer::UsePassword => {
-                        progress += 1;
-                        if progress > 16 {
-                            anyhow::bail!("Too many SSH authentication switches");
-                        }
-                        continue;
-                    }
-                    _ => anyhow::bail!("Invalid SSH authentication response"),
-                };
                 let key_path = if path.as_str() == "~" {
                     dirs::home_dir()
                         .ok_or_else(|| anyhow::anyhow!("Cannot locate the home directory"))?
@@ -563,18 +613,48 @@ async fn authenticate_connection(
                 } else {
                     std::path::PathBuf::from(path.as_str())
                 };
-                match session
-                    .private_key_result(
-                        &username,
-                        &key_path,
-                        (!passphrase.is_empty()).then_some(passphrase.as_str()),
-                    )
-                    .await
-                {
+                // A configured key goes straight to the server: try it with
+                // no passphrase first, so an unencrypted key never prompts.
+                // Only a key that cannot be decoded (encrypted) asks for a
+                // passphrase, then retries once.
+                match session.private_key_result(&username, &key_path, None).await {
                     Ok(result) => result,
                     Err(_) => {
-                        attempt += 1;
-                        continue;
+                        let passphrase = match request_auth(
+                            &password_prompts,
+                            attempt,
+                            SessionAuthPromptKind::PrivateKeyPassphrase,
+                            None,
+                            epoch,
+                            &owner,
+                            Some(&endpoint),
+                        )
+                        .await?
+                        {
+                            SessionPasswordAnswer::Secret { value, .. } => value,
+                            SessionPasswordAnswer::UsePassword => {
+                                progress += 1;
+                                if progress > 16 {
+                                    anyhow::bail!("Too many SSH authentication switches");
+                                }
+                                continue;
+                            }
+                            _ => anyhow::bail!("Invalid SSH authentication response"),
+                        };
+                        match session
+                            .private_key_result(
+                                &username,
+                                &key_path,
+                                (!passphrase.is_empty()).then_some(passphrase.as_str()),
+                            )
+                            .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => {
+                                attempt += 1;
+                                continue;
+                            }
+                        }
                     }
                 }
             }

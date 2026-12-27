@@ -2,24 +2,17 @@ use super::*;
 
 impl Workbench {
     /// Shared chrome for the modal auth dialogs: dimmed backdrop plus the
-    /// 480px bordered panel with an embedded titlebar. `panel_children`
-    /// appends body children to the panel so layout matches the inline chain.
+    /// 480px bordered panel hosting an embedded-titlebar `Dialog` with a
+    /// padded body. `panel_children` appends body rows and the footer.
     fn modal_dialog(
         id: &'static str,
         category: impl Into<gpui::SharedString>,
         title: impl Into<gpui::SharedString>,
         ui: &UiTokens,
-        panel_children: impl FnOnce(gpui::Div) -> gpui::Div,
+        panel_children: impl FnOnce(Dialog) -> Dialog,
     ) -> gpui::Stateful<gpui::Div> {
-        let panel = panel_children(
-            dialog::modal_card(ui, 480.0).child(create_dialog_embedded_titlebar(
-                ui,
-                category,
-                title,
-                div(),
-            )),
-        );
-        dialog::modal_backdrop(id).child(panel)
+        let panel = panel_children(Dialog::embedded(ui, category, title).padded());
+        dialog::modal_backdrop(id).child(dialog::modal_card(ui, 480.0).child(panel))
     }
 
     fn clear_ssh_password_state(&mut self) {
@@ -27,8 +20,7 @@ impl Workbench {
         self.ssh_remember_password = false;
         if self.active_input == ActiveTextInput::SshPassword {
             self.active_input = ActiveTextInput::None;
-            self.edit_field = ActiveTextInput::None;
-            self.ime_marked = None;
+            self.clear_field_marked(ActiveTextInput::SshPassword);
         }
     }
 
@@ -42,8 +34,7 @@ impl Workbench {
         if clear_active_input || self.active_input == ActiveTextInput::SshPassword {
             self.active_input = ActiveTextInput::None;
         }
-        self.edit_field = ActiveTextInput::None;
-        self.ime_marked = None;
+        self.clear_field_marked(ActiveTextInput::SshPassword);
         if let Some(tab) = self.tabs.get(self.active_tab_idx) {
             let fh = tab.primary_view.read(cx).focus_handle.clone();
             window.focus(&fh, cx);
@@ -162,16 +153,14 @@ impl Workbench {
             // A stale prompt cannot be answered; drop it and let the poller
             // pick up the next question if the session is still alive.
             self.ssh_password.zeroize();
-            self.edit_field = ActiveTextInput::None;
-            self.ime_marked = None;
+            self.clear_field_marked(ActiveTextInput::SshPassword);
             self.active_input = ActiveTextInput::None;
             cx.notify();
             return;
         }
         self.ssh_password.zeroize();
-        self.edit_field = ActiveTextInput::None;
-        self.ime_marked = None;
         self.active_input = ActiveTextInput::SshPassword;
+        self.reset_field_selection(ActiveTextInput::SshPassword, &*cx);
         self.reset_caret();
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -288,7 +277,10 @@ impl Workbench {
                         ..
                     })
                 ));
-        let show_credential_actions = is_password && prompt.notice.is_some();
+        // Always offered on password prompts: an entry saved ad hoc at the
+        // prompt (profile preference off) must still be usable, and the
+        // first prompt carries no notice to gate visibility on.
+        let show_credential_actions = is_password;
         let show_method_actions =
             is_password && (next_factor_keyboard || next_factor_key || prompt.attempt > 1);
         Self::modal_dialog(
@@ -297,10 +289,8 @@ impl Workbench {
             i18n(title),
             ui,
             |panel| {
-                panel.child(
-                        create_dialog_padded_content()
-                            // Session summary: icon + session name + endpoint.
-                            .child(term_ui::create_info_row(ui, IconName::Server, tab, &endpoint))
+                // Session summary: icon + session name + endpoint.
+                panel.child(term_ui::InfoRow::new(ui, IconName::Server, tab, &endpoint))
                             // Question for this authentication step.
                             .child(
                                 div()
@@ -309,7 +299,7 @@ impl Workbench {
                                     .child(prompt_text),
                             )
                             .when(is_proxy, |el| {
-                                el.child(create_form_hint(
+                                el.child(FormHint::new(
                                     i18n("Proxy credentials are sent in plaintext to the proxy. Use a trusted network."),
                                     ui,
                                 ))
@@ -383,8 +373,8 @@ impl Workbench {
                             })
                             .when(offers_method_switch, |el| {
                                 el.child(
-                                    create_segmented_group(ui).children([
-                                        create_segmented_option(
+                                    SegmentedGroup::new(ui).children([
+                                        SegmentedOption::new(
                                             "ssh-auth-method-password",
                                             !on_key_prompt,
                                             true,
@@ -394,7 +384,7 @@ impl Workbench {
                                             this.switch_ssh_auth_method(false, window, dcx)
                                         }))
                                         .child(i18n("Password").to_uppercase()),
-                                        create_segmented_option(
+                                        SegmentedOption::new(
                                             "ssh-auth-method-key",
                                             on_key_prompt,
                                             true,
@@ -407,7 +397,7 @@ impl Workbench {
                                     ]),
                                 )
                             })
-                            .child(create_form_label(i18n(input_label).to_uppercase(), ui))
+                            .child(FormLabel::new(i18n(input_label).to_uppercase(), ui))
                             .child(self.lock_password_field(
                                 "ssh-password-input",
                                 ActiveTextInput::SshPassword,
@@ -425,15 +415,16 @@ impl Workbench {
                             ))
                             .when(is_password, |el| {
                                 el.child(
-                                    create_checkbox(
+                                    Checkbox::new(
                                         "ssh-remember-password",
                                         self.ssh_remember_password,
                                         i18n("Remember password"),
                                         ui,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ssh_remember_password =
-                                            !this.ssh_remember_password;
+                                        let old = this.ssh_remember_password;
+                                        this.record_value_change(ValueField::SshRemember, ValueUndo::Bool(old));
+                                        this.ssh_remember_password = !old;
                                         cx.notify();
                                     })),
                                 )
@@ -444,7 +435,7 @@ impl Workbench {
                                         .flex()
                                         .gap(px(8.0))
                                         .child(
-                                            create_dialog_secondary_button("ssh-use-saved", ui)
+                                            Button::secondary("ssh-use-saved", ui)
                                                 .child(i18n("Use saved password"))
                                                 .on_click(cx.listener(
                                                     |this, _, window, cx| {
@@ -455,7 +446,7 @@ impl Workbench {
                                                 )),
                                         )
                                         .child(
-                                            create_dialog_secondary_button("ssh-forget-saved", ui)
+                                            Button::secondary("ssh-forget-saved", ui)
                                                 .child(i18n("Forget saved password"))
                                                 .on_click(cx.listener(
                                                     |this, _, window, cx| {
@@ -474,7 +465,7 @@ impl Workbench {
                                         .gap(px(8.0))
                                         .when(next_factor_keyboard, |el| {
                                             el.child(
-                                                create_dialog_secondary_button(
+                                                Button::secondary(
                                                     "ssh-keyboard-auth",
                                                     ui,
                                                 )
@@ -488,7 +479,7 @@ impl Workbench {
                                         })
                                         .when(next_factor_key, |el| {
                                             el.child(
-                                                create_dialog_secondary_button(
+                                                Button::secondary(
                                                     "ssh-private-key-auth",
                                                     ui,
                                                 )
@@ -501,25 +492,24 @@ impl Workbench {
                                             )
                                         }),
                                 )
-                            }),
-                    )
-                    .child(
-                        create_dialog_footer(ui)
+                            })
+                    .footer(
+                        DialogFooter::new(ui)
                             .child(
-                                create_dialog_secondary_button("ssh-password-cancel", ui)
+                                Button::secondary("ssh-password-cancel", ui)
                                     .child(i18n("Cancel").to_uppercase())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.respond_ssh_password(false, window, cx)
                                     })),
                             )
                             .child(
-                                create_dialog_primary_button("ssh-password-submit", ui)
+                                Button::primary("ssh-password-submit", ui)
                                     .child(i18n("Continue").to_uppercase())
-                                    .child(create_icon(
+                                    .trailing_icon(
                                         IconName::ArrowRight,
                                         14.0,
                                         to_hsla(ui.primary_button_ink),
-                                    ))
+                                    )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.respond_ssh_password(true, window, cx)
                                     })),
@@ -596,9 +586,7 @@ impl Workbench {
             ui,
             |panel| {
                 panel
-                    .child(
-                        create_dialog_padded_content()
-                            .child(term_ui::create_info_row(ui, IconName::Lock, tab, &endpoint))
+                            .child(term_ui::InfoRow::new(ui, IconName::Lock, tab, &endpoint))
                             .child(
                                 div()
                                     .text_size(term_ui::ui_text_size(12.0))
@@ -633,32 +621,31 @@ impl Workbench {
                                     .text_size(term_ui::ui_text_size(12.0))
                                     .text_color(to_hsla(ui.ink))
                                     .child(i18n("Are you sure you want to continue connecting?")),
-                            ),
-                    )
-                    .child(
-                        create_dialog_footer(ui)
+                            )
+                    .footer(
+                        DialogFooter::new(ui)
                             .child(
-                                create_dialog_secondary_button("ssh-host-key-cancel", ui)
+                                Button::secondary("ssh-host-key-cancel", ui)
                                     .child(i18n("Cancel").to_uppercase())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.respond_ssh_prompt(false, window, cx)
                                     })),
                             )
                             .child(
-                                create_dialog_secondary_button("ssh-host-key-accept-once", ui)
+                                Button::secondary("ssh-host-key-accept-once", ui)
                                     .child(i18n("Accept once").to_uppercase())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.respond_ssh_prompt_once(window, cx)
                                     })),
                             )
                             .child(
-                                create_dialog_primary_button("ssh-host-key-accept", ui)
+                                Button::primary("ssh-host-key-accept", ui)
                                     .child(i18n("Accept & save").to_uppercase())
-                                    .child(create_icon(
+                                    .trailing_icon(
                                         IconName::ArrowRight,
                                         14.0,
                                         to_hsla(ui.primary_button_ink),
-                                    ))
+                                    )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.respond_ssh_prompt(true, window, cx)
                                     })),

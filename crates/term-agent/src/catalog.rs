@@ -1,5 +1,5 @@
 //! The bundled detection manifests and screen signatures (`manifests/`, `identify.toml`), or the
-//! user's overrides in `~/.metroterm/agents/`, loaded once.
+//! user's overrides in `~/.termx.d/agents/`, loaded once.
 
 use super::*;
 
@@ -74,10 +74,10 @@ pub(super) fn parse_signatures(text: &str) -> Result<Vec<Signature>, String> {
         .collect()
 }
 
-/// A user file in `~/.metroterm/agents/`, if there is one.
+/// A user file in `~/.termx.d/agents/`, if there is one.
 pub(super) fn user_file(name: &str) -> Option<(std::path::PathBuf, String)> {
     let path = dirs::home_dir()?
-        .join(".metroterm")
+        .join(".termx.d")
         .join("agents")
         .join(name);
     let text = std::fs::read_to_string(&path).ok()?;

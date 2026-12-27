@@ -221,3 +221,15 @@ let compact_height = design.metrics.compact_control_height;
 ## 组件建设与验证
 
 先查 `term-ui` 是否已有合适组件（见 `crates/term-ui/README.md`），其次判断是否提取可复用的视觉外壳，再到调用方实现业务状态与事件。新增角色时先检查现有变量，确有必要才在语义层定义，保持主题数据单一来源，补齐 Dark/Light/Gold 和测试，再同步本文。变化必须检查三主题、焦点/悬停/禁用和窄窗口；仅对受影响的行为进行必要 GUI 回归。Wayland、macOS、Windows、不同 DPI 与合成器仍需实机验证。
+
+### 控件组件范式（结构体 + new + RenderOnce）
+
+`term-ui` 内一切控件封装都必须采用同一范式（`switch.rs` 的 `Switch`、`input.rs` 的 `NumberField`、`button.rs` 的 `Button`（`primary` / `secondary` / `danger` 变体、前/后图标通过 `leading_icon` / `trailing_icon` 设置）、`select.rs` 的 `Select`（触发器 + 内嵌 anchored 弹窗；`.open` / `.options(...)` / `.on_trigger_click` / `.on_select`，打开状态与选中值归调用方；泛型组件手工 `IntoElement`）、`select.rs` 的 `SelectMenu`/`SelectPopup`（菜单面/anchored 落点）、`slider.rs` 的 `Slider`、`dialog.rs` 的 `Dialog`（完整弹窗组装：`new/embedded/native/titled` + `.padded()`/`.scroll(id)`（含 `.track_scroll`/`.on_scroll`/`.scrollbar`）+ `.footer(...)` + `.bordered(...)` + 根处理器 builder）与组件族（`DialogTitlebar`/`DialogBody`/`DialogContent`/`DialogScrollContent`/`DialogFooter`/`DialogPaddedContent`/`DialogBorder`/`InfoRow`）、`checkbox.rs` 的 `Checkbox`、`form.rs` 的 `Radio`/`SegmentedGroup`/`SegmentedOption`、`menu.rs` 的 `MenuPanel`/`MenuRow`/`IconMenuRow`/`MenuScrollContent`/`MenuSeparator`/`DragPreview`、`table.rs` 组件族、`panel.rs` 组件族、`scrollbar.rs` 的 `PanelScrollbar`（泛型手工 `IntoElement`）、`status.rs` 的 `Meter`/`StatusShortcutBadge` 为范本）:
+
+1. **结构体持有配置**：控件是一个 `pub struct`，字段私有，只保存渲染所需的已解析配置——元素 id、主题色（构造时由 `&UiTokens` 经 `to_hsla` 解析，调用方不拼调色逻辑）、尺寸、状态标志（checked / focused / limits 等）与回调（`Rc<dyn Fn(...)>`）。结构体不持有预建元素（`Stateful<Div>` 等）。
+2. **`new` 完成解析**：`pub fn new(id, 状态, &ui) -> Self`；有固定变体时可用 `primary` / `secondary` / `danger` 等命名构造器。主题色、几何常量在此解析为字段，`new` 不构建元素树。
+3. **builder 只存不建**：`.on_click(...)`、`.on_mouse_down(...)`、`.size(...)`、`.focused(...)` 等固有方法只把回调/参数写入字段后返回 `Self`。调用方需要链式加样式或子元素时，结构体实现 `Styled`（返回持有的 `StyleRefinement`）与 `ParentElement`（写入持有的子元素列表）；`new` 时以临时 `Div` 抽取固有样式初始化 refinement，`render` 时赋给新元素。禁止把 `Styled` / `ParentElement` / `InteractiveElement` 转发给预建元素（委托式旧范式）。
+4. **`RenderOnce` 建元素**：`#[derive(gpui::IntoElement)]` + `impl RenderOnce`；元素结构、子元素、hover / focus 样式、事件挂载全部在 `render` 中组装。渲染期状态（如 hover、焦点句柄）用 `use_keyed_state` 等窗口级状态在组件内部跟踪，不回写调用方字段（`Button` 的焦点句柄即为此例）。
+5. **职责边界**：组件只管呈现与转发事件参数（点击、步进方向 + Shift、滚轮增量、命中字节位置），状态翻转、提交、校验由调用方在回调里完成；组件内不读业务状态、不拼业务决策。
+
+禁止：新增委托式组件（持有预建元素并转发 trait）、新增返回 `Div` / `Stateful<Div>` 的 `create_*` 元素工厂、让每个调用方重复拼同一控件的样式 / hover / 禁用逻辑。纯几何与阴影函数（高度计算、`BoxShadow` 列表）和无元素返回值的辅助函数不在本范式范围；现存 `create_*` 元素工厂登记在 `rules/EVENT_USAGE.md` §10 的例外清单，逐批迁移为结构体组件，迁移完成前不得新增同类工厂。

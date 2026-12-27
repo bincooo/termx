@@ -2,7 +2,7 @@
 //! 530ms tick, resets on activity and hides when the panel loses focus.
 use super::caret_support::{CaretPhaseState, click_blur_target, key, run_panel_caret_phases};
 use super::*;
-use term_files::{FilerAction, FilesField};
+use term_filer::{FilerAction, FilesField};
 
 /// The search caret is painted only while the field is active, the panel holds
 /// window focus, the window is OS-active, the selection is collapsed and the
@@ -10,7 +10,7 @@ use term_files::{FilerAction, FilesField};
 fn caret_painted(wb: &Workbench, cx: &App, window: &Window) -> bool {
     let panel = wb.files_panel.read(cx);
     let text = panel.state().filer.search_query.clone();
-    let (anchor, cursor) = panel.edit_selection(&text);
+    let (anchor, cursor) = panel.edit_selection(FilesField::Search, &text);
     let selection = term_ui::selection_range(anchor, cursor);
     panel.caret_paintable(
         FilesField::Search,
@@ -90,7 +90,7 @@ fn files_search_caret_blinks_resets_on_activity_and_hides_on_blur() {
                 // A non-empty selection suppresses the caret.
                 key(window, cx, "shift-left");
                 let panel = wb.read(cx).files_panel.read(cx);
-                let (a, c) = panel.edit_selection(&panel.state().filer.search_query.clone());
+                let (a, c) = panel.edit_selection(FilesField::Search, &panel.state().filer.search_query.clone());
                 if a == c {
                     return Err("shift-left did not create a selection".into());
                 }
@@ -122,7 +122,7 @@ fn files_search_caret_blinks_resets_on_activity_and_hides_on_blur() {
                 if panel.state().filer.search_query != state.typed {
                     return Err("blur lost the search text".into());
                 }
-                let preserved = panel.edit_selection(&state.typed);
+                let preserved = panel.edit_selection(FilesField::Search, &state.typed);
                 if preserved != state.selection {
                     return Err(format!(
                         "blur lost selection data: {preserved:?} != {:?}",

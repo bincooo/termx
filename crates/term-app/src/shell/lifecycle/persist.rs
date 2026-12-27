@@ -6,7 +6,7 @@ impl Workbench {
     pub(in crate::shell) fn config_dir() -> Option<std::path::PathBuf> {
         std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
-            .map(|home| std::path::PathBuf::from(home).join(".metroterm"))
+            .map(|home| std::path::PathBuf::from(home).join(term_core::PERSISTENCE_DIR_NAME))
     }
 
     pub(in crate::shell) fn lock_path() -> Result<std::path::PathBuf, String> {
@@ -205,7 +205,7 @@ impl Workbench {
         PanelState::merge_fragment(
             &mut panel_persisted,
             filer_state,
-            term_panel_api::PANEL_STATE_PERSISTED,
+            term_core::panel_api::PANEL_STATE_PERSISTED,
         );
         // Modal/lock state is transient and must never strand the restored UI.
         layout.active_modal = None;
@@ -315,7 +315,7 @@ impl Workbench {
             })
             .collect();
         let explorer_snapshot = self.explorer_panel.read(cx).snapshot();
-        let explorer_settings = explorer_snapshot.fragment(term_panel_api::PANEL_STATE_SETTINGS);
+        let explorer_settings = explorer_snapshot.fragment(term_core::panel_api::PANEL_STATE_SETTINGS);
         let explorer = explorer_settings
             .and_then(|settings| settings.get("explorer"))
             .cloned()

@@ -17,235 +17,130 @@ impl MetroDialogWindow {
         ui: &UiTokens,
         on_step: impl Fn(&mut Workbench, i32, &mut Context<Workbench>) + 'static,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> impl gpui::IntoElement {
         let on_step = Rc::new(on_step);
-        let step_up = on_step.clone();
-        let step_dn = on_step.clone();
-        let step_wheel = on_step;
-        #[cfg(test)]
-        let scrollback_probe = self.scrollback_number_bounds.clone();
-
         let wb = self.workbench.read(cx);
         let field_focused = wb.field_focused(focus, ActiveTextInput::NumberField(id_base));
-        let (value_before, value_after, value_selected) =
-            wb.number_display_parts(id_base, value_text, field_focused);
+        let draft = wb.number_snapshot(id_base, value_text);
+        let selection = draft.selection();
+        let value_selected = (!selection.is_empty()).then_some((selection.start, selection.end));
         let caret_visible =
             wb.caret_paintable(focus, ActiveTextInput::NumberField(id_base), value_selected);
-        let hover_part = self
-            .hovered_stepper
-            .and_then(|(id, part)| (id == id_base).then_some(part));
-        let box_hovered = hover_part.is_some();
-        let up_hovered = hover_part == Some(StepperHoverPart::Up) && !at_max;
-        let dn_hovered = hover_part == Some(StepperHoverPart::Down) && !at_min;
-
-        let dark = self.workbench.read(cx).layout.theme_mode == MetroThemeMode::Dark;
-        let colors = term_ui::number_stepper_colors(ui, dark, field_focused, box_hovered);
-        let line_col = colors.line;
-        let focus_col = colors.focus;
-        let bg_col = colors.background;
-        let hover_bg = colors.hover_background;
-        let btn_hover_bg = colors.button_hover_background;
-        let text_col = colors.text;
-        let up_col = to_hsla(term_ui::number_stepper_arrow_color(
-            ui,
-            dark,
-            at_max,
-            field_focused,
-            box_hovered,
-            up_hovered,
-        ));
-        let dn_col = to_hsla(term_ui::number_stepper_arrow_color(
-            ui,
-            dark,
-            at_min,
-            field_focused,
-            box_hovered,
-            dn_hovered,
-        ));
-
-        create_number_field(
-            SharedString::from(format!("dlg-{id_base}-box")),
-            width_px,
-            height_px,
-            bg_col,
-            if field_focused || box_hovered {
-                focus_col
-            } else {
-                line_col
-            },
-            focus_col,
-            hover_bg,
-        )
-        .relative()
-        .when(cfg!(test) && id_base == "pref-scrollback", |el| {
-            #[cfg(test)]
-            {
-                el.child(settings_button_probe(scrollback_probe))
-            }
-            #[cfg(not(test))]
-            {
-                el
-            }
-        })
-        .on_hover(cx.listener(move |this, hovered: &bool, _, dcx| {
-            if *hovered {
-                if this.hovered_stepper.map(|(i, _)| i) != Some(id_base) {
-                    this.hovered_stepper = Some((id_base, StepperHoverPart::Box));
-                    dcx.notify();
-                }
-            } else if this.hovered_stepper.map(|(i, _)| i) == Some(id_base) {
-                this.hovered_stepper = None;
-                dcx.notify();
-            }
-        }))
-        .on_click(cx.listener(move |this, _, window, dcx| {
-            window.focus(&this.focus_handle, dcx);
-            this.workbench.update(dcx, |wb, wcx| {
-                wb.start_number_edit(id_base, wcx);
-                wcx.notify();
-            });
-        }))
-        .on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, dcx| {
-            // A wheel over an unfocused field belongs to its scrollable parent.
-            if this.workbench.read(dcx).active_input != ActiveTextInput::NumberField(id_base)
-                || !this.focus_handle.is_focused(window)
-                || !window.is_window_active()
-            {
-                return;
-            }
-            let raw_y = match ev.delta {
-                ScrollDelta::Lines(pt) => pt.y,
-                ScrollDelta::Pixels(pt) => pt.y / px(18.0),
-            };
-            if raw_y.abs() >= 0.05 {
-                let mult = if ev.modifiers.shift { 10 } else { 1 };
-                let delta = if raw_y > 0.0 { mult } else { -mult };
-                let cb = step_wheel.clone();
-                this.workbench.update(dcx, |wb, wcx| {
-                    wb.commit_number_edit(wcx);
-                    cb(wb, delta, wcx);
-                    wb.start_number_edit(id_base, wcx);
+        let dark = wb.layout.theme_mode == MetroThemeMode::Dark;
+        let viewport = wb.number_viewport(ActiveTextInput::NumberField(id_base));
+        #[cfg(test)]
+        let overlay = (id_base == "pref-scrollback").then(|| {
+            settings_button_probe(self.scrollback_number_bounds.clone()).into_any_element()
+        });
+        #[cfg(not(test))]
+        let overlay: Option<gpui::AnyElement> = None;
+        let dialog = cx.entity();
+        let press_dialog = dialog.clone();
+        let step_dialog = dialog.clone();
+        let wheel_dialog = dialog;
+        let wheel_step = on_step.clone();
+        let wb_entity = self.workbench.clone();
+        let wb_drag = wb_entity.clone();
+        let wb_up = wb_entity.clone();
+        let focus_down = self.focus_handle.clone();
+        draft
+            .theme(ui, dark)
+            .id_base(format!("dlg-{id_base}"))
+            .value_id(format!(
+                "input-selection-{:?}-0",
+                ActiveTextInput::NumberField(id_base)
+            ))
+            .viewport(viewport)
+            .size(width_px, height_px)
+            .focused(field_focused)
+            .window_active(focus.window_active)
+            .caret_visible(caret_visible)
+            .limits(at_min, at_max)
+            .unit_suffix(unit_suffix)
+            .overlay(overlay)
+            .on_down(move |pos, ev, window, app| {
+                window.focus(&focus_down, app);
+                wb_entity.update(app, |this, cx| {
+                    let previous = this.active_input == ActiveTextInput::NumberField(id_base);
+                    this.start_number_edit(id_base, cx);
+                    if let Some(draft) = this.number_fields.get_mut(id_base) {
+                        let cursor = pos.min(draft.text().len());
+                        if ev.click_count >= 2 {
+                            let len = draft.text().len();
+                            draft.set_selection(0, len);
+                        } else {
+                            if !ev.modifiers.shift || !previous {
+                                draft.set_anchor(cursor);
+                            }
+                            draft.set_cursor(cursor);
+                        }
+                    }
+                    this.edit_dragging = ev.click_count < 2;
+                    this.reset_caret();
+                    cx.notify();
                 });
-            }
-            dcx.stop_propagation();
-        }))
-        .child(
-            create_number_value_area()
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .overflow_hidden()
-                        .child(self.workbench.read(cx).interactive_edit_value(
-                            ActiveTextInput::NumberField(id_base),
-                            format!("{}{}", value_before, value_after),
-                            0,
-                            term_ui::render_number_value(
-                                value_before,
-                                value_after,
-                                term_ui::visible_selection(
-                                    field_focused,
-                                    focus.window_active,
-                                    value_selected,
-                                ),
-                                caret_visible,
-                                text_col,
-                                to_hsla(ui.caret),
-                                to_hsla(ui.control_focus),
-                            ),
-                            self.workbench.clone(),
-                            self.focus_handle.clone(),
-                        )),
-                )
-                .when_some(unit_suffix, |el, u| {
-                    el.child(
-                        div()
-                            .text_size(term_ui::ui_text_size(11.0))
-                            .text_color(to_hsla(ui.muted))
-                            .child(u),
-                    )
-                }),
-        )
-        .child(
-            create_number_stepper(
-                if dark { 16.0 } else { 17.0 },
-                line_col,
-                if dark {
-                    gpui::transparent_black()
-                } else {
-                    to_hsla(ui.control_hover)
-                },
-            )
-            .child(
-                create_number_step(SharedString::from(format!("dlg-{id_base}-up")))
-                    .when(!at_max, |el| {
-                        el.cursor_pointer()
-                            .hover(move |s| s.bg(btn_hover_bg))
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, dcx| {
-                                this.hovered_stepper = Some((
-                                    id_base,
-                                    if *hovered {
-                                        StepperHoverPart::Up
-                                    } else {
-                                        StepperHoverPart::Box
-                                    },
-                                ));
-                                dcx.notify();
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, window, dcx| {
-                                    window.focus(&this.focus_handle, dcx);
-                                    let mult = if ev.modifiers.shift { 10 } else { 1 };
-                                    let cb = step_up.clone();
-                                    this.workbench.update(dcx, |wb, wcx| {
-                                        wb.commit_number_edit(wcx);
-                                        cb(wb, mult, wcx);
-                                        wb.start_number_edit(id_base, wcx);
-                                    });
-                                    dcx.stop_propagation();
-                                }),
-                            )
-                    })
-                    .child(create_icon(IconName::StepperUp, 9.0, up_col)),
-            )
-            .child(div().w_full().h(px(1.0)).bg(line_col))
-            .child(
-                create_number_step(SharedString::from(format!("dlg-{id_base}-dn")))
-                    .when(!at_min, |el| {
-                        el.cursor_pointer()
-                            .hover(move |s| s.bg(btn_hover_bg))
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, dcx| {
-                                this.hovered_stepper = Some((
-                                    id_base,
-                                    if *hovered {
-                                        StepperHoverPart::Down
-                                    } else {
-                                        StepperHoverPart::Box
-                                    },
-                                ));
-                                dcx.notify();
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, window, dcx| {
-                                    window.focus(&this.focus_handle, dcx);
-                                    let mult = if ev.modifiers.shift { -10 } else { -1 };
-                                    let cb = step_dn.clone();
-                                    this.workbench.update(dcx, |wb, wcx| {
-                                        wb.commit_number_edit(wcx);
-                                        cb(wb, mult, wcx);
-                                        wb.start_number_edit(id_base, wcx);
-                                    });
-                                    dcx.stop_propagation();
-                                }),
-                            )
-                    })
-                    .child(create_icon(IconName::StepperDown, 9.0, dn_col)),
-            ),
-        )
+            })
+            .on_drag(move |pos, app| {
+                wb_drag.update(app, |this, cx| {
+                    if this.edit_dragging
+                        && this.active_input == ActiveTextInput::NumberField(id_base)
+                        && let Some(draft) = this.number_fields.get_mut(id_base)
+                    {
+                        draft.set_cursor(pos.min(draft.text().len()));
+                        this.reset_caret();
+                        cx.notify();
+                    }
+                });
+            })
+            .on_up(move |app| {
+                wb_up.update(app, |this, _| this.edit_dragging = false);
+            })
+            .on_press(move |window, app| {
+                press_dialog.update(app, |this, dcx| {
+                    window.focus(&this.focus_handle, dcx);
+                    this.workbench.update(dcx, |wb, wcx| {
+                        wb.start_number_edit(id_base, wcx);
+                        wcx.notify();
+                    });
+                });
+            })
+            .on_step(move |up, shift, window, app| {
+                let mult = if shift { 10 } else { 1 };
+                let delta = if up { mult } else { -mult };
+                let cb = on_step.clone();
+                step_dialog.update(app, |this, dcx| {
+                    window.focus(&this.focus_handle, dcx);
+                    this.workbench.update(dcx, |wb, wcx| {
+                        wb.commit_number_edit(wcx);
+                        cb(wb, delta, wcx);
+                        wb.start_number_edit(id_base, wcx);
+                    });
+                });
+            })
+            .on_wheel(move |raw_y, shift, window, app| {
+                let mut handled = false;
+                wheel_dialog.update(app, |this, dcx| {
+                    if this.workbench.read(dcx).active_input
+                        != ActiveTextInput::NumberField(id_base)
+                        || !this.focus_handle.is_focused(window)
+                        || !window.is_window_active()
+                    {
+                        return;
+                    }
+                    handled = true;
+                    if raw_y.abs() >= 0.05 {
+                        let mult = if shift { 10 } else { 1 };
+                        let delta = if raw_y > 0.0 { mult } else { -mult };
+                        let cb = wheel_step.clone();
+                        this.workbench.update(dcx, |wb, wcx| {
+                            wb.commit_number_edit(wcx);
+                            cb(wb, delta, wcx);
+                            wb.start_number_edit(id_base, wcx);
+                        });
+                    }
+                });
+                handled
+            })
     }
 
     pub(in crate::shell) fn render_command_palette_body(
@@ -260,16 +155,13 @@ impl MetroDialogWindow {
         let is_search_focused = wb.field_focused(focus, ActiveTextInput::PaletteSearch);
         let commands = Self::palette_commands(wb, &*cx);
 
-        create_dialog_body()
-            .child(
-                create_dialog_content()
-                    .child(
-                        create_dialog_scroll_content("dlg-palette-scroll")
+        Dialog::new(&ui)
+            .scroll("dlg-palette-scroll")
                             .track_scroll(&self.scroll_handle)
                             .on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| cx.notify()))
                             .gap(px(4.0))
                             .child(
-                                create_form_field(
+                                form_field_surface(
                                     div()
                                         .id("palette-search-input")
                                         .relative()
@@ -295,7 +187,8 @@ impl MetroDialogWindow {
                                     this.workbench.update(dcx, |wb, wcx| {
                                         wb.commit_number_edit(wcx);
                                         wb.active_input = ActiveTextInput::PaletteSearch;
-                                        wb.edit_field = ActiveTextInput::None;
+                                        wb.palette_query.move_to_end();
+                                        wb.palette_query.clear_marked();
                                         wb.reset_caret();
                                         wcx.notify();
                                     });
@@ -305,20 +198,16 @@ impl MetroDialogWindow {
                                     14.0,
                                     to_hsla(ui.muted),
                                 )))
-                                .child(wb.interactive_edit_value(
+                                .child(wb.text_field(
+                                    focus,
                                     ActiveTextInput::PaletteSearch,
                                     query_raw.clone(),
+                                    if query_raw.is_empty() && !is_search_focused {
+                                        "输入命令名称检索…".to_string()
+                                    } else {
+                                        query_raw.clone()
+                                    },
                                     0,
-                                    wb.edit_value_view(
-                                        focus,
-                                        ActiveTextInput::PaletteSearch,
-                                        &query_raw,
-                                        if query_raw.is_empty() && !is_search_focused {
-                                            "输入命令名称检索…"
-                                        } else {
-                                            &query_raw
-                                        },
-                                    ),
                                     self.workbench.clone(),
                                     self.focus_handle.clone(),
                                 )),
@@ -362,14 +251,11 @@ impl MetroDialogWindow {
                                                     .text_color(to_hsla(ui.muted))
                                                     .child(shortcut),
                                             )
-                                    }),
-                            ),
-                    )
-                    .child(self.render_dialog_scrollbar(&ui, cx)),
-            )
-            .child(
-                create_dialog_footer(&ui).child(
-                    create_dialog_secondary_button("palette-close", &ui)
+                                    }))
+                    .scrollbar(self.render_dialog_scrollbar(&ui, cx))
+            .footer(
+                DialogFooter::new(&ui).child(
+                    Button::secondary("palette-close", &ui)
                         .on_click(cx.listener(|this, _, window, dcx| this.close_self(window, dcx)))
                         .child(i18n("Close")),
                 ),

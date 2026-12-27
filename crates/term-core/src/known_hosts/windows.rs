@@ -11,7 +11,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Credentials::{
     CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW,
-    CredFree, CredReadW, CredWriteW,
+    CredDeleteW, CredFree, CredReadW, CredWriteW,
 };
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
@@ -137,6 +137,36 @@ fn write_pin(name: &mut [u16], key: &PublicKey) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+pub(super) fn fingerprint(
+    directory: &Path,
+    host: &str,
+    port: u16,
+) -> io::Result<Option<String>> {
+    let host = normalize_host(host, port)?;
+    let id = slot(directory, &host, port);
+    let _guard = MutexGuard::acquire(&id)?;
+    let name = wide(&format!("MetroTerm.SshHostPin.v1.{id}"));
+    Ok(read_pin(&name)?
+        .map(|key| key.fingerprint(ssh_key::HashAlg::Sha256).to_string()))
+}
+
+pub(super) fn remove(directory: &Path, host: &str, port: u16) -> io::Result<bool> {
+    let host = normalize_host(host, port)?;
+    let id = slot(directory, &host, port);
+    let _guard = MutexGuard::acquire(&id)?;
+    let name = wide(&format!("MetroTerm.SshHostPin.v1.{id}"));
+    // SAFETY: name is NUL terminated and lives through the call.
+    if unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    Ok(true)
 }
 
 pub(super) fn verify(

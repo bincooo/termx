@@ -5,7 +5,7 @@
 //! rhythm. Whether a caret may actually be drawn is decided by
 //! [`caret_visible`] / [`CaretFocus`] from render-time focus facts.
 
-use gpui::{FocusHandle, Window};
+use gpui::{Context, FocusHandle, Window};
 
 /// Visible/hidden phase of an input caret. Initial state is visible so a
 /// freshly focused field shows its caret immediately.
@@ -38,9 +38,42 @@ impl CaretBlink {
         self.visible = !self.visible;
     }
 
+    /// One global-tick step for a host whose input is `active`: flips the
+    /// phase only then and reports whether it flipped, so callers notify
+    /// exactly when the phase changed.
+    pub fn tick_if(&mut self, active: bool) -> bool {
+        if active {
+            self.visible = !self.visible;
+            true
+        } else {
+            false
+        }
+    }
+
     #[must_use]
     pub const fn visible(&self) -> bool {
         self.visible
+    }
+
+    /// One global-tick step for a host whose input is `active`, notifying
+    /// `cx` exactly when the phase flipped — the whole body of every
+    /// panel's `tick_caret`.
+    pub fn tick_notify<V: 'static>(&mut self, active: bool, cx: &mut Context<V>) {
+        if self.tick_if(active) {
+            cx.notify();
+        }
+    }
+
+    /// Whether a caret owned by this blink may be painted for a field whose
+    /// active flag is `field_active`: delegates to
+    /// [`CaretFocus::caret_paintable`] with this blink's phase.
+    pub fn paintable(
+        &self,
+        focus: CaretFocus,
+        field_active: bool,
+        selection: Option<(usize, usize)>,
+    ) -> bool {
+        focus.caret_paintable(field_active, selection, self.visible)
     }
 }
 

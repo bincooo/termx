@@ -32,22 +32,15 @@ impl MetroDialogWindow {
             self.folder_picker_scroll.scroll_to_item(index);
         }
         self.session_popup = Some(SessionPopup::Folder);
-        self.show_folder_popup(window, cx);
-    }
-
-    pub(in crate::shell) fn show_folder_popup(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_select_popup(DialogSelectPopup::Folder, window, cx);
+        let _ = window;
     }
 
     pub(in crate::shell) fn handle_folder_picker_key(
         &mut self,
-        key: &str,
+        ks: &gpui::Keystroke,
         cx: &mut Context<Self>,
     ) -> bool {
+        let key = ks.key.as_str();
         if self.session_popup != Some(SessionPopup::Folder) {
             return false;
         }
@@ -60,35 +53,39 @@ impl MetroDialogWindow {
             .position(|r| r.id == self.folder_picker_highlight)
             .unwrap_or(0);
         let row = &rows[index];
-        match key {
-            "up" => self.folder_picker_highlight = rows[index.saturating_sub(1)].id.clone(),
-            "down" => {
+        match () {
+            _ if term_ui::event::is_up_key(ks) => self.folder_picker_highlight = rows[index.saturating_sub(1)].id.clone(),
+            _ if term_ui::event::is_down_key(ks) => {
                 self.folder_picker_highlight = rows[(index + 1).min(rows.len() - 1)].id.clone()
             }
-            "home" => self.folder_picker_highlight = rows[0].id.clone(),
-            "end" => self.folder_picker_highlight = rows[rows.len() - 1].id.clone(),
-            "right" if row.has_children => {
+            _ if term_ui::event::is_home_key(ks) => self.folder_picker_highlight = rows[0].id.clone(),
+            _ if term_ui::event::is_end_key(ks) => self.folder_picker_highlight = rows[rows.len() - 1].id.clone(),
+            _ if matches!(key, "right" | "arrowright") && row.has_children => {
                 if !self.folder_picker_folded.remove(&row.id) && index + 1 < rows.len() {
                     self.folder_picker_highlight = rows[index + 1].id.clone();
                 }
             }
-            "left" => {
+            _ if matches!(key, "left" | "arrowleft") => {
                 if row.has_children && !self.folder_picker_folded.contains(&row.id) {
                     self.folder_picker_folded.insert(row.id.clone());
                 } else if let Some(parent) = &row.parent {
                     self.folder_picker_highlight = parent.clone();
                 }
             }
-            "enter" | "return" | "space" => {
+            _ if term_ui::event::is_activation_key(ks) => {
                 let selected = self.folder_picker_highlight.clone();
                 self.workbench.update(cx, |wb, wcx| {
+                    let old = wb.draft_state.draft_parent_folder.clone();
+                    if old != selected {
+                        wb.record_value_change(ValueField::NsFolderSelect, ValueUndo::OptText(old));
+                    }
                     wb.draft_state.draft_parent_folder = selected;
                     wb.active_input = ActiveTextInput::None;
                     wcx.notify();
                 });
                 self.session_popup = None;
             }
-            "tab" => {
+            _ if term_ui::event::is_tab_key(ks) => {
                 self.session_popup = None;
                 cx.notify();
                 return false;
@@ -175,7 +172,7 @@ impl MetroDialogWindow {
                     .into_any_element(),
             );
         }
-        create_select_option(
+        select_option(
             SharedString::from(format!(
                 "folder-picker-row-{}",
                 id.as_deref().unwrap_or("root")
@@ -197,6 +194,10 @@ impl MetroDialogWindow {
             this.session_popup = None;
             let id = id.clone();
             this.workbench.update(dcx, |wb, wcx| {
+                let old = wb.draft_state.draft_parent_folder.clone();
+                if old != id {
+                    wb.record_value_change(ValueField::NsFolderSelect, ValueUndo::OptText(old));
+                }
                 wb.draft_state.draft_parent_folder = id;
                 wb.active_input = ActiveTextInput::None;
                 wcx.notify();

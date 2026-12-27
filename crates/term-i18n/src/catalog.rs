@@ -503,7 +503,7 @@ catalog! {
     "Default" => "默认",
     "Default (follow theme)" => "默认（跟随主题）",
     "Default session settings..." => "默认会话设置...",
-    "Default: ~/.metroterm/logs/metroterm.log" => "留空时使用 ~/.metroterm/logs/metroterm.log",
+    "Default: ~/.termx.d/logs/metroterm.log" => "留空时使用 ~/.termx.d/logs/metroterm.log",
     "Delete" => "删除",
     "Delete folder" => "删除文件夹",
     "Delete session profile" => "删除会话配置",

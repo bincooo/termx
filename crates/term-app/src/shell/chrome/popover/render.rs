@@ -267,7 +267,7 @@ impl Workbench {
             menu_width,
         );
         Some(
-            term_ui::create_menu_panel("popover-terminal-text", ui)
+            term_ui::MenuPanel::new("popover-terminal-text", ui)
                 .occlude()
                 .absolute()
                 .left(px(x))
@@ -279,7 +279,7 @@ impl Workbench {
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
-                    term_ui::create_menu_scroll_content("terminal-text-menu-scroll").children(
+                    term_ui::MenuScrollContent::new("terminal-text-menu-scroll").children(
                         terminal_text_menu_entries(
                             "terminal-text-menu-item",
                             selected,
@@ -407,7 +407,7 @@ impl Workbench {
         let slide_dir = if opens_down { -5.0_f32 } else { 5.0_f32 };
         let row =
             |action: usize, icon: Option<IconName>, label: &'static str, hint: &'static str| {
-                create_menu_row(
+                MenuRow::new(
                     ("terminal-more-menu-item", action),
                     gpui::transparent_black(),
                 )
@@ -446,7 +446,7 @@ impl Workbench {
                 }))
             };
         Some(
-            term_ui::create_menu_panel("popover-terminal-more", ui)
+            term_ui::MenuPanel::new("popover-terminal-more", ui)
                 .occlude()
                 .absolute()
                 .top(px(top_y))
@@ -571,7 +571,7 @@ impl Workbench {
         let can_split = self.can_split_pane(zone, pane_idx);
 
         Some(
-            term_ui::create_menu_panel("popover-pane-settings", ui)
+            term_ui::MenuPanel::new("popover-pane-settings", ui)
                 .occlude()
                 .absolute()
                 .top(px(top_y))
@@ -589,7 +589,7 @@ impl Workbench {
                             }))
                         }),
                 )
-                .child(create_menu_separator(ui))
+                .child(MenuSeparator::new(ui))
                 .children(self.panel_registry.switcher().into_iter().enumerate().map(
                     |(i, plugin)| {
                         let view = plugin.view();
@@ -639,10 +639,10 @@ impl Workbench {
         let ui = &self.theme.ui;
         let m = &self.theme.metrics;
 
-        let menu_h = create_select_menu_height_at_scale(3, window.scale_factor());
+        let menu_h = select_menu_height_at_scale(3, window.scale_factor());
         let bounds = self.monitor_panel.read(&*cx).interval_bounds();
         let (left, width, top, actual_h, _) = if let Some(b) = bounds {
-            create_select_popup_rect_fit(
+            select_popup_rect_fit(
                 b.origin.x / px(1.0) - content_left,
                 b.origin.y / px(1.0) - content_top,
                 b.size.width / px(1.0),
@@ -688,7 +688,7 @@ impl Workbench {
         let m = &self.theme.metrics;
         let anim_seq = self.menu_state.menu_anim_seq;
 
-        let menu_h = create_select_menu_height_at_scale(
+        let menu_h = select_menu_height_at_scale(
             term_sender::SenderTargetMode::ALL.len(),
             window.scale_factor(),
         );

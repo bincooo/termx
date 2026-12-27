@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
-use term_panel_api::{PANEL_STATE_SETTINGS, PanelState};
+use term_core::panel_api::{PANEL_STATE_SETTINGS, PanelState};
 use term_ui::SelectScrollState;
 
 pub struct State {
@@ -21,7 +21,7 @@ pub struct State {
     pub interval_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub select_scroll: SelectScrollState,
     pub search_open: bool,
-    pub query: String,
+    pub query: term_ui::TextField<'static>,
     pub sort_memory: bool,
     pub selected_process: Option<(u32, u64)>,
     pub process_target: Option<MonitorProcessTarget>,
@@ -43,7 +43,7 @@ impl State {
             interval_bounds: Rc::new(Cell::new(None)),
             select_scroll: SelectScrollState::default(),
             search_open: false,
-            query: String::new(),
+            query: term_ui::TextField::default(),
             sort_memory: false,
             selected_process: None,
             process_target: None,
@@ -60,7 +60,7 @@ impl State {
             None,
             Some(serde_json::json!({
                 "interval_secs": self.interval_secs,
-                "query": self.query,
+                "query": self.query.text(),
                 "sort_memory": self.sort_memory,
             })),
         )
@@ -80,7 +80,7 @@ impl State {
             self.interval_secs = value.clamp(1, 5);
         }
         if let Some(value) = settings.get("query").and_then(Value::as_str) {
-            self.query = value.to_string();
+            self.query.set_text(value);
         }
         if let Some(value) = settings.get("sort_memory").and_then(Value::as_bool) {
             self.sort_memory = value;

@@ -118,6 +118,12 @@ impl Workbench {
         self.cancel_shortcut_prefix();
         self.tmux_resize_repeat = None;
         self.notify_filer_tab_changed(cx);
+        // Compute the themed destination theme up front: moving a tab must
+        // keep the custom terminal scheme, not fall back to the mode default.
+        let dest_theme = self.windows[target]
+            .state
+            .as_ref()
+            .map(|state| self.themed(MetroTheme::for_mode(state.layout.theme_mode)));
         let target_state = self.windows[target]
             .state
             .as_mut()
@@ -133,7 +139,9 @@ impl Workbench {
             _ => target_state.terminal_split = Some(TerminalSplit::leaf(moved.id.clone())),
         }
         moved.primary_view.update(cx, |view, vcx| {
-            view.set_theme(MetroTheme::for_mode(target_state.layout.theme_mode), vcx);
+            if let Some(theme) = dest_theme {
+                view.set_theme(theme, vcx);
+            }
             view.set_font_size(target_state.layout.font_size_px, vcx);
             view.gutter_mode = target_state.layout.gutter_mode;
             view.highlight_keywords = target_state.layout.highlight_keywords;
@@ -256,11 +264,10 @@ impl Workbench {
             | WindowDialog::ReplaceExport => None,
         };
         if let Some(name) = name {
-            self.window_name_draft = name;
+            let len = name.len();
+            self.window_name_draft.set_text(name);
             self.active_input = ActiveTextInput::WindowName;
-            self.edit_field = ActiveTextInput::None;
-            self.init_edit_selection(&*cx);
-            self.edit_anchor = 0;
+            self.window_name_draft.set_selection(0, len);
             self.reset_caret();
         } else {
             self.active_input = ActiveTextInput::None;

@@ -127,9 +127,11 @@ impl Workbench {
                     .children(TopMenu::ALL.into_iter().enumerate().map(|(idx, menu)| {
                         let is_open = self.menu_state.open_menu == Some(menu);
                         let bounds_probe = self.menu_state.top_menu_bounds[idx].clone();
-                        with_metro_tooltip(
-                            div()
-                                .id(("menu-top", idx))
+                        Button::new(("menu-top", idx), if is_open {
+                                    menu_hover
+                                } else {
+                                    gpui::transparent_black()
+                                }, to_hsla(ui.menu_item_ink), menu_hover, menu_hover).tab_stop(false).px(px(0.0)).active_bg(to_hsla(ui.active)).tooltip(i18n_args("{menu} menu", &[("menu", i18n(menu.label_en()))]), ui,)
                                 .relative()
                                 .child(
                                     canvas(
@@ -147,16 +149,8 @@ impl Workbench {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .bg(if is_open {
-                                    menu_hover
-                                } else {
-                                    gpui::transparent_black()
-                                })
                                 .text_size(term_ui::ui_text_size(11.5))
                                 .font_weight(gpui::FontWeight::NORMAL)
-                                .text_color(to_hsla(ui.menu_item_ink))
-                                .hover(move |s| s.bg(menu_hover))
-                                .active(|s| s.bg(to_hsla(ui.active)))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.active_popover = None;
@@ -171,10 +165,7 @@ impl Workbench {
                                     }
                                     cx.notify();
                                 }))
-                                .child(menu.display_label()),
-                            i18n_args("{menu} menu", &[("menu", i18n(menu.label_en()))]),
-                            ui,
-                        )
+                                .child(menu.display_label())
                     })),
             )
             .child(
@@ -184,26 +175,25 @@ impl Workbench {
                     .flex()
                     .items_stretch()
                     .gap(px(2.0))
-                    .child(with_metro_tooltip(
-                        div()
-                            .id("menu-tool-search")
+                    .child(Button::new("menu-tool-search", if is_search_open {
+                                to_hsla(ui.active)
+                            } else {
+                                gpui::transparent_black()
+                            }, if is_search_open {
+                                to_hsla(ui.active)
+                            } else {
+                                gpui::transparent_black()
+                            }, to_hsla(ui.hover), to_hsla(ui.hover)).tab_stop(false).px(px(0.0)).active_bg(to_hsla(ui.active)).tooltip(i18n("Command palette (Ctrl+Shift+P)"), ui,)
                             .w(px(28.0))
                             .h_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .bg(if is_search_open {
-                                to_hsla(ui.active)
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .hover(|s| s.bg(to_hsla(ui.hover)))
-                            .active(|s| s.bg(to_hsla(ui.active)))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_modal_window(ActiveModal::CommandPalette, cx);
                             }))
-                            .child(create_icon(
+                            .leading_icon(
                                 IconName::Search,
                                 14.0,
                                 to_hsla(if is_search_open {
@@ -211,24 +201,15 @@ impl Workbench {
                                 } else {
                                     ui.menu_item_ink
                                 }),
-                            )),
-                        i18n("Command palette (Ctrl+Shift+P)"),
-                        ui,
-                    ))
-                    .child(with_metro_tooltip(
-                        div()
-                            .id("menu-tool-tunnels")
+                            ))
+                    .child(Button::new("menu-tool-tunnels", gpui::transparent_black(), to_hsla(ui.menu_item_ink), to_hsla(ui.hover), to_hsla(ui.hover)).tab_stop(false).active_bg(to_hsla(ui.active)).hover_text_color(to_hsla(ui.ink)).tooltip(i18n("SSH forwarding tunnels"), ui,)
                             .px(px(7.0))
                             .h_full()
-                            .bg(gpui::transparent_black())
-                            .hover(|s| s.bg(to_hsla(ui.hover)).text_color(to_hsla(ui.ink)))
-                            .active(|s| s.bg(to_hsla(ui.active)))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
                             .text_size(term_ui::ui_text_size(11.5))
-                            .text_color(to_hsla(ui.menu_item_ink))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_popovers();
                                 if this.is_dock_view_visible(DockPanelView::Tunnels) {
@@ -244,32 +225,24 @@ impl Workbench {
                                 }
                                 cx.notify();
                             }))
-                            .child(create_icon(
+                            .leading_icon(
                                 IconName::Tunnel,
                                 14.0,
                                 to_hsla(ui.menu_item_ink),
-                            ))
-                            .child(i18n("Tunnels")),
-                        i18n("SSH forwarding tunnels"),
-                        ui,
-                    ))
-                    .child(with_metro_tooltip(
-                        div()
-                            .id("menu-tool-focus")
+                            )
+                            .child(i18n("Tunnels")))
+                    .child(Button::new("menu-tool-focus", to_hsla(focus_colors.base), to_hsla(focus_colors.ink), to_hsla(focus_colors.hover), to_hsla(focus_colors.hover)).tab_stop(false).active_bg(to_hsla(focus_colors.pressed)).hover_text_color(to_hsla(focus_colors.hover_ink)).tooltip(i18n(if self.layout.focus_mode {
+                            "Exit focus mode (Ctrl+Shift+F)"
+                        } else {
+                            "Enter focus mode (Ctrl+Shift+F)"
+                        }), ui,)
                             .px(px(7.0))
                             .h_full()
-                            .bg(to_hsla(focus_colors.base))
-                            .hover(move |s| {
-                                s.bg(to_hsla(focus_colors.hover))
-                                    .text_color(to_hsla(focus_colors.hover_ink))
-                            })
-                            .active(move |s| s.bg(to_hsla(focus_colors.pressed)))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
                             .text_size(term_ui::ui_text_size(11.5))
-                            .text_color(to_hsla(focus_colors.ink))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.close_popovers();
                                 this.toggle_focus_mode(window, cx);
@@ -281,19 +254,12 @@ impl Workbench {
                                     this.open_focus_settings(window, cx);
                                 }),
                             )
-                            .child(create_icon(
+                            .leading_icon(
                                 IconName::Focus,
                                 14.0,
                                 to_hsla(focus_colors.ink),
-                            ))
-                            .child(i18n("Focus mode")),
-                        i18n(if self.layout.focus_mode {
-                            "Exit focus mode (Ctrl+Shift+F)"
-                        } else {
-                            "Enter focus mode (Ctrl+Shift+F)"
-                        }),
-                        ui,
-                    )),
+                            )
+                            .child(i18n("Focus mode"))),
             )
     }
 
@@ -416,7 +382,7 @@ impl Workbench {
         menu_h: f32,
         win_h: f32,
     ) -> (f32, f32, f32, f32, bool) {
-        create_select_popup_rect_fit(bx, by, bw, bh, menu_h, win_h)
+        select_popup_rect_fit(bx, by, bw, bh, menu_h, win_h)
     }
 
     pub(in crate::shell) fn build_top_menu_rows(&self, menu: TopMenu, cx: &App) -> Vec<TopMenuRow> {
