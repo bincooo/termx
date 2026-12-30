@@ -6,7 +6,7 @@ use crate::theme::to_hsla;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     ElementId, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    Styled, div, px,
 };
 
 /// Shared geometry and appearance for select controls and their detached menus.

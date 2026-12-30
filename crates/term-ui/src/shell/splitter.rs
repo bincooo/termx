@@ -1,10 +1,10 @@
-//! Splitter drag state and drag handles. The state machine (targets and
-//! position-to-ratio transitions) lives here; hosts apply the resulting
-//! geometry to their own layout state from their mouse-move handlers.
+//! Splitter drag handles. PanelView owns panel drag sessions and emits typed
+//! resize events to its parent; other hosts can use [`DragTarget::ratio_at`]
+//! for ratio-based split panes.
 //!
 //! A drag session starts from a splitter's `on_start` callback (or a host's
-//! own resize handle), advances through [`DragTarget::ratio_at`] for split
-//! panes, and ends when the host clears its target on mouse-up.
+//! own resize handle). The host receiving the typed event applies and persists
+//! the resulting layout geometry.
 use std::rc::Rc;
 
 use gpui::{
