@@ -1,6 +1,11 @@
 //! A menu item describes what is shown; its host owns selection and window events.
+
+use gpui::{px, ElementId, Hsla, InteractiveElement, ParentElement, SharedString, Styled, div};
+use gpui::prelude::FluentBuilder;
 use crate::layout::h_stack;
-use super::*;
+use crate::menus::menu_row;
+use crate::primitives::{tinted_icon, IconName};
+use crate::theme::to_hsla;
 
 #[derive(Clone)]
 pub struct MenuItem<A, S> {

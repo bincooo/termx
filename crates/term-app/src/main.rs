@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gpui::{
-    AppContext, Bounds, Focusable, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowOptions, point, px, size,
 };
 use log::info;
@@ -91,7 +91,7 @@ fn main() -> Result<()> {
                 let _ = weak_view.update(cx, |main_view, wcx| main_view.request_exit(window, wcx));
                 false
             });
-            let fh = view.read(cx).focus_handle(cx);
+            let fh = view.read(cx).focus_handle.clone();
             window.focus(&fh, cx);
             view
         });

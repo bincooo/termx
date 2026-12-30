@@ -2,9 +2,7 @@
 use super::geometry::MENU_PANEL_PADDING;
 use crate::layout::v_stack;
 use crate::theme::to_hsla;
-use gpui::{
-    BoxShadow, ElementId, SharedString, StatefulInteractiveElement, Styled, point, px,
-};
+use gpui::{point, px, BoxShadow, ElementId, InteractiveElement, SharedString, Styled};
 
 /// Floating menu drop shadow matching `--menu-shadow`.
 #[must_use]
