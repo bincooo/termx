@@ -1,0 +1,22 @@
+{
+  "font": {
+    "size_status": "Terminal font size {size}px"
+  },
+  "lock": {
+    "screen_tip": "Lock screen (right-click to set password)"
+  },
+  "theme": {
+    "dark": "Dark",
+    "gold": "Gold",
+    "gold_name": "Gold theme",
+    "light": "Light",
+    "switch_tip": "Switch interface theme (current: {theme})",
+    "switched": "Switched theme: {theme}"
+  },
+  "window": {
+    "close": "Close window",
+    "maximize": "Maximize",
+    "minimize": "Minimize",
+    "restore": "Restore"
+  }
+}

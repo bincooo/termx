@@ -1,0 +1,22 @@
+{
+  "font": {
+    "size_status": "终端字号 {size}px"
+  },
+  "lock": {
+    "screen_tip": "锁定屏幕（右键设置密码）"
+  },
+  "theme": {
+    "dark": "深色",
+    "gold": "金色",
+    "gold_name": "黑金",
+    "light": "浅色",
+    "switch_tip": "切换界面主题 (当前: {theme})",
+    "switched": "已切换主题: {theme}"
+  },
+  "window": {
+    "close": "关闭窗口",
+    "maximize": "最大化",
+    "minimize": "最小化",
+    "restore": "向下还原"
+  }
+}

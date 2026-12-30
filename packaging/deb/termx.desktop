@@ -1,0 +1,17 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=termx
+Name[zh_CN]=termx
+GenericName=Terminal Workbench (GPUI)
+GenericName[zh_CN]=终端工作台 (GPUI)
+Comment=High-performance terminal workbench powered by Rust and GPUI
+Comment[zh_CN]=基于 Rust 与 GPUI 构建的现代锐角 TermX 终端工作台
+Exec=/usr/bin/termx
+TryExec=/usr/bin/termx
+Icon=termx
+Terminal=false
+Categories=System;TerminalEmulator;Utility;
+Keywords=terminal;ssh;sftp;serial;pty;gpui;termx;
+StartupNotify=true
+StartupWMClass=termx
