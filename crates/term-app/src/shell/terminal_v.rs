@@ -565,7 +565,6 @@ fn toolbar_button(
 pub struct TerminalView {
     tabs: Vec<TerminalTab>,
     active_tab: usize,
-    next_tab_id: usize,
     scheme: TerminalScheme,
     tab_scroll: ScrollHandle,
     terminal_scroll: TerminalScrollState,
@@ -613,7 +612,6 @@ impl TerminalView {
         Self {
             tabs: vec![tab],
             active_tab: 0,
-            next_tab_id: 1,
             scheme,
             tab_scroll: ScrollHandle::new(),
             terminal_scroll: TerminalScrollState::default(),
@@ -662,38 +660,6 @@ impl TerminalView {
             let snapshot = tab.session.snapshot();
             tab.snapshot = snapshot;
         }
-        let focus = self.focus_handle.clone();
-        window.focus(&focus, cx);
-        cx.notify();
-    }
-
-    fn create_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let session = local_session(self.scheme.clone());
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
-        let base = {
-            let profile = session.profile();
-            if profile.name.is_empty() {
-                profile.endpoint()
-            } else {
-                profile.name.clone()
-            }
-        };
-        let title = if self.tabs.iter().all(|tab| tab.title != base) {
-            base
-        } else {
-            (2..)
-                .map(|number| format!("{base} ({number})"))
-                .find(|candidate| self.tabs.iter().all(|tab| tab.title != *candidate))
-                .unwrap_or(base)
-        };
-        let mut tab = TerminalTab::new(id, session);
-        tab.title = title;
-        self.marked_text.clear();
-        self.terminal_scroll.reset();
-        self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
-        self.tab_scroll.scroll_to_item(self.active_tab);
         let focus = self.focus_handle.clone();
         window.focus(&focus, cx);
         cx.notify();
@@ -1661,28 +1627,7 @@ impl Render for TerminalView {
                 .min_w_0()
                 .min_h_0()
                 .w_full()
-                .flex()
-                .items_center()
-                .justify_center()
                 .bg(background)
-                .child(
-                    div()
-                        .id("terminal-empty-new")
-                        .h(px(28.0))
-                        .px(px(14.0))
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .bg(to_hsla(ui.control_bg))
-                        .border_1()
-                        .border_color(to_hsla(ui.control_line))
-                        .text_color(to_hsla(ui.ink))
-                        .text_size(ui_text_size(12.0))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.create_tab(window, cx);
-                        }))
-                        .child(i18n("New local terminal tab").to_owned()),
-                )
                 .into_any_element()
         };
 
