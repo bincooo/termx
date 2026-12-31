@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_channel::{Receiver, Sender, TryRecvError};
@@ -284,6 +284,8 @@ fn run_session(
 
     let mut buffer = [0_u8; 16 * 1024];
     let mut final_state = SessionState::Disconnected;
+    // PTY resize (SIGWINCH) pending a quiet period, set on every grid resize.
+    let mut pending_pty_resize: Option<(TerminalGridSize, Instant)> = None;
     'session: loop {
         // Commands are drained without blocking output processing.  A full
         // input queue applies backpressure to the caller instead of the UI.
@@ -308,11 +310,13 @@ fn run_session(
                     if let Err(error) = engine.resize(next_size) {
                         feed_error(&mut engine, &error.to_string());
                     }
-                    if let Some(active) = transport.as_mut()
-                        && let Err(error) = active.resize(next_size)
-                    {
-                        feed_error(&mut engine, &error.to_string());
-                    }
+                    // The grid reflows immediately above, but the PTY resize
+                    // is debounced: the shell redraws its prompt on every
+                    // SIGWINCH, so an interactive drag would splice one prompt
+                    // fragment per frame into the scrollback. The shell hears
+                    // the final size once it settles briefly.
+                    pending_pty_resize =
+                        Some((next_size, Instant::now() + Duration::from_millis(200)));
                     publish(&mut engine, &latest_frame, &event_tx);
                 }
                 Ok(SessionCommand::Scroll(lines)) => {
@@ -364,6 +368,20 @@ fn run_session(
                     break 'session;
                 }
             }
+        }
+
+        // Flush a settled PTY resize; each newer size resets the deadline.
+        let resize_due = pending_pty_resize
+            .is_some_and(|(_, deadline)| Instant::now() >= deadline);
+        if resize_due
+            && let Some((next_size, _)) = pending_pty_resize.take()
+        {
+            if let Some(active) = transport.as_mut()
+                && let Err(error) = active.resize(next_size)
+            {
+                feed_error(&mut engine, &error.to_string());
+            }
+            publish(&mut engine, &latest_frame, &event_tx);
         }
 
         if command_rx.is_closed() && command_rx.is_empty() {
