@@ -35,8 +35,6 @@ pub struct LayoutState {
     pub left_width: f32,
     pub right_width: f32,
     pub footer_height: f32,
-    #[serde(default)]
-    pub footer_upper_collapsed: bool,
     pub font_size_px: f32,
 }
 
@@ -53,7 +51,6 @@ impl Default for LayoutState {
             left_width: m.left_panel_default_width,
             right_width: m.right_panel_default_width,
             footer_height: m.footer_panel_default_height,
-            footer_upper_collapsed: false,
             font_size_px: m.terminal_font_size,
         }
     }

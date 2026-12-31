@@ -306,9 +306,6 @@ impl MainView {
             };
             if resize.size < minimum {
                 self.layout.set_panel_visible(resize.zone, false);
-                if resize.zone == PaneZone::Footer {
-                    self.layout.footer_upper_collapsed = false;
-                }
             } else {
                 self.layout.set_panel_visible(resize.zone, true);
                 match resize.zone {
@@ -316,7 +313,6 @@ impl MainView {
                     PaneZone::Right => self.layout.right_width = resize.size,
                     PaneZone::Footer => {
                         self.layout.footer_height = resize.size;
-                        self.layout.footer_upper_collapsed = false;
                     }
                 }
             }
@@ -361,16 +357,10 @@ impl MainView {
                     0.0
                 };
                 let proposed_footer_h = (geometry.height - status_h - y) - splitter_half;
-                let proposed_upper_h = (y - geometry.chrome_height) - splitter_half;
                 if proposed_footer_h < m.footer_panel_min_height {
                     self.layout.set_panel_visible(PaneZone::Footer, false);
-                    self.layout.footer_upper_collapsed = false;
-                } else if proposed_upper_h < m.panel_min_width {
-                    self.layout.set_panel_visible(PaneZone::Footer, true);
-                    self.layout.footer_upper_collapsed = true;
                 } else {
                     self.layout.set_panel_visible(PaneZone::Footer, true);
-                    self.layout.footer_upper_collapsed = false;
                     self.layout.footer_height = proposed_footer_h;
                     self.layout.clamp_sizes();
                 }
@@ -511,7 +501,6 @@ impl Render for MainView {
             }))
             .on_action(cx.listener(|this, _: &ToggleFooterPanel, _, cx| {
                 this.layout.set_panel_visible(PaneZone::Footer, !this.layout.panel_visible(PaneZone::Footer));
-                this.layout.footer_upper_collapsed = false;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleTerminalFullscreen, _, cx| {
@@ -628,14 +617,9 @@ impl Render for MainView {
                                     cx,
                                 ))
                             })
-                            .when(
-                                show_panels
-                                    && self.layout.panel_visible(PaneZone::Footer)
-                                    && !self.layout.footer_upper_collapsed,
-                                |el| {
-                                    el.child(self.footer_panel.clone())
-                                },
-                            )
+                            .when(show_panels && self.layout.panel_visible(PaneZone::Footer), |el| {
+                                el.child(self.footer_panel.clone())
+                            })
                             .when(show_panels && !self.layout.panel_visible(PaneZone::Footer), |el| {
                                 el.child(self.zone_splitter_h(
                                     "footer-edge-splitter",
