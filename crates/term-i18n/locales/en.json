@@ -5,6 +5,32 @@
   "lock": {
     "screen_tip": "Lock screen (right-click to set password)"
   },
+  "status": {
+    "focus_mode_removed": "Focus mode removed."
+  },
+  "terminal": {
+    "breadcrumb": {
+      "shell_sessions": "Shell sessions"
+    },
+    "empty": "No terminal",
+    "location": {
+      "local": "Local",
+      "network": "Network",
+      "serial": "Serial",
+      "ssh": "SSH"
+    },
+    "tab": {
+      "close": "Close terminal tab"
+    },
+    "toolbar": {
+      "add_to_favorites": "Add this session to favorites",
+      "copy": "Copy terminal",
+      "find": "Find in terminal",
+      "maximize": "Maximize terminal panel",
+      "pane_menu": "Pane menu",
+      "refresh": "Refresh terminal"
+    }
+  },
   "theme": {
     "dark": "Dark",
     "gold": "Gold",
@@ -17,6 +43,7 @@
     "close": "Close window",
     "maximize": "Maximize",
     "minimize": "Minimize",
-    "restore": "Restore"
+    "restore": "Restore",
+    "title": "TermX — localhost"
   }
 }

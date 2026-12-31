@@ -2,6 +2,14 @@
 
 use gpui::{App, KeyBinding, actions};
 
+/// Key context for commands owned by the focused terminal view.
+pub const TERMINAL_KEY_CONTEXT: &str = "TermxTerminal";
+/// Additional context used only while a terminal selection exists.
+pub const TERMINAL_SELECTION_KEY_CONTEXT: &str = "TermxTerminalSelection";
+/// Both contexts are present together so selection does not disable other commands.
+pub const TERMINAL_WITH_SELECTION_KEY_CONTEXT: &str =
+    "TermxTerminal TermxTerminalSelection";
+
 actions!(
     termx,
     [
@@ -26,6 +34,10 @@ actions!(
         SelectWindow8,
         SelectWindow9,
         QuitApp,
+        TerminalCopySelection,
+        TerminalPasteClipboard,
+        TerminalClearScrollback,
+        TerminalClearSelection,
     ]
 );
 
@@ -54,5 +66,42 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-shift-9", SelectWindow9, None),
         KeyBinding::new("ctrl-q", QuitApp, None),
         KeyBinding::new("alt-f4", QuitApp, None),
+    ]);
+
+    // Terminal commands are scoped so they do not intercept input fields or
+    // other widgets. Plain Ctrl+C/Ctrl+L deliberately remain terminal input.
+    cx.bind_keys([
+        KeyBinding::new(
+            "ctrl-shift-c",
+            TerminalCopySelection,
+            Some(TERMINAL_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "cmd-shift-c",
+            TerminalCopySelection,
+            Some(TERMINAL_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-v",
+            TerminalPasteClipboard,
+            Some(TERMINAL_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "cmd-shift-v",
+            TerminalPasteClipboard,
+            Some(TERMINAL_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-l",
+            TerminalClearScrollback,
+            Some(TERMINAL_KEY_CONTEXT),
+        ),
+        // This context is present only while a selection exists. With no
+        // selection, Escape falls through to the terminal byte encoder.
+        KeyBinding::new(
+            "escape",
+            TerminalClearSelection,
+            Some(TERMINAL_SELECTION_KEY_CONTEXT),
+        ),
     ]);
 }

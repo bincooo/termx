@@ -16,6 +16,7 @@ impl EventEmitter<TitleBarEvent> for TitleBarView {}
 /// Custom-decorated window title bar.
 pub struct TitleBarView {
     title: SharedString,
+    title_key: Option<&'static str>,
     height: f32,
 }
 
@@ -23,6 +24,16 @@ impl TitleBarView {
     pub fn new(title: impl Into<SharedString>, height: f32) -> Self {
         Self {
             title: title.into(),
+            title_key: None,
+            height,
+        }
+    }
+
+    /// Create a title bar whose application-owned title is resolved at render time.
+    pub fn new_localized(title_key: &'static str, height: f32) -> Self {
+        Self {
+            title: SharedString::new(""),
+            title_key: Some(title_key),
             height,
         }
     }
@@ -38,8 +49,14 @@ impl Render for TitleBarView {
             });
         });
 
+        let title: SharedString = if let Some(key) = self.title_key {
+            i18n(key).into()
+        } else {
+            self.title.clone()
+        };
+
         WindowChrome {
-            title: self.title.clone(),
+            title,
             height: self.height,
             light_theme,
             minimize_tip: i18n("window.minimize").into(),

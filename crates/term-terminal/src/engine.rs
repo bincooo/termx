@@ -12,11 +12,19 @@ use alacritty_terminal::{
     grid::{Dimensions, Scroll},
     index::{Column, Line, Point},
     sync::FairMutex,
-    term::{Config, Osc52, cell::Flags},
-    vte::ansi::{ClearMode, Color, CursorShape, Handler, NamedColor, Processor},
+    term::{Config, Osc52, TermMode, cell::Flags},
+    vte::ansi::{
+        ClearMode, Color, CursorShape, Handler, NamedColor, NamedPrivateMode, PrivateMode,
+        Processor,
+    },
 };
 use async_channel::{Receiver, Sender};
 use term_theme::{ColorRgba, TerminalScheme};
+
+use crate::mouse::{
+    TerminalMouseEvent, TerminalMouseEventKind, TerminalMouseMode,
+    encode_mouse_event as encode_mouse_report,
+};
 
 const MAX_EVENTS: usize = 256;
 const MAX_REPLIES: usize = 256 * 1024;
@@ -124,6 +132,9 @@ pub struct TerminalCursor {
 #[derive(Clone, Debug)]
 pub struct TerminalSnapshot {
     pub revision: u64,
+    /// Incremented when grid contents or geometry change, but not when the
+    /// user only scrolls the viewport.
+    pub buffer_revision: u64,
     pub size: TerminalGridSize,
     pub rows: Arc<[TerminalRow]>,
     pub cursor: TerminalCursor,
@@ -132,6 +143,68 @@ pub struct TerminalSnapshot {
     pub default_bg: ColorRgba,
     pub history_size: usize,
     pub display_offset: usize,
+    /// Mouse tracking requested by the running terminal application. This is
+    /// copied into each snapshot so the UI can choose reporting without
+    /// locking the live grid.
+    pub mouse_mode: TerminalMouseMode,
+}
+
+impl TerminalSnapshot {
+    /// Map a rendered viewport row to its absolute buffer row. Scrolling
+    /// changes only `display_offset`; it does not change the buffer revision.
+    pub fn buffer_row(&self, viewport_row: usize) -> Option<usize> {
+        self.history_size
+            .checked_sub(self.display_offset)?
+            .checked_add(viewport_row)
+    }
+}
+
+/// A cell in the terminal buffer, addressed from the oldest scrollback row.
+/// Unlike a viewport row, this remains stable while the user scrolls. The
+/// coordinates are valid for one `buffer_revision`; content changes invalidate
+/// them because history can grow, truncate, or reflow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalSelectionPoint {
+    pub row: usize,
+    pub column: usize,
+}
+
+/// Inclusive anchor/head endpoints in buffer coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalSelectionRange {
+    pub anchor: TerminalSelectionPoint,
+    pub head: TerminalSelectionPoint,
+}
+
+impl TerminalSelectionRange {
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+
+    pub fn normalized(&self) -> (TerminalSelectionPoint, TerminalSelectionPoint) {
+        if (self.anchor.row, self.anchor.column) <= (self.head.row, self.head.column) {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    /// Return the inclusive columns covered on one absolute buffer row.
+    pub fn row_range(&self, row: usize, columns: usize) -> Option<(usize, usize)> {
+        if self.is_empty() || columns == 0 {
+            return None;
+        }
+        let (start, end) = self.normalized();
+        if row < start.row || row > end.row {
+            return None;
+        }
+        let last_column = columns - 1;
+        let first = if row == start.row { start.column } else { 0 };
+        let last = if row == end.row { end.column } else { last_column };
+        let first = first.min(last_column);
+        let last = last.min(last_column);
+        (first <= last).then_some((first, last))
+    }
 }
 
 /// VT observer used only for line-number lifecycle events. All other handler
@@ -140,6 +213,10 @@ pub struct TerminalSnapshot {
 #[derive(Default)]
 struct NumberingObserver {
     reset_pending: bool,
+    /// Set for Ctrl+L/readline so the next ED 2 does not restart logical
+    /// line numbering. It is consumed by that clear.
+    preserve_next_clear: bool,
+    alternate_screen: bool,
 }
 
 impl NumberingObserver {
@@ -150,14 +227,53 @@ impl NumberingObserver {
 
 impl Handler for NumberingObserver {
     fn clear_screen(&mut self, mode: ClearMode) {
-        // `Saved` only discards scrollback and partial erase modes do not
-        // clear the visible screen; neither should restart visible numbering.
-        if matches!(mode, ClearMode::All) {
+        if !matches!(mode, ClearMode::All) {
+            return;
+        }
+
+        // A preserved clear still reaches Alacritty through the real parser,
+        // but must not add an anchor to the primary screen's numbering.
+        if std::mem::take(&mut self.preserve_next_clear) {
+            return;
+        }
+
+        // The alternate screen has an independent grid, so its clears must not
+        // create a reset anchor in the primary screen's history.
+        if !self.alternate_screen {
             self.reset_pending = true;
         }
     }
 
+    fn input(&mut self, _c: char) {
+        // Do not let an unused one-shot protection leak into a later clear
+        // after unrelated printable output.
+        self.preserve_next_clear = false;
+    }
+
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        if matches!(
+            mode,
+            PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor)
+        ) {
+            self.alternate_screen = true;
+            self.preserve_next_clear = false;
+        }
+    }
+
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        if matches!(
+            mode,
+            PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor)
+        ) {
+            self.alternate_screen = false;
+            self.preserve_next_clear = false;
+        }
+    }
+
     fn reset_state(&mut self) {
+        // Alacritty's reset leaves the alternate screen and resets both grids.
+        self.alternate_screen = false;
+        self.preserve_next_clear = false;
         self.reset_pending = true;
     }
 }
@@ -170,9 +286,11 @@ pub struct TerminalEngine {
     size: TerminalGridSize,
     scheme: TerminalScheme,
     revision: u64,
+    buffer_revision: u64,
     title: Arc<str>,
-    /// A second, side-effect-free parser observes full-screen clears. Its
-    /// parser state must persist across reads just like the real parser's.
+    /// A second, side-effect-free parser observes full-screen clears and
+    /// alternate-screen transitions. Its parser state must persist across reads
+    /// just like the real parser's.
     numbering_parser: Processor,
     numbering_observer: NumberingObserver,
     /// Grid-relative absolute positions at which numbering starts over.
@@ -201,6 +319,7 @@ impl TerminalEngine {
             size,
             scheme: TerminalScheme::dark(),
             revision: 0,
+            buffer_revision: 0,
             title: Arc::from("shell"),
             numbering_parser: Processor::new(),
             numbering_observer: NumberingObserver::default(),
@@ -225,11 +344,16 @@ impl TerminalEngine {
     /// Parse a chunk of bytes and return replies requested by the terminal
     /// application (for example a cursor-position report).
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if !bytes.is_empty() {
+            self.buffer_revision = self.buffer_revision.wrapping_add(1);
+        }
         let mut replies = Vec::new();
         for chunk in bytes.chunks(16 * 1024) {
             // Both parsers receive exactly the same bytes. The observer has no
-            // terminal side effects, but retains partial escape sequences across
-            // transport reads.
+            // terminal side effects, but retains partial escape sequences and
+            // screen-mode state across transport reads. In particular, its
+            // alternate-screen flag is evaluated when each clear is parsed,
+            // before the real parser may have switched back to the primary grid.
             self.numbering_parser
                 .advance(&mut self.numbering_observer, chunk);
             {
@@ -244,11 +368,17 @@ impl TerminalEngine {
         replies
     }
 
-    /// Clear the visible terminal locally and restart logical line numbering.
-    /// This uses the normal VT path so the grid and numbering observer stay in
-    /// sync, including when the clear arrives in separate transport reads.
-    pub fn clear_screen(&mut self) {
-        let _ = self.feed(b"\x1b[H\x1b[2J");
+    /// Arm the one-shot exemption used by Ctrl+L/readline. The next ED 2 is
+    /// still parsed by Alacritty, but does not create a numbering reset.
+    pub(crate) fn preserve_numbering_for_next_clear(&mut self) {
+        self.numbering_observer.preserve_next_clear = true;
+    }
+
+    /// Clear only the local scrollback, leaving the visible grid unchanged.
+    /// ED 3 discards saved history without sending a keystroke to the shell.
+    pub fn clear_history(&mut self) {
+        self.numbering_observer.preserve_next_clear = false;
+        let _ = self.feed(b"\x1b[3J");
     }
 
     fn record_numbering_reset(&mut self) {
@@ -294,6 +424,7 @@ impl TerminalEngine {
         validate_size(size)?;
         self.term.lock().resize(GridSize(size));
         self.size = size;
+        self.buffer_revision = self.buffer_revision.wrapping_add(1);
         // Reflow rewraps logical lines and shifts absolute grid indices, so a
         // reset recorded before the resize no longer points at its original
         // row and could restart numbering mid-screen. Re-anchor the restart
@@ -315,13 +446,146 @@ impl TerminalEngine {
         self.term.lock().scroll_display(Scroll::Delta(lines));
     }
 
+    /// Show the newest output and reset the scrollbar to the bottom.
+    pub fn scroll_to_bottom(&mut self) {
+        self.term.lock().scroll_display(Scroll::Bottom);
+    }
+
+    /// Extract an inclusive selection from the live grid on the session
+    /// worker. Absolute rows are validated against the same buffer revision
+    /// captured by the UI, so a stale request cannot copy a different range.
+    /// Wrapped physical rows are joined; other rows are separated by `\n`.
+    pub fn selection_text(
+        &self,
+        selection: TerminalSelectionRange,
+        buffer_revision: u64,
+    ) -> Option<String> {
+        if selection.is_empty() || buffer_revision != self.buffer_revision {
+            return None;
+        }
+
+        let term = self.term.lock();
+        let grid = term.grid();
+        let history = grid.history_size();
+        let columns = usize::from(self.size.cols);
+        let total_rows = history.checked_add(usize::from(self.size.rows))?;
+        let (start, end) = selection.normalized();
+        if columns == 0
+            || start.row >= total_rows
+            || end.row >= total_rows
+            || start.column >= columns
+            || end.column >= columns
+        {
+            return None;
+        }
+
+        let mut output = String::new();
+        let mut previous_wrapped = false;
+        for absolute_row in start.row..=end.row {
+            let line = absolute_row as i32 - history as i32;
+            let Some((first, last)) = selection.row_range(absolute_row, columns) else {
+                return None;
+            };
+            let mut selected = vec![false; columns];
+            for column in first..=last {
+                selected[column] = true;
+            }
+
+            // A wide glyph occupies two cells. If either half was picked,
+            // include the complete glyph rather than copying a broken char.
+            for column in 0..columns {
+                if !selected[column] {
+                    continue;
+                }
+                let cell = &grid[Point::new(Line(line), Column(column))];
+                if cell.flags.contains(Flags::WIDE_CHAR) && column + 1 < columns {
+                    selected[column + 1] = true;
+                }
+                if cell.flags.intersects(
+                    Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+                ) && column > 0
+                {
+                    selected[column - 1] = true;
+                }
+            }
+
+            let mut line_text = String::new();
+            for column in 0..columns {
+                if !selected[column] {
+                    continue;
+                }
+                let cell = &grid[Point::new(Line(line), Column(column))];
+                if cell.flags.intersects(
+                    Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+                ) {
+                    continue;
+                }
+                if cell.flags.contains(Flags::HIDDEN) {
+                    line_text.push(' ');
+                    continue;
+                }
+                line_text.push(if cell.c == '\0' { ' ' } else { cell.c });
+                if let Some(extra) = cell.zerowidth() {
+                    line_text.extend(extra);
+                }
+            }
+
+            let wrapped = grid[Point::new(Line(line), grid.last_column())]
+                .flags
+                .contains(Flags::WRAPLINE);
+            if absolute_row > start.row && !previous_wrapped {
+                output.push('\n');
+            }
+            if !wrapped {
+                let trimmed = line_text.trim_end_matches(' ');
+                output.push_str(trimmed);
+            } else {
+                output.push_str(&line_text);
+            }
+            previous_wrapped = wrapped;
+        }
+
+        (!output.is_empty()).then_some(output)
+    }
+
+    /// Encode a mouse event using the mode currently owned by the parser.
+    /// Coordinates are viewport-relative; the engine clamps them to the grid
+    /// so a drag which leaves the window still has a valid report position.
+    pub fn encode_mouse_event(&self, mut event: TerminalMouseEvent) -> Option<Vec<u8>> {
+        event.row = event.row.min(usize::from(self.size.rows.saturating_sub(1)));
+        event.column = event
+            .column
+            .min(usize::from(self.size.cols.saturating_sub(1)));
+        let term = self.term.lock();
+        if event.kind != TerminalMouseEventKind::Release
+            && term.grid().display_offset() > 0
+        {
+            return None;
+        }
+        encode_mouse_report(*term.mode(), event)
+    }
+
     /// Capture the visible grid, including Alacritty's scrollback offset.
     pub fn snapshot(&mut self) -> Arc<TerminalSnapshot> {
         self.revision = self.revision.wrapping_add(1);
         let scheme = self.scheme.clone();
         let palette = scheme.palette_256();
-        let (rows, cursor, default_fg, default_bg, history_size, display_offset) = {
+        let (
+            rows,
+            cursor,
+            default_fg,
+            default_bg,
+            history_size,
+            display_offset,
+            mouse_mode,
+        ) = {
             let term = self.term.lock();
+            let mode = term.mode();
+            let mouse_mode = TerminalMouseMode {
+                click: mode.contains(TermMode::MOUSE_REPORT_CLICK),
+                drag: mode.contains(TermMode::MOUSE_DRAG),
+                motion: mode.contains(TermMode::MOUSE_MOTION),
+            };
             let content = term.renderable_content();
             let grid = term.grid();
             let offset = content.display_offset;
@@ -458,11 +722,13 @@ impl TerminalEngine {
                 default_bg,
                 history,
                 offset,
+                mouse_mode,
             )
         };
 
         Arc::new(TerminalSnapshot {
             revision: self.revision,
+            buffer_revision: self.buffer_revision,
             size: self.size,
             rows: Arc::from(rows),
             cursor,
@@ -471,6 +737,7 @@ impl TerminalEngine {
             default_bg,
             history_size,
             display_offset,
+            mouse_mode,
         })
     }
 }
@@ -579,6 +846,17 @@ mod tests {
     }
 
     #[test]
+    fn scroll_to_bottom_resets_display_offset() {
+        let mut engine = engine();
+        engine.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven");
+        engine.scroll(1);
+        assert!(engine.snapshot().display_offset > 0);
+
+        engine.scroll_to_bottom();
+        assert_eq!(engine.snapshot().display_offset, 0);
+    }
+
+    #[test]
     fn wrapped_rows_do_not_consume_line_numbers() {
         let mut engine = TerminalEngine::new(
             TerminalGridSize {
@@ -608,5 +886,49 @@ mod tests {
         engine.feed(b"Jnew");
         let snapshot = engine.snapshot();
         assert_eq!(snapshot.rows[0].line_number, Some(1));
+    }
+
+    #[test]
+    fn preserved_clear_keeps_line_numbers_across_chunks() {
+        let mut engine = engine();
+        engine.feed(b"one\r\ntwo\r\nthree");
+        engine.preserve_numbering_for_next_clear();
+        engine.feed(b"\x1b[H\x1b[2");
+        engine.feed(b"Jnew");
+        let snapshot = engine.snapshot();
+        assert!(snapshot.rows[0].line_number.is_some_and(|number| number > 1));
+        assert!(engine.numbering_resets.is_empty());
+    }
+
+    #[test]
+    fn history_clear_preserves_visible_content() {
+        let mut engine = engine();
+        engine.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven");
+        let before = engine.snapshot();
+        assert!(before.history_size > 0);
+
+        engine.clear_history();
+        let cleared = engine.snapshot();
+        assert_eq!(cleared.history_size, 0);
+        assert_eq!(cleared.display_offset, 0);
+        for (before_row, cleared_row) in before.rows.iter().zip(cleared.rows.iter()) {
+            assert_eq!(before_row.text.as_str(), cleared_row.text.as_str());
+        }
+    }
+
+    #[test]
+    fn alternate_screen_clear_does_not_reset_primary_line_numbers() {
+        let mut engine = engine();
+        engine.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven");
+        let before = engine.snapshot();
+
+        // btop clears the alternate screen immediately before leaving it. Keep
+        // the whole sequence in one read so reset anchoring sees the primary
+        // grid after the mode transition, as it does with a coalesced PTY read.
+        engine.feed(b"\x1b[?1049h\x1b[2J\x1b[?1049l");
+
+        let after = engine.snapshot();
+        assert_eq!(after.history_size, before.history_size);
+        assert_eq!(after.rows[0].line_number, before.rows[0].line_number);
     }
 }

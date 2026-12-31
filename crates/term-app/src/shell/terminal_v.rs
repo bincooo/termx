@@ -11,23 +11,30 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gpui::{
-    App, Axis, Bounds, Context, DispatchPhase, FocusHandle, Focusable, InputHandler, InteractiveElement,
-    IntoElement, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
+    App, AppContext, Axis, Bounds, Context, CursorStyle, DispatchPhase, Entity, FocusHandle,
+    Focusable, FontWeight, InputHandler, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, SharedString,
     StatefulInteractiveElement, Styled, UTF16Selection, Window, canvas, div, fill, px,
+};
+use crate::actions::{
+    TERMINAL_KEY_CONTEXT, TERMINAL_WITH_SELECTION_KEY_CONTEXT, TerminalClearScrollback,
+    TerminalClearSelection, TerminalCopySelection, TerminalPasteClipboard,
 };
 use term_i18n::i18n;
 use term_theme::{TerminalScheme, Theme};
 use term_terminal::{
-    ConnectionProfile, SessionState, TerminalGridSize, TerminalSession, TerminalSnapshot,
-    TransportKind,
+    ConnectionProfile, TerminalGridSize, TerminalMouseButton, TerminalMouseEvent,
+    TerminalMouseEventKind, TerminalSelectionPoint, TerminalSelectionRange, TerminalSession,
+    TerminalSnapshot, TerminalRow, TransportKind,
 };
-use term_ui::buttons::{Button, ButtonVariant};
 use term_ui::layout::{SCROLLBAR_TRACK_WIDTH, Scrollbar, ScrollbarDrag, ScrollbarGeometry};
 use term_ui::navigation::{tab_bar, tab_close_button, tab_item, tab_title};
 use term_ui::primitives::{IconName, tinted_icon};
 use term_ui::theme::{Theme as UiTheme, to_hsla};
 use term_ui::typography::ui_text_size;
+
+use super::terminal_toolbar_v::{session_dot_color, TerminalToolbarView};
 
 const DEJAVU_MONO_REGULAR: &[u8] =
     include_bytes!("../../assets/fonts/dejavu-sans-mono/DejaVuSansMono.ttf");
@@ -36,7 +43,8 @@ const DEJAVU_MONO_BOLD: &[u8] =
 
 // Keep terminal content off the panel edges while the gutter owns the left side.
 const TERMINAL_VIEWPORT_PADDING_Y: f32 = 4.0;
-const TERMINAL_VIEWPORT_PADDING_RIGHT: f32 = 16.0;
+// The scrollbar owns the right edge; avoid adding another large margin.
+const TERMINAL_VIEWPORT_PADDING_RIGHT: f32 = SCROLLBAR_TRACK_WIDTH;
 const TERMINAL_CONTENT_LEFT_PADDING: f32 = 8.0;
 const TERMINAL_GUTTER_TEXT_INSET: f32 = 4.0;
 // The gutter already reserves four pixels on each side. Add the requested
@@ -62,6 +70,8 @@ struct TerminalScrollState {
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     drag: Rc<Cell<Option<TerminalScrollDrag>>>,
     wheel_accum: Rc<Cell<f32>>,
+    mouse_wheel_x_accum: Rc<Cell<f32>>,
+    mouse_wheel_y_accum: Rc<Cell<f32>>,
     scrollbar_drag: ScrollbarDrag,
 }
 
@@ -70,6 +80,8 @@ impl TerminalScrollState {
         self.bounds.set(None);
         self.finish_drag();
         self.wheel_accum.set(0.0);
+        self.mouse_wheel_x_accum.set(0.0);
+        self.mouse_wheel_y_accum.set(0.0);
     }
 
     /// Clear both the terminal drag and its scrollbar presentation override.
@@ -78,6 +90,85 @@ impl TerminalScrollState {
         let was_active = self.scrollbar_drag.finish();
         ended || was_active
     }
+}
+
+#[derive(Clone, Copy)]
+struct TerminalSelectionPaint {
+    selection: TerminalSelectionRange,
+}
+
+/// The last laid-out content viewport, shared with paint-phase mouse events.
+#[derive(Clone, Copy)]
+struct TerminalSelectionGeometry {
+    bounds: Bounds<Pixels>,
+    cell_width: f32,
+    line_height: f32,
+    columns: usize,
+    rows: usize,
+    history_size: usize,
+    display_offset: usize,
+}
+
+impl TerminalSelectionGeometry {
+    /// Convert a window position to a zero-based viewport cell. Unlike the
+    /// selection point, this deliberately does not include scrollback rows;
+    /// mouse reports always address the application's current screen.
+    fn viewport_point(&self, position: gpui::Point<Pixels>) -> (usize, usize) {
+        let x = (position.x - self.bounds.origin.x) / px(1.0);
+        let y = (position.y - self.bounds.origin.y) / px(1.0);
+        let column = (x / self.cell_width.max(0.001)).floor().max(0.0) as usize;
+        let viewport_row = (y / self.line_height.max(0.001)).floor().max(0.0) as usize;
+        (
+            viewport_row.min(self.rows.saturating_sub(1)),
+            column.min(self.columns.saturating_sub(1)),
+        )
+    }
+
+    fn point(&self, position: gpui::Point<Pixels>) -> TerminalSelectionPoint {
+        let (viewport_row, column) = self.viewport_point(position);
+        let row = self
+            .history_size
+            .saturating_sub(self.display_offset)
+            .saturating_add(viewport_row);
+        TerminalSelectionPoint { row, column }
+    }
+}
+
+fn terminal_mouse_button(button: MouseButton) -> Option<TerminalMouseButton> {
+    match button {
+        MouseButton::Left => Some(TerminalMouseButton::Left),
+        MouseButton::Middle => Some(TerminalMouseButton::Middle),
+        MouseButton::Right => Some(TerminalMouseButton::Right),
+        MouseButton::Navigate(_) => None,
+    }
+}
+
+/// Return a per-cell mask for one rendered row. The mask includes both halves
+/// of a wide glyph when either half is inside the inclusive selection.
+fn terminal_selected_columns(
+    snapshot: &TerminalSnapshot,
+    row_index: usize,
+    row: &TerminalRow,
+    selection: &TerminalSelectionRange,
+) -> Option<Vec<bool>> {
+    let absolute_row = snapshot.buffer_row(row_index)?;
+    let (first, last) = selection.row_range(absolute_row, row.cells.len())?;
+    let mut selected = vec![false; row.cells.len()];
+    for column in first..=last {
+        selected[column] = true;
+    }
+    for column in 0..row.cells.len() {
+        if !selected[column] {
+            continue;
+        }
+        if row.cells[column].width > 1 && column + 1 < row.cells.len() {
+            selected[column + 1] = true;
+        }
+        if row.cells[column].spacer && column > 0 {
+            selected[column - 1] = true;
+        }
+    }
+    Some(selected)
 }
 
 /// Terminal-specific geometry keeps the thumb ratio in rows while the track
@@ -332,6 +423,7 @@ fn paint_terminal_content(
     cell_width: f32,
     line_height: f32,
     cursor: Option<TerminalCursorPaint>,
+    selection: Option<TerminalSelectionPaint>,
     bounds: gpui::Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
@@ -341,6 +433,9 @@ fn paint_terminal_content(
 
     for (row_index, row) in snapshot.rows.iter().enumerate() {
         let row_y = bounds.origin.y + line_height_px * row_index as f32;
+        let selected_columns = selection.as_ref().and_then(|selection| {
+            terminal_selected_columns(snapshot, row_index, row, &selection.selection)
+        });
 
         // Merge equal backgrounds. A wide-character spacer belongs to the
         // preceding lead cell's background run even when its raw cell flags
@@ -383,6 +478,50 @@ fn paint_terminal_content(
                 gpui::point(x1, y1),
             );
             window.paint_quad(gpui::fill(rect, to_hsla(color)));
+        }
+
+        // Selection uses opaque inverted cell colors, not a translucent
+        // overlay. Paint each selected run after the ordinary backgrounds so
+        // spaces and wide-character spacer columns are covered as well.
+        if let Some(selected_columns) = selected_columns.as_ref() {
+            let selection_background = |column: usize| {
+                if row.cells[column].spacer && column > 0 {
+                    row.cells[column - 1].fg
+                } else {
+                    row.cells[column].fg
+                }
+            };
+            let mut column = 0;
+            while column < row.cells.len() {
+                if !selected_columns[column] {
+                    column += 1;
+                    continue;
+                }
+                let start = column;
+                let color = selection_background(start);
+                column += 1;
+                while column < row.cells.len()
+                    && selected_columns[column]
+                    && selection_background(column) == color
+                {
+                    column += 1;
+                }
+                let x0 = window.pixel_snap(
+                    bounds.origin.x + cell_width_px * start as f32,
+                );
+                let x1 = window.pixel_snap(
+                    bounds.origin.x + cell_width_px * column as f32,
+                );
+                let y0 = window.pixel_snap(row_y);
+                let y1 = window.pixel_snap(row_y + line_height_px);
+                window.paint_quad(gpui::fill(
+                    gpui::Bounds::from_corners(
+                        gpui::point(x0, y0),
+                        gpui::point(x1, y1),
+                    ),
+                    to_hsla(color),
+                ));
+            }
         }
 
         // The focused cursor cell, looked up once per row. Its band is painted
@@ -429,8 +568,14 @@ fn paint_terminal_content(
             let bold = row.cells[cell_index].bold;
             let fg = row.cells[cell_index].fg;
             let at_cursor = cursor_column == Some(usize::from(column));
+            let selected = selected_columns
+                .as_ref()
+                .and_then(|columns| columns.get(usize::from(column)).copied())
+                .unwrap_or(false);
             let paint_fg = if at_cursor {
                 cursor_inverted_ink.unwrap_or_else(|| to_hsla(snapshot.default_bg))
+            } else if selected {
+                to_hsla(row.cells[cell_index].bg.unwrap_or(snapshot.default_bg))
             } else {
                 to_hsla(fg)
             };
@@ -486,7 +631,7 @@ fn paint_terminal_content(
             }
 
             let face = if bold { bold_font } else { font };
-            if width == 1 && text_is_ascii {
+            if width == 1 && text_is_ascii && selected_columns.is_none() {
                 // Batch only adjacent ASCII cells with identical paint. The
                 // original spaces remain in this string; force_width below
                 // makes each byte occupy exactly one terminal column. The run
@@ -572,6 +717,7 @@ fn terminal_content_canvas(
     cell_width: f32,
     line_height: f32,
     cursor: Option<TerminalCursorPaint>,
+    selection: Option<TerminalSelectionPaint>,
 ) -> gpui::Canvas<()> {
     canvas(
         |_, _, _| (),
@@ -584,6 +730,7 @@ fn terminal_content_canvas(
                 cell_width,
                 line_height,
                 cursor,
+                selection,
                 bounds,
                 window,
                 cx,
@@ -635,34 +782,36 @@ fn terminal_tab_icon(transport: TransportKind) -> IconName {
     }
 }
 
-fn terminal_location(transport: TransportKind) -> &'static str {
-    match transport {
-        TransportKind::Tty => "Local",
-        TransportKind::Ssh => "SSH",
-        TransportKind::Tcp | TransportKind::Telnet => "Network",
-        TransportKind::Serial => "Serial",
-    }
-}
+/// Encode keys that must be passed through to the active terminal.
+/// Terminal-local commands are dispatched by the keymap before this fallback.
+fn terminal_key_bytes(keystroke: &Keystroke) -> Option<Vec<u8>> {
+    let key = keystroke.key.to_ascii_lowercase();
+    let control = keystroke.modifiers.control;
+    let shift = keystroke.modifiers.shift;
 
-fn session_dot_color(state: SessionState, ui: term_theme::UiTokens) -> term_theme::ColorRgba {
-    match state {
-        SessionState::Online => ui.accent_online,
-        SessionState::Connecting => ui.status_connecting,
-        SessionState::Disconnected | SessionState::ReadClosed => ui.muted,
+    match key.as_str() {
+        "enter" => Some(b"\r".to_vec()),
+        "backspace" => Some(vec![0x7f]),
+        "tab" if shift => Some(b"\x1b[Z".to_vec()),
+        "tab" => Some(b"\t".to_vec()),
+        "escape" => Some(b"\x1b".to_vec()),
+        "left" | "arrowleft" => Some(b"\x1b[D".to_vec()),
+        "right" | "arrowright" => Some(b"\x1b[C".to_vec()),
+        "up" | "arrowup" => Some(b"\x1b[A".to_vec()),
+        "down" | "arrowdown" => Some(b"\x1b[B".to_vec()),
+        "home" => Some(b"\x1b[H".to_vec()),
+        "end" => Some(b"\x1b[F".to_vec()),
+        "delete" => Some(b"\x1b[3~".to_vec()),
+        "c" if control => Some(vec![0x03]),
+        "d" if control => Some(vec![0x04]),
+        "z" if control => Some(vec![0x1a]),
+        "l" if control => Some(vec![0x0c]),
+        _ => keystroke
+            .key_char
+            .as_deref()
+            .filter(|value| !value.chars().any(char::is_control))
+            .map(|value| value.as_bytes().to_vec()),
     }
-}
-
-fn toolbar_button(
-    id: &'static str,
-    icon: IconName,
-    label: &'static str,
-    ui: term_theme::UiTokens,
-) -> Button {
-    Button::new(id, ButtonVariant::Ghost)
-        .w(px(28.0))
-        .h(px(28.0))
-        .prefix(tinted_icon(icon, 16.0, to_hsla(ui.muted)))
-        .tooltip(i18n(label).to_owned())
 }
 
 /// Terminal panel with independent tabs, each owning its own session and grid.
@@ -670,9 +819,18 @@ fn toolbar_button(
 pub struct TerminalView {
     tabs: Vec<TerminalTab>,
     active_tab: usize,
-    scheme: TerminalScheme,
     tab_scroll: ScrollHandle,
+    toolbar: Entity<TerminalToolbarView>,
     terminal_scroll: TerminalScrollState,
+    selection: Option<TerminalSelectionRange>,
+    selecting: bool,
+    /// Set when a press was sent to the application. Keeping the button here
+    /// lets drag and release continue even when the pointer leaves the grid.
+    mouse_report_button: Option<TerminalMouseButton>,
+    selection_geometry: Rc<Cell<Option<TerminalSelectionGeometry>>>,
+    /// A worker copy request is tied to the tab and request ID that created it.
+    pending_clipboard: Option<(usize, u64)>,
+    next_selection_request: u64,
     pub focus_handle: FocusHandle,
     font_size_px: f32,
     font_family: SharedString,
@@ -686,12 +844,18 @@ impl TerminalView {
     pub fn new(
         session: TerminalSession,
         font_size_px: f32,
-        scheme: TerminalScheme,
+        _scheme: TerminalScheme,
         cx: &mut Context<Self>,
     ) -> Self {
         register_terminal_fonts(cx);
         let focus_handle = cx.focus_handle();
         let tab = TerminalTab::new(0, session);
+        let toolbar_title = tab.title.clone();
+        let toolbar_transport = tab.profile.transport;
+        let toolbar_state = tab.session.state();
+        let toolbar = cx.new(move |_| {
+            TerminalToolbarView::new(toolbar_title, toolbar_transport, toolbar_state)
+        });
 
         // Refresh every tab, including tabs which are not currently mounted.
         // Revision comparison coalesces bursts of output without taking a
@@ -703,7 +867,9 @@ impl TerminalView {
                     .await;
                 let keep_going = weak
                     .update(cx, |this, cx| {
-                        this.refresh_snapshots();
+                        if let Some(text) = this.refresh_snapshots() {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        }
                         cx.notify();
                     })
                     .is_ok();
@@ -717,9 +883,15 @@ impl TerminalView {
         Self {
             tabs: vec![tab],
             active_tab: 0,
-            scheme,
             tab_scroll: ScrollHandle::new(),
+            toolbar,
             terminal_scroll: TerminalScrollState::default(),
+            selection: None,
+            selecting: false,
+            mouse_report_button: None,
+            selection_geometry: Rc::new(Cell::new(None)),
+            pending_clipboard: None,
+            next_selection_request: 1,
             focus_handle,
             font_size_px: font_size_px.clamp(10.0, 24.0),
             font_family: SharedString::from("DejaVu Sans Mono"),
@@ -728,17 +900,42 @@ impl TerminalView {
         }
     }
 
-    fn refresh_snapshots(&mut self) {
-        for tab in &mut self.tabs {
+    fn refresh_snapshots(&mut self) -> Option<String> {
+        let active_tab = self.active_tab;
+        let selection_active = self.selection.is_some();
+        let mut invalidate_selection = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
             let next = tab.session.snapshot();
             if next.revision != tab.snapshot.revision {
+                // Scrolling changes rows/display_offset but not the buffer
+                // revision, so absolute selection coordinates remain valid.
+                // Content changes and resizes can move history and invalidate
+                // those coordinates instead of silently copying other text.
+                if index == active_tab
+                    && selection_active
+                    && (next.size != tab.snapshot.size
+                        || next.history_size != tab.snapshot.history_size
+                        || next.buffer_revision != tab.snapshot.buffer_revision)
+                {
+                    invalidate_selection = true;
+                }
                 tab.snapshot = next;
             }
         }
+        if invalidate_selection {
+            self.clear_selection();
+            self.selection_geometry.set(None);
+        }
+        self.take_pending_clipboard()
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selecting = false;
+        self.pending_clipboard = None;
     }
 
     pub fn set_scheme(&mut self, scheme: TerminalScheme) {
-        self.scheme = scheme.clone();
         for tab in &self.tabs {
             tab.session.set_scheme(scheme.clone());
         }
@@ -753,12 +950,76 @@ impl TerminalView {
         self.tabs.get(self.active_tab)
     }
 
+    fn request_selection_copy(&mut self) -> bool {
+        let Some(selection) = self.selection.filter(|selection| !selection.is_empty()) else {
+            return false;
+        };
+        let (tab_id, session, buffer_revision) = {
+            let Some(tab) = self.active_tab() else {
+                return false;
+            };
+            (tab.id, tab.session.clone(), tab.snapshot.buffer_revision)
+        };
+        let request_id = self.next_selection_request;
+        self.next_selection_request = self.next_selection_request.wrapping_add(1).max(1);
+        self.pending_clipboard = Some((tab_id, request_id));
+        if session.extract_selection(request_id, selection, buffer_revision) {
+            true
+        } else {
+            self.pending_clipboard = None;
+            false
+        }
+    }
+
+    fn take_pending_clipboard(&mut self) -> Option<String> {
+        let (tab_id, request_id) = self.pending_clipboard?;
+        if self.active_tab().map(|tab| tab.id) != Some(tab_id) {
+            self.pending_clipboard = None;
+            return None;
+        }
+        let session = self.active_tab()?.session.clone();
+        match session.take_selection_text(request_id) {
+            Some(Some(text)) => {
+                self.pending_clipboard = None;
+                Some(text)
+            }
+            Some(None) => {
+                self.pending_clipboard = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Keep the child toolbar's display props aligned with the active tab.
+    /// The parent render is the single synchronization point, including after
+    /// tab switches, session state changes and theme updates.
+    fn sync_toolbar(&self, cx: &mut Context<Self>) {
+        let active = self.active_tab().map(|tab| {
+            (
+                tab.title.clone(),
+                tab.profile.transport,
+                tab.session.state(),
+            )
+        });
+        self.toolbar.update(cx, |toolbar, cx| {
+            if let Some((title, transport, state)) = active {
+                toolbar.set_session(title, transport, state, cx);
+            } else {
+                toolbar.clear(cx);
+            }
+        });
+    }
+
     fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
         }
         self.active_tab = index;
         self.marked_text.clear();
+        self.clear_selection();
+        self.mouse_report_button = None;
+        self.selection_geometry.set(None);
         self.terminal_scroll.reset();
         self.tab_scroll.scroll_to_item(index);
         if let Some(tab) = self.tabs.get_mut(index) {
@@ -777,6 +1038,9 @@ impl TerminalView {
         let removed = self.tabs.remove(index);
         removed.session.disconnect();
         self.marked_text.clear();
+        self.clear_selection();
+        self.mouse_report_button = None;
+        self.selection_geometry.set(None);
         self.terminal_scroll.reset();
         if self.tabs.is_empty() {
             self.active_tab = 0;
@@ -803,6 +1067,7 @@ impl TerminalView {
         if text.is_empty() {
             return;
         }
+        self.clear_selection();
         if let Some(tab) = self.active_tab() {
             tab.session.write(text.as_bytes());
         }
@@ -831,6 +1096,14 @@ impl TerminalView {
                         return;
                     }
                     let _ = move_view.update(cx, |this, cx| {
+                        if this.move_terminal_selection(event, cx) {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if this.handle_terminal_mouse_move(event, cx) {
+                            cx.stop_propagation();
+                            return;
+                        }
                         if this.terminal_scroll.drag.get().is_none() {
                             return;
                         }
@@ -840,11 +1113,20 @@ impl TerminalView {
                 });
                 let up_view = entity.clone();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                    if phase != DispatchPhase::Capture {
                         return;
                     }
                     let _ = up_view.update(cx, |this, cx| {
-                        if this.end_terminal_scrollbar_drag(cx) {
+                        if this.end_terminal_selection(event, cx) {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if this.end_terminal_mouse_report(event, cx) {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if event.button == MouseButton::Left && this.end_terminal_scrollbar_drag(cx)
+                        {
                             cx.stop_propagation();
                         }
                     });
@@ -855,12 +1137,362 @@ impl TerminalView {
         .inset_0()
     }
 
+    fn mouse_mode_active(&self) -> bool {
+        self.active_tab().is_some_and(|tab| {
+            // A scrolled-back viewport is not the screen the application is
+            // displaying. Keep local selection/scrolling in that state rather
+            // than reporting coordinates for a different part of the grid.
+            tab.snapshot.display_offset == 0 && tab.snapshot.mouse_mode.is_active()
+        })
+    }
+
+    /// Build a core mouse event from the last content viewport geometry.
+    /// Outside positions are accepted only for an already-reported drag/release.
+    fn mouse_event_at(
+        &self,
+        kind: TerminalMouseEventKind,
+        button: Option<TerminalMouseButton>,
+        position: gpui::Point<Pixels>,
+        shift: bool,
+        alt: bool,
+        control: bool,
+        allow_outside: bool,
+    ) -> Option<TerminalMouseEvent> {
+        let geometry = self.selection_geometry.get()?;
+        let inside = geometry.bounds.contains(&position);
+        if !inside && !(allow_outside && self.mouse_report_button.is_some()) {
+            return None;
+        }
+        let (row, column) = geometry.viewport_point(position);
+        Some(TerminalMouseEvent {
+            kind,
+            button,
+            row,
+            column,
+            shift,
+            alt,
+            control,
+        })
+    }
+
+    fn send_mouse_event(&self, event: TerminalMouseEvent) -> bool {
+        self.active_tab()
+            .is_some_and(|tab| tab.session.mouse(event))
+    }
+
+    /// Report a press instead of starting a local selection when the running
+    /// application has enabled mouse tracking. Shift keeps the local selection
+    /// path, which is also what makes Shift+click extension available in TUIs.
+    fn handle_terminal_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.terminal_scroll.drag.get().is_some() {
+            return false;
+        }
+        let Some(button) = terminal_mouse_button(event.button) else {
+            return false;
+        };
+        if event.modifiers.shift || !self.mouse_mode_active() {
+            return false;
+        }
+        let Some(report) = self.mouse_event_at(
+            TerminalMouseEventKind::Press,
+            Some(button),
+            event.position,
+            event.modifiers.shift,
+            event.modifiers.alt,
+            event.modifiers.control,
+            false,
+        ) else {
+            return false;
+        };
+        self.clear_selection();
+        // Keep the button captured even if this press is dropped because the
+        // bounded worker queue is full. Later motion/release can then be sent,
+        // and the release always clears the capture state.
+        self.mouse_report_button = Some(button);
+        let _ = self.send_mouse_event(report);
+        // Consume the press even if the bounded worker queue is full; falling
+        // through would unexpectedly start a text selection in a TUI.
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    /// Report drag and, when mode 1003 is active, hover motion. A reported
+    /// drag remains captured after the pointer leaves the terminal grid.
+    fn handle_terminal_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let reported_button = self.mouse_report_button;
+        let pressed_button = event
+            .pressed_button
+            .and_then(terminal_mouse_button);
+        if event.pressed_button.is_some() && reported_button.is_none() {
+            // The press belonged to local selection or another widget.
+            return false;
+        }
+        let mode = self
+            .active_tab()
+            .map(|tab| tab.snapshot.mouse_mode)
+            .unwrap_or_default();
+        if !mode.is_active()
+            || event.modifiers.shift
+            || (reported_button.is_none() && !self.mouse_mode_active())
+        {
+            return false;
+        }
+        if reported_button.is_none() && !mode.motion {
+            return false;
+        }
+        let button = reported_button.or(pressed_button);
+        let Some(report) = self.mouse_event_at(
+            TerminalMouseEventKind::Motion,
+            button,
+            event.position,
+            event.modifiers.shift,
+            event.modifiers.alt,
+            event.modifiers.control,
+            reported_button.is_some(),
+        ) else {
+            return false;
+        };
+        if self.send_mouse_event(report) {
+            cx.notify();
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    /// Finish a reported drag. The release is consumed even if the parser has
+    /// since disabled mouse mode, so the UI never leaves a stale drag behind.
+    fn end_terminal_mouse_report(
+        &mut self,
+        event: &MouseUpEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(button) = terminal_mouse_button(event.button) else {
+            return false;
+        };
+        if self.mouse_report_button != Some(button) {
+            return false;
+        }
+        let report = self.mouse_event_at(
+            TerminalMouseEventKind::Release,
+            Some(button),
+            event.position,
+            event.modifiers.shift,
+            event.modifiers.alt,
+            event.modifiers.control,
+            true,
+        );
+        self.mouse_report_button = None;
+        if let Some(report) = report {
+            self.send_mouse_event(report);
+            cx.notify();
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    /// Forward pointer wheel/trackpad deltas as xterm wheel buttons. Touch
+    /// pans and Shift+wheel retain the existing local scrollback behavior.
+    fn report_terminal_mouse_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        line_height: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.source != ScrollSource::Pointer
+            || event.modifiers.shift
+            || !self.mouse_mode_active()
+        {
+            return false;
+        }
+        let Some(geometry) = self.selection_geometry.get() else {
+            return false;
+        };
+        if !geometry.bounds.contains(&event.position) {
+            return false;
+        }
+
+        let raw_y = match event.delta {
+            ScrollDelta::Lines(delta) => delta.y,
+            ScrollDelta::Pixels(delta) => {
+                delta.y / px(1.0) / line_height.max(1.0)
+            }
+        };
+        let raw_x = match event.delta {
+            ScrollDelta::Lines(delta) => delta.x,
+            ScrollDelta::Pixels(delta) => {
+                delta.x / px(1.0) / geometry.cell_width.max(1.0)
+            }
+        };
+        let accumulated_y = self.terminal_scroll.mouse_wheel_y_accum.get() + raw_y;
+        let whole_y = accumulated_y.trunc();
+        self
+            .terminal_scroll
+            .mouse_wheel_y_accum
+            .set(accumulated_y - whole_y);
+        let accumulated_x = self.terminal_scroll.mouse_wheel_x_accum.get() + raw_x;
+        let whole_x = accumulated_x.trunc();
+        self
+            .terminal_scroll
+            .mouse_wheel_x_accum
+            .set(accumulated_x - whole_x);
+
+        let mut sent = false;
+        let y_steps = whole_y.abs().min(30.0) as usize;
+        for _ in 0..y_steps {
+            let kind = if whole_y > 0.0 {
+                TerminalMouseEventKind::WheelUp
+            } else {
+                TerminalMouseEventKind::WheelDown
+            };
+            if let Some(report) = self.mouse_event_at(
+                kind,
+                None,
+                event.position,
+                event.modifiers.shift,
+                event.modifiers.alt,
+                event.modifiers.control,
+                false,
+            ) {
+                sent |= self.send_mouse_event(report);
+            }
+        }
+        let x_steps = whole_x.abs().min(30.0) as usize;
+        for _ in 0..x_steps {
+            let kind = if whole_x > 0.0 {
+                TerminalMouseEventKind::WheelLeft
+            } else {
+                TerminalMouseEventKind::WheelRight
+            };
+            if let Some(report) = self.mouse_event_at(
+                kind,
+                None,
+                event.position,
+                event.modifiers.shift,
+                event.modifiers.alt,
+                event.modifiers.control,
+                false,
+            ) {
+                sent |= self.send_mouse_event(report);
+            }
+        }
+        if sent {
+            cx.notify();
+        }
+        // Even a sub-cell trackpad delta belongs to the application now; do
+        // not fall through and scroll the local scrollback as well.
+        cx.stop_propagation();
+        true
+    }
+
+    fn begin_terminal_selection(&mut self, event: &MouseDownEvent) -> bool {
+        if event.button != MouseButton::Left || self.terminal_scroll.drag.get().is_some() {
+            return false;
+        }
+        let Some(geometry) = self.selection_geometry.get() else {
+            return false;
+        };
+        if !geometry.bounds.contains(&event.position) {
+            return false;
+        }
+        self.mouse_report_button = None;
+        let point = geometry.point(event.position);
+        if event.modifiers.shift && self.selection.is_some() {
+            // Shift+click extends the existing anchor, including after the
+            // viewport has been scrolled to a different part of history.
+            self.pending_clipboard = None;
+            self.selecting = true;
+            if let Some(selection) = self.selection.as_mut() {
+                selection.head = point;
+            }
+            return true;
+        }
+        self.clear_selection();
+        self.selection = Some(TerminalSelectionRange {
+            anchor: point,
+            head: point,
+        });
+        self.selecting = true;
+        true
+    }
+
+    fn finish_terminal_selection(&mut self) {
+        self.selecting = false;
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.is_empty())
+        {
+            self.selection = None;
+            self.pending_clipboard = None;
+        }
+    }
+
+    /// Update a selection even when the pointer leaves the viewport. The
+    /// geometry clamps the head to the nearest row and column at the edge.
+    fn move_terminal_selection(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.selecting {
+            return false;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_terminal_selection();
+            cx.notify();
+            return true;
+        }
+        let Some(geometry) = self.selection_geometry.get() else {
+            self.clear_selection();
+            cx.notify();
+            return true;
+        };
+        let point = geometry.point(event.position);
+        if let Some(selection) = self.selection.as_mut()
+            && selection.head != point
+        {
+            selection.head = point;
+            cx.notify();
+        }
+        true
+    }
+
+    fn end_terminal_selection(
+        &mut self,
+        event: &MouseUpEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.button != MouseButton::Left || !self.selecting {
+            return false;
+        }
+        if let Some(geometry) = self.selection_geometry.get()
+            && let Some(selection) = self.selection.as_mut()
+        {
+            selection.head = geometry.point(event.position);
+        }
+        self.finish_terminal_selection();
+        cx.notify();
+        true
+    }
+
     fn handle_terminal_scroll(
         &mut self,
         event: &ScrollEvent,
         line_height: f32,
         cx: &mut Context<Self>,
     ) {
+        if self.report_terminal_mouse_wheel(event, line_height, cx) {
+            return;
+        }
         // One wheel notch is three rows. Trackpads provide pixel deltas, so
         // retain the fractional row until a complete row can be scrolled.
         let raw_rows = match event.delta {
@@ -990,59 +1622,55 @@ impl TerminalView {
         ended
     }
 
-    fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.to_ascii_lowercase();
-        let control = event.keystroke.modifiers.control;
-        let shift = event.keystroke.modifiers.shift;
-        // Ctrl+Shift+L is a local clear-screen action, not Ctrl+L's 0x0c
-        // byte. Queue it through the session so the snapshot resets numbering.
-        if key == "l" && control && shift {
-            if self
-                .active_tab()
-                .is_some_and(|tab| tab.session.clear())
-            {
-                cx.stop_propagation();
-            }
-            return;
-        }
-        let bytes = match key.as_str() {
-            "enter" => Some(b"\r".to_vec()),
-            "backspace" => Some(vec![0x7f]),
-            "tab" if shift => Some(b"\x1b[Z".to_vec()),
-            "tab" => Some(b"\t".to_vec()),
-            "escape" => Some(b"\x1b".to_vec()),
-            "left" | "arrowleft" => Some(b"\x1b[D".to_vec()),
-            "right" | "arrowright" => Some(b"\x1b[C".to_vec()),
-            "up" | "arrowup" => Some(b"\x1b[A".to_vec()),
-            "down" | "arrowdown" => Some(b"\x1b[B".to_vec()),
-            "home" => Some(b"\x1b[H".to_vec()),
-            "end" => Some(b"\x1b[F".to_vec()),
-            "delete" => Some(b"\x1b[3~".to_vec()),
-            "c" if control => Some(vec![0x03]),
-            "d" if control => Some(vec![0x04]),
-            "z" if control => Some(vec![0x1a]),
-            "l" if control => Some(vec![0x0c]),
-            _ => event
-                .keystroke
-                .key_char
-                .as_deref()
-                .filter(|value| !value.chars().any(char::is_control))
-                .map(|value| value.as_bytes().to_vec()),
-        };
+    fn copy_selection(&mut self) {
+        self.request_selection_copy();
+    }
 
-        if let Some(bytes) = bytes
-            && self
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let written = self
                 .active_tab()
-                .is_some_and(|tab| tab.session.write(&bytes))
+                .is_some_and(|tab| tab.session.write(text.as_bytes()));
+            if written {
+                self.clear_selection();
+                cx.notify();
+            }
+        }
+    }
+
+    fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
+        let cleared = self
+            .active_tab()
+            .is_some_and(|tab| tab.session.clear());
+        if cleared {
+            self.clear_selection();
+            cx.notify();
+        }
+    }
+
+    fn clear_selection_command(&mut self, cx: &mut Context<Self>) {
+        self.clear_selection();
+        cx.notify();
+    }
+
+    fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(bytes) = terminal_key_bytes(&event.keystroke) else {
+            return;
+        };
+        if self
+            .active_tab()
+            .is_some_and(|tab| tab.session.write(&bytes))
         {
+            self.clear_selection();
+            cx.notify();
             cx.stop_propagation();
         }
     }
 }
 
 /// Native text-input adapter for the terminal. The terminal has no editable
-/// document buffer; its selection is always empty and committed text is sent
-/// directly to the session instead of being stored in a text field.
+/// document buffer; mouse selection is owned by `TerminalView`, while committed
+/// text is sent directly to the session instead of being stored in a text field.
 struct TerminalInputHandler {
     view: gpui::Entity<TerminalView>,
     cursor_bounds: Option<Bounds<Pixels>>,
@@ -1160,6 +1788,7 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_toolbar(cx);
         let focused = self.focus_handle.is_focused(window);
         if !self.focus_listeners_installed {
             // Focus changes must invalidate the view even when no terminal
@@ -1185,9 +1814,6 @@ impl Render for TerminalView {
                 Arc::clone(&tab.snapshot),
                 tab.session.clone(),
                 Rc::clone(&tab.resize_cache),
-                tab.profile.clone(),
-                tab.title.clone(),
-                tab.session.state(),
             )
         });
         let background = to_hsla(
@@ -1254,7 +1880,7 @@ impl Render for TerminalView {
                 .child(
                     tab_close_button(
                         close_id,
-                        i18n("Close terminal tab").to_owned(),
+                        i18n("terminal.tab.close").to_owned(),
                         cx,
                         18.0,
                         12.5,
@@ -1291,138 +1917,7 @@ impl Render for TerminalView {
                 .children(tab_items),
         );
 
-        let (active_title, location, active_state) = active_data.as_ref().map_or_else(
-            || ("No terminal".to_owned(), "Local", SessionState::Disconnected),
-            |data| {
-                (
-                    data.4.clone(),
-                    terminal_location(data.3.transport),
-                    data.5,
-                )
-            },
-        );
-        let breadcrumb = div()
-            .flex_1()
-            .min_w_0()
-            .h(px(26.0))
-            .px(px(10.0))
-            .bg(to_hsla(ui.terminal_breadcrumb_bg))
-            .border_1()
-            .border_color(to_hsla(ui.terminal_breadcrumb_line))
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(ui_text_size(11.5))
-                    .text_color(to_hsla(ui.muted))
-                    .child("Shell sessions"),
-            )
-            .child(tinted_icon(
-                IconName::ChevronRight,
-                12.5,
-                to_hsla(ui.muted),
-            ))
-            .child(
-                div()
-                    .text_size(ui_text_size(11.5))
-                    .text_color(to_hsla(ui.muted))
-                    .child(location.to_owned()),
-            )
-            .child(tinted_icon(
-                IconName::ChevronRight,
-                12.5,
-                to_hsla(ui.muted),
-            ))
-            .child(
-                div()
-                    .text_size(ui_text_size(12.0))
-                    .text_color(to_hsla(ui.terminal_breadcrumb_ink))
-                    .child(active_title),
-            )
-            .child(
-                div()
-                    .w(px(6.0))
-                    .h(px(6.0))
-                    .rounded(px(3.0))
-                    .bg(to_hsla(session_dot_color(active_state, ui))),
-            );
-
-        // These controls are deliberately visual only for now. Tab creation,
-        // activation and closing are the interactive terminal-chrome actions.
-        let toolbar = div()
-            .id("terminal-toolbar")
-            .h(px(metrics.terminal_toolbar_height))
-            .w_full()
-            .flex_shrink_0()
-            .bg(to_hsla(ui.terminal_toolbar_bg))
-            .border_b_1()
-            .border_color(to_hsla(ui.line))
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(toolbar_button(
-                        "tb-fullscreen",
-                        IconName::Fullscreen,
-                        "Maximize terminal panel",
-                        ui,
-                    ))
-                    .child(toolbar_button(
-                        "tb-find",
-                        IconName::Search,
-                        "Find in terminal",
-                        ui,
-                    ))
-                    .child(
-                        div()
-                            .mx(px(3.0))
-                            .w(px(1.0))
-                            .h(px(15.0))
-                            .bg(to_hsla(ui.line)),
-                    )
-                    .child(toolbar_button(
-                        "tb-copy",
-                        IconName::Copy,
-                        "Copy terminal",
-                        ui,
-                    ))
-                    .child(toolbar_button(
-                        "tb-refresh",
-                        IconName::Refresh,
-                        "Refresh terminal",
-                        ui,
-                    )),
-            )
-            .child(breadcrumb)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(toolbar_button(
-                        "tb-star",
-                        IconName::Star,
-                        "Add this session to favorites",
-                        ui,
-                    ))
-                    .child(toolbar_button(
-                        "tb-more",
-                        IconName::Kebab,
-                        "Pane menu",
-                        ui,
-                    )),
-            );
-
-        let body: gpui::AnyElement = if let Some((snapshot, session, resize_cache, ..)) =
+        let body: gpui::AnyElement = if let Some((snapshot, session, resize_cache)) =
             active_data
         {
             let font_family = self.font_family.clone();
@@ -1473,8 +1968,23 @@ impl Render for TerminalView {
                 .line_height(px(line_height))
                 .text_size(px(font_size))
                 .capture_any_mouse_down(cx.listener(
-                    |this, _: &MouseDownEvent, window, cx| {
+                    |this, event: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus_handle, cx);
+                        let reporting = this.handle_terminal_mouse_down(event, cx);
+                        let selecting = !reporting
+                            && event.button == MouseButton::Left
+                            && this.begin_terminal_selection(event);
+                        let over_scrollbar = this
+                            .terminal_scroll
+                            .bounds
+                            .get()
+                            .is_some_and(|bounds| bounds.contains(&event.position));
+                        if event.button == MouseButton::Left && !selecting && !over_scrollbar {
+                            this.clear_selection();
+                        }
+                        if selecting || reporting {
+                            cx.stop_propagation();
+                        }
                         window.prevent_default();
                         cx.notify();
                     },
@@ -1573,6 +2083,17 @@ impl Render for TerminalView {
                 .bottom_0()
                 .overflow_hidden()
                 .bg(background);
+            // A TUI that reports mouse input owns pointer interaction, so use
+            // the normal arrow instead of an I-beam. Shift retains text
+            // selection, and a scrolled-back viewport retains the I-beam too.
+            let mouse_cursor = if snapshot.display_offset == 0
+                && snapshot.mouse_mode.is_active()
+                && !window.modifiers().shift
+            {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::IBeam
+            };
             let mut viewport = div()
                 .id("terminal-viewport")
                 .absolute()
@@ -1581,6 +2102,7 @@ impl Render for TerminalView {
                 .right(px(TERMINAL_VIEWPORT_PADDING_RIGHT))
                 .bottom(px(TERMINAL_VIEWPORT_PADDING_Y))
                 .overflow_hidden()
+                .cursor(mouse_cursor)
                 .bg(background);
             let cursor = snapshot.cursor;
             // Focused cursor is painted in the grid itself so text under it is
@@ -1589,6 +2111,10 @@ impl Render for TerminalView {
                 row: usize::from(cursor.row),
                 col: usize::from(cursor.col),
             });
+            let selection_paint = self
+                .selection
+                .filter(|selection| !selection.is_empty())
+                .map(|selection| TerminalSelectionPaint { selection });
             let mut content = div().relative().size_full().overflow_hidden();
             content = content.child(terminal_content_canvas(
                 Arc::clone(&snapshot),
@@ -1598,6 +2124,7 @@ impl Render for TerminalView {
                 cell_width,
                 line_height,
                 grid_cursor,
+                selection_paint,
             ));
             if let Some(cursor_element) = (!focused && cursor.visible).then(|| {
                 div()
@@ -1617,6 +2144,11 @@ impl Render for TerminalView {
             // coordinate system (the gutter and chrome are outside it).
             let input_view = cx.entity();
             let input_focus = self.focus_handle.clone();
+            let selection_geometry = Rc::clone(&self.selection_geometry);
+            let selection_columns = usize::from(snapshot.size.cols).max(1);
+            let selection_rows = snapshot.rows.len().max(1);
+            let selection_history_size = snapshot.history_size;
+            let selection_display_offset = snapshot.display_offset;
             let input_anchor = canvas(
                 move |bounds, window, _| {
                     // The canvas covers the content viewport below the chrome.
@@ -1633,6 +2165,15 @@ impl Render for TerminalView {
                     bounds
                 },
                 move |_, bounds, window, cx| {
+                    selection_geometry.set(Some(TerminalSelectionGeometry {
+                        bounds,
+                        cell_width,
+                        line_height,
+                        columns: selection_columns,
+                        rows: selection_rows,
+                        history_size: selection_history_size,
+                        display_offset: selection_display_offset,
+                    }));
                     let cursor_bounds = cursor.visible.then(|| {
                         Bounds::new(
                             gpui::point(
@@ -1742,12 +2283,33 @@ impl Render for TerminalView {
             .flex_col()
             .bg(background)
             .track_focus(&self.focus_handle)
+            .key_context(if self.selection.is_some() {
+                TERMINAL_WITH_SELECTION_KEY_CONTEXT
+            } else {
+                TERMINAL_KEY_CONTEXT
+            })
+            .on_action(cx.listener(|this, _: &TerminalClearSelection, _, cx| {
+                this.clear_selection_command(cx);
+            }))
+            .on_action(cx.listener(|this, _: &TerminalCopySelection, _, _| {
+                this.copy_selection();
+            }))
+            .on_action(cx.listener(|this, _: &TerminalPasteClipboard, _, cx| {
+                this.paste_clipboard(cx);
+            }))
+            .on_action(cx.listener(|this, _: &TerminalClearScrollback, _, cx| {
+                this.clear_scrollback(cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.handle_key(event, cx);
             }))
+            .on_modifiers_changed(cx.listener(|_this, _event: &ModifiersChangedEvent, _, cx| {
+                // The cursor style reads the live Shift state during paint.
+                cx.notify();
+            }))
             .child(scroll_drag_listener)
             .child(tab_strip)
-            .child(toolbar)
+            .child(self.toolbar.clone())
             .child(body)
     }
 }

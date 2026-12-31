@@ -9,15 +9,19 @@
 
 pub mod engine;
 pub mod model;
+pub mod mouse;
 pub mod session;
 pub mod transport;
 
 pub use engine::{
-    SharedTerm, TerminalCell, TerminalCursor, TerminalEngine, TerminalGridSize, TerminalRow,
-    TerminalSnapshot, TerminalSpan,
+    SharedTerm, TerminalCell, TerminalCursor, TerminalEngine, TerminalGridSize,
+    TerminalSelectionPoint, TerminalSelectionRange, TerminalRow, TerminalSnapshot, TerminalSpan,
 };
 pub use model::{
     ConnectionProfile, SerialDataBits, SerialFlowControl, SerialParity, SerialSettings,
     SerialStopBits, TransportKind,
+};
+pub use mouse::{
+    TerminalMouseButton, TerminalMouseEvent, TerminalMouseEventKind, TerminalMouseMode,
 };
 pub use session::{SessionEvent, SessionState, TerminalSession};

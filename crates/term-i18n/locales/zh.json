@@ -5,6 +5,32 @@
   "lock": {
     "screen_tip": "锁定屏幕（右键设置密码）"
   },
+  "status": {
+    "focus_mode_removed": "已退出焦点模式"
+  },
+  "terminal": {
+    "breadcrumb": {
+      "shell_sessions": "Shell 会话"
+    },
+    "empty": "无终端",
+    "location": {
+      "local": "本地",
+      "network": "网络",
+      "serial": "串口",
+      "ssh": "SSH"
+    },
+    "tab": {
+      "close": "关闭终端标签页"
+    },
+    "toolbar": {
+      "add_to_favorites": "将此会话添加到收藏",
+      "copy": "复制终端",
+      "find": "在终端中查找",
+      "maximize": "最大化终端面板",
+      "pane_menu": "面板菜单",
+      "refresh": "刷新终端"
+    }
+  },
   "theme": {
     "dark": "深色",
     "gold": "金色",
@@ -17,6 +43,7 @@
     "close": "关闭窗口",
     "maximize": "最大化",
     "minimize": "最小化",
-    "restore": "向下还原"
+    "restore": "向下还原",
+    "title": "TermX — 本地"
   }
 }

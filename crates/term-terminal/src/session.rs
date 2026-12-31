@@ -9,8 +9,9 @@ use anyhow::Result;
 use async_channel::{Receiver, Sender, TryRecvError};
 use term_theme::TerminalScheme;
 
-use crate::engine::{TerminalEngine, TerminalGridSize, TerminalSnapshot};
+use crate::engine::{TerminalEngine, TerminalGridSize, TerminalSelectionRange, TerminalSnapshot};
 use crate::model::ConnectionProfile;
+use crate::mouse::TerminalMouseEvent;
 use crate::transport::{self, Transport};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,10 +55,16 @@ pub enum SessionEvent {
 
 enum SessionCommand {
     Write(Vec<u8>),
+    Mouse(TerminalMouseEvent),
     Clear,
     Resize(TerminalGridSize),
     Scroll(i32),
     Scheme(TerminalScheme),
+    ExtractSelection {
+        request_id: u64,
+        selection: TerminalSelectionRange,
+        buffer_revision: u64,
+    },
     Disconnect,
 }
 
@@ -66,6 +73,9 @@ struct SessionInner {
     command_tx: Sender<SessionCommand>,
     event_rx: Receiver<SessionEvent>,
     latest_frame: Arc<RwLock<Arc<TerminalSnapshot>>>,
+    /// The latest worker extraction result, tagged so the UI can ignore stale
+    /// requests after changing tabs or making a new selection.
+    selection_result: Arc<RwLock<Option<(u64, Option<String>)>>>,
     state: Arc<AtomicU8>,
 }
 
@@ -116,9 +126,12 @@ impl TerminalSession {
         let (command_tx, command_rx) = async_channel::bounded::<SessionCommand>(64);
         let (event_tx, event_rx) = async_channel::bounded::<SessionEvent>(256);
         let latest_frame = Arc::new(RwLock::new(initial_frame));
+        let selection_result: Arc<RwLock<Option<(u64, Option<String>)>>> =
+            Arc::new(RwLock::new(None));
         let state = Arc::new(AtomicU8::new(SessionState::Connecting as u8));
         let worker_profile = profile.clone();
         let worker_frame = Arc::clone(&latest_frame);
+        let worker_selection_result = Arc::clone(&selection_result);
         let worker_state = Arc::clone(&state);
         let thread_name = format!("termx-terminal-{}", profile.id);
 
@@ -133,6 +146,7 @@ impl TerminalSession {
                     command_rx,
                     event_tx,
                     worker_frame,
+                    worker_selection_result,
                     worker_state,
                 );
             })?;
@@ -143,6 +157,7 @@ impl TerminalSession {
                 command_tx,
                 event_rx,
                 latest_frame,
+                selection_result,
                 state,
             }),
         })
@@ -183,13 +198,58 @@ impl TerminalSession {
                 .is_ok()
     }
 
-    /// Clear the visible terminal locally and reset its logical line numbers.
+    /// Queue a mouse event for encoding and delivery to the terminal
+    /// application. The worker checks the live parser mode before writing;
+    /// the UI snapshot is used only to choose the local interaction path.
+    pub fn mouse(&self, event: TerminalMouseEvent) -> bool {
+        self.inner
+            .command_tx
+            .try_send(SessionCommand::Mouse(event))
+            .is_ok()
+    }
+
+    /// Clear only the local scrollback, leaving visible content unchanged.
     /// Unlike `write`, this does not send a keystroke to the remote shell.
     pub fn clear(&self) -> bool {
         self.inner
             .command_tx
             .try_send(SessionCommand::Clear)
             .is_ok()
+    }
+
+    /// Ask the session worker to extract a selection without locking Alacritty
+    /// on the UI thread. The result is tagged with `request_id`.
+    pub fn extract_selection(
+        &self,
+        request_id: u64,
+        selection: TerminalSelectionRange,
+        buffer_revision: u64,
+    ) -> bool {
+        self.inner
+            .command_tx
+            .try_send(SessionCommand::ExtractSelection {
+                request_id,
+                selection,
+                buffer_revision,
+            })
+            .is_ok()
+    }
+
+    /// Take the result for `request_id`. `None` means not ready yet; the inner
+    /// `Option` distinguishes a completed request with no text from no result.
+    pub fn take_selection_text(&self, request_id: u64) -> Option<Option<String>> {
+        let mut result = self
+            .inner
+            .selection_result
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matches_request = result
+            .as_ref()
+            .is_some_and(|(id, _)| *id == request_id);
+        if !matches_request {
+            return None;
+        }
+        result.take().map(|(_, text)| text)
     }
 
     pub fn resize(&self, size: TerminalGridSize) -> bool {
@@ -254,6 +314,7 @@ fn run_session(
     command_rx: Receiver<SessionCommand>,
     event_tx: Sender<SessionEvent>,
     latest_frame: Arc<RwLock<Arc<TerminalSnapshot>>>,
+    selection_result: Arc<RwLock<Option<(u64, Option<String>)>>>,
     state: Arc<AtomicU8>,
 ) {
     let mut transport: Option<Transport> = None;
@@ -286,13 +347,40 @@ fn run_session(
     let mut final_state = SessionState::Disconnected;
     // PTY resize (SIGWINCH) pending a quiet period, set on every grid resize.
     let mut pending_pty_resize: Option<(TerminalGridSize, Instant)> = None;
+    // Ctrl+L may produce its readline redraw in a later PTY read. Keep the
+    // viewport at the bottom through that first output as well.
+    let mut scroll_to_bottom_pending = false;
     'session: loop {
         // Commands are drained without blocking output processing.  A full
         // input queue applies backpressure to the caller instead of the UI.
         loop {
             match command_rx.try_recv() {
                 Ok(SessionCommand::Write(bytes)) => {
+                    // Ctrl+L is delegated to readline. Arm the engine's
+                    // one-shot exemption only when there is a real transport;
+                    // readline's ED 2 must not restart logical line numbers.
+                    let is_ctrl_l = bytes.len() == 1 && bytes[0] == 0x0c;
+                    if is_ctrl_l && transport.is_some() {
+                        engine.preserve_numbering_for_next_clear();
+                    }
                     if let Some(active) = transport.as_mut()
+                        && let Err(error) = active.write(&bytes)
+                    {
+                        feed_error(&mut engine, &error.to_string());
+                        publish(&mut engine, &latest_frame, &event_tx);
+                        set_state(&state, SessionState::Disconnected, &event_tx);
+                        let _ = event_tx.try_send(SessionEvent::Error(error.to_string()));
+                        break 'session;
+                    }
+                    if is_ctrl_l {
+                        engine.scroll_to_bottom();
+                        scroll_to_bottom_pending = true;
+                        publish(&mut engine, &latest_frame, &event_tx);
+                    }
+                }
+                Ok(SessionCommand::Mouse(event)) => {
+                    if let Some(bytes) = engine.encode_mouse_event(event)
+                        && let Some(active) = transport.as_mut()
                         && let Err(error) = active.write(&bytes)
                     {
                         feed_error(&mut engine, &error.to_string());
@@ -303,7 +391,8 @@ fn run_session(
                     }
                 }
                 Ok(SessionCommand::Clear) => {
-                    engine.clear_screen();
+                    scroll_to_bottom_pending = false;
+                    engine.clear_history();
                     publish(&mut engine, &latest_frame, &event_tx);
                 }
                 Ok(SessionCommand::Resize(next_size)) => {
@@ -320,12 +409,24 @@ fn run_session(
                     publish(&mut engine, &latest_frame, &event_tx);
                 }
                 Ok(SessionCommand::Scroll(lines)) => {
+                    scroll_to_bottom_pending = false;
                     engine.scroll(lines);
                     publish(&mut engine, &latest_frame, &event_tx);
                 }
                 Ok(SessionCommand::Scheme(scheme)) => {
                     engine.set_scheme(scheme);
                     publish(&mut engine, &latest_frame, &event_tx);
+                }
+                Ok(SessionCommand::ExtractSelection {
+                    request_id,
+                    selection,
+                    buffer_revision,
+                }) => {
+                    let text = engine.selection_text(selection, buffer_revision);
+                    let mut result = selection_result
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *result = Some((request_id, text));
                 }
                 Ok(SessionCommand::Disconnect) => break 'session,
                 Err(TryRecvError::Empty) => break,
@@ -342,6 +443,10 @@ fn run_session(
                 }
                 Ok(count) => {
                     let replies = engine.feed(&buffer[..count]);
+                    if scroll_to_bottom_pending {
+                        engine.scroll_to_bottom();
+                        scroll_to_bottom_pending = false;
+                    }
                     if !replies.is_empty()
                         && let Err(error) = active.write(&replies)
                     {

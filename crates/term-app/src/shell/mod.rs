@@ -7,6 +7,7 @@ mod box_drawing;
 pub mod opacity;
 pub mod panel_v;
 pub mod status_v;
+pub mod terminal_toolbar_v;
 pub mod terminal_v;
 pub mod title_v;
 pub mod workspace;
@@ -19,7 +20,7 @@ use gpui::{
     WindowDecorations, WindowHandle, div,
     prelude::FluentBuilder, px,
 };
-use term_i18n::{i18n, i18n_args, set_language};
+use term_i18n::{i18n, i18n_args};
 use term_theme::{Theme, ThemeMode};
 use term_ui::layout::LayoutExt;
 use term_ui::primitives::dismiss_tooltips;
@@ -130,10 +131,9 @@ impl MainView {
         let theme = Theme::for_mode(initial_theme);
         let metrics = theme.metrics;
         let scrolls = ScrollState::new();
-        set_language("en");
 
         let title = cx.new(move |_| {
-            TitleBarView::new("TermX \u{2014} localhost", metrics.window_chrome_height)
+            TitleBarView::new_localized("window.title", metrics.window_chrome_height)
         });
 
         let left_width = layout.left_width;
@@ -508,7 +508,7 @@ impl Render for MainView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleFocusMode, _, cx| {
-                this.status_message = "Focus mode removed.".to_owned();
+                this.status_message = i18n("status.focus_mode_removed").to_owned();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &IncreaseFontSize, _, cx| {
