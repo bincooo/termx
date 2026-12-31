@@ -64,7 +64,6 @@ struct PanelGeometry {
     top: f32,
     width: f32,
     height: f32,
-    chrome_height: f32,
 }
 
 pub struct MainView {
@@ -484,13 +483,11 @@ impl Render for MainView {
         } else {
             m.window_chrome_height
         };
-        let top_h = chrome_height;
         self.panel_geometry = Some(PanelGeometry {
             left,
             top,
             width: win_w,
             height: win_h,
-            chrome_height: top_h,
         });
         let status_visible = self.layout.status_bar_visible;
         let show_panels = !self.layout.terminal_fullscreen;
