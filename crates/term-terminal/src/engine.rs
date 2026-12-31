@@ -294,6 +294,15 @@ impl TerminalEngine {
         validate_size(size)?;
         self.term.lock().resize(GridSize(size));
         self.size = size;
+        // Reflow rewraps logical lines and shifts absolute grid indices, so a
+        // reset recorded before the resize no longer points at its original
+        // row and could restart numbering mid-screen. Re-anchor the restart
+        // to the new displayed top, keeping the screen numbered from 1.
+        // Sessions that never cleared keep their continuous numbering.
+        if !self.numbering_resets.is_empty() {
+            self.numbering_resets.clear();
+            self.record_numbering_reset();
+        }
         Ok(())
     }
 
