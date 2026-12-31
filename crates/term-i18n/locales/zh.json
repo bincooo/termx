@@ -5,6 +5,32 @@
   "lock": {
     "screen_tip": "锁定屏幕（右键设置密码）"
   },
+  "menu_bar": {
+    "focus_mode": "专注模式",
+    "focus_mode_tip": "进入专注模式 (Ctrl+Shift+F)",
+    "help": "帮助",
+    "help_option": {
+      "about": "关于 TermX...",
+      "version": "TermX {version}"
+    },
+    "menu_tip": "{menu}菜单",
+    "modes": "模式",
+    "search_tip": "命令面板 (Ctrl+Shift+P)",
+    "session": "会话",
+    "tools": "工具",
+    "tunnels": "隧道",
+    "tunnels_tip": "SSH 转发隧道",
+    "view": "视图",
+    "window": "窗口",
+    "window_option": {
+      "close_window": "关闭当前窗口",
+      "new_window": "新建窗口",
+      "next_window": "下一个窗口",
+      "previous_window": "上一个窗口",
+      "rename_window": "重命名窗口...",
+      "window_item": "窗口 {index}"
+    }
+  },
   "status": {
     "focus_mode_removed": "已退出焦点模式"
   },

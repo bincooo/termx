@@ -5,6 +5,32 @@
   "lock": {
     "screen_tip": "Lock screen (right-click to set password)"
   },
+  "menu_bar": {
+    "focus_mode": "Focus mode",
+    "focus_mode_tip": "Enter focus mode (Ctrl+Shift+F)",
+    "help": "Help",
+    "help_option": {
+      "about": "About TermX...",
+      "version": "TermX {version}"
+    },
+    "menu_tip": "{menu} menu",
+    "modes": "Modes",
+    "search_tip": "Command palette (Ctrl+Shift+P)",
+    "session": "Session",
+    "tools": "Tools",
+    "tunnels": "Tunnels",
+    "tunnels_tip": "SSH forwarding tunnels",
+    "view": "View",
+    "window": "Window",
+    "window_option": {
+      "close_window": "Close Window",
+      "new_window": "New Window",
+      "next_window": "Next Window",
+      "previous_window": "Previous Window",
+      "rename_window": "Rename Window...",
+      "window_item": "Window {index}"
+    }
+  },
   "status": {
     "focus_mode_removed": "Focus mode removed."
   },

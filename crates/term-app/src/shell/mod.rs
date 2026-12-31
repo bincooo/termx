@@ -4,6 +4,7 @@
 //! sibling `*_v` modules and are composed here.
 
 mod box_drawing;
+pub mod menu_v;
 pub mod opacity;
 pub mod panel_v;
 pub mod status_v;
@@ -33,6 +34,7 @@ use crate::actions::{
 };
 
 use crate::shell::{
+    menu_v::{MenuBarEvent, MenuBarView},
     panel_v::{PanelEvent, PanelResize, PanelView},
     status_v::{StatusBarEvent, StatusBarView},
     terminal_v::TerminalView,
@@ -73,6 +75,7 @@ pub struct MainView {
     pub theme: Theme,
     pub status_message: String,
     title: Entity<TitleBarView>,
+    menu_bar: Entity<MenuBarView>,
     left_panel: Entity<PanelView>,
     right_panel: Entity<PanelView>,
     footer_panel: Entity<PanelView>,
@@ -135,6 +138,7 @@ impl MainView {
         let title = cx.new(move |_| {
             TitleBarView::new_localized("window.title", metrics.window_chrome_height)
         });
+        let menu_bar = cx.new(move |_| MenuBarView::new(metrics.menu_bar_height));
 
         let left_width = layout.left_width;
         let right_width = layout.right_width;
@@ -163,6 +167,17 @@ impl MainView {
         cx.subscribe(&title, |_this, _emitter, event, cx| {
             match *event {
                 TitleBarEvent::Close => cx.quit(),
+            }
+        })
+        .detach();
+
+        // Menu / tool actions are not implemented yet; subscribe now so the
+        // menu bar view is wired and ready to drive them later.
+        cx.subscribe(&menu_bar, |_this, _emitter, event, _cx| {
+            match *event {
+                MenuBarEvent::MenuClicked(_)
+                | MenuBarEvent::ToolClicked(_)
+                | MenuBarEvent::MenuItemClicked(_) => {}
             }
         })
         .detach();
@@ -201,6 +216,7 @@ impl MainView {
             theme,
             status_message: String::new(),
             title,
+            menu_bar,
             left_panel,
             right_panel,
             footer_panel,
@@ -481,6 +497,7 @@ impl Render for MainView {
         });
         let status_visible = self.layout.status_bar_visible;
         let show_panels = !self.layout.terminal_fullscreen;
+        let menu_open = self.menu_bar.read(cx).is_open();
 
         self.sync_child_props(cx, win_w);
 
@@ -537,6 +554,10 @@ impl Render for MainView {
             .when(chrome_height > 0.0, |el| {
                 el.child(self.title.clone())
             })
+            // Top menu bar under the title bar (see `shell::menu_v`).
+            // Shown even with native decorations,
+            // where there is no client title bar above it.
+            .child(self.menu_bar.clone())
             .child(
                 // Four-zone body with empty shells: left panel | (center |
                 // right panel) over the footer strip. Panel contents were
@@ -633,6 +654,13 @@ impl Render for MainView {
             // Full-Width Bottom Status Bar (26px)
             .when(status_visible, |el| {
                 el.child(self.status.clone())
+            })
+            // Floating menu dropdown (click-away backdrop + panel), mounted
+            // after the body so it paints over the workspace.
+            .when(menu_open, |el| {
+                el.child(self.menu_bar.update(cx, |view, view_cx| {
+                    view.dropdown_layer(chrome_height, win_w, win_h, window, view_cx)
+                }))
             })
             // macOS-style crisp `1px` outer window perimeter border (adapts to Dark / Light / Gold)
             .child(term_ui::shell::WindowBorderOverlay {
