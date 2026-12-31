@@ -170,6 +170,7 @@ impl Render for PanelView {
             let theme = term_ui::theme::Theme::get(cx);
             (theme.mode, theme.ui)
         };
+        let header_height = term_theme::Theme::for_mode(theme_mode).metrics.pane_title_height;
         let zone = self.zone;
         let size = self.size;
         let host = cx.weak_entity();
@@ -200,7 +201,7 @@ impl Render for PanelView {
         };
         let header = div()
             .id(header_id)
-            .h(px(28.0))
+            .h(px(header_height))
             .w_full()
             .flex_shrink_0()
             .flex()

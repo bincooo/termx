@@ -5,6 +5,7 @@ members = [
     "crates/term-ui",
     "crates/term-logging",
     "crates/term-agent",
+    "crates/term-terminal",
     "crates/term-app",
 ]
 default-members = ["crates/term-app"]
@@ -23,6 +24,7 @@ term-theme = { path = "crates/term-theme" }
 term-i18n = { path = "crates/term-i18n" }
 term-ui = { path = "crates/term-ui" }
 term-logging = { path = "crates/term-logging" }
+term-terminal = { path = "crates/term-terminal" }
 
 # Desktop GPUI primitives and platform backend
 gpui = { package = "gpui-pre", version = "=0.3.16" }

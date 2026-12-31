@@ -1,0 +1,23 @@
+//! Unified terminal sessions backed by `alacritty_terminal`.
+//!
+//! The crate contains only transport-independent core logic:
+//! - [`model`]: credential-free connection profiles for all transports;
+//! - [`engine`]: Alacritty parsing and immutable snapshots;
+//! - [`session`] / [`transport`]: background I/O and shared session state.
+//!
+//! GPUI rendering and input handling live in `term-app`.
+
+pub mod engine;
+pub mod model;
+pub mod session;
+pub mod transport;
+
+pub use engine::{
+    SharedTerm, TerminalCell, TerminalCursor, TerminalEngine, TerminalGridSize, TerminalRow,
+    TerminalSnapshot, TerminalSpan,
+};
+pub use model::{
+    ConnectionProfile, SerialDataBits, SerialFlowControl, SerialParity, SerialSettings,
+    SerialStopBits, TransportKind,
+};
+pub use session::{SessionEvent, SessionState, TerminalSession};

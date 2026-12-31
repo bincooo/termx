@@ -84,15 +84,14 @@ fn main() -> Result<()> {
             window.set_client_inset(px(term_app::shell::WINDOW_SHADOW_INSET));
             let view = cx.new(|vcx| MainView::new(ThemeMode::Dark, vcx));
             view.update(cx, |main_view, vcx| {
-                main_view.observe_popup_parent(window, vcx)
+                main_view.observe_popup_parent(window, vcx);
+                main_view.focus_initial_terminal(window, vcx);
             });
             let weak_view = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 let _ = weak_view.update(cx, |main_view, wcx| main_view.request_exit(window, wcx));
                 false
             });
-            let fh = view.read(cx).focus_handle.clone();
-            window.focus(&fh, cx);
             view
         });
         cx.spawn(async move |cx| {

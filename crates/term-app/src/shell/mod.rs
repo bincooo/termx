@@ -1,13 +1,14 @@
 //! Root `MainView` GPUI Entity assembling the TermX workspace.
 //!
 //! Stateful application data lives here. Visual regions are implemented by the
-//! sibling `*View` modules and are composed here.
+//! sibling `*_v` modules and are composed here.
 
+mod box_drawing;
 pub mod opacity;
-pub mod panel_view;
-pub mod status_view;
-pub mod terminal_view;
-pub mod title_view;
+pub mod panel_v;
+pub mod status_v;
+pub mod terminal_v;
+pub mod title_v;
 pub mod workspace;
 
 use std::rc::Rc;
@@ -31,10 +32,10 @@ use crate::actions::{
 };
 
 use crate::shell::{
-    panel_view::{PanelEvent, PanelResize, PanelView},
-    status_view::{StatusBarEvent, StatusBarView},
-    terminal_view::TerminalView,
-    title_view::{TitleBarEvent, TitleBarView},
+    panel_v::{PanelEvent, PanelResize, PanelView},
+    status_v::{StatusBarEvent, StatusBarView},
+    terminal_v::TerminalView,
+    title_v::{TitleBarEvent, TitleBarView},
     workspace::{LayoutState, PaneZone},
 };
 
@@ -91,6 +92,13 @@ pub struct MainView {
 }
 
 impl MainView {
+    /// Give keyboard input to the terminal instead of the root workspace when
+    /// the window opens. Other child views can explicitly take focus later.
+    pub fn focus_initial_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.terminal.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+    }
+
     /// Dismiss tooltips when the main window loses OS focus.
     pub fn observe_popup_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.observe_window_activation(window, |_this, window, cx| {
@@ -135,7 +143,12 @@ impl MainView {
         let left_panel = cx.new(move |_| PanelView::new(PaneZone::Left, left_width));
         let right_panel = cx.new(move |_| PanelView::new(PaneZone::Right, right_width));
         let footer_panel = cx.new(move |_| PanelView::new(PaneZone::Footer, footer_height));
-        let terminal = cx.new(move |_| TerminalView::new());
+        let terminal_session = terminal_v::local_session(theme.terminal.clone());
+        let terminal_scheme = theme.terminal.clone();
+        let terminal_font_size = metrics.terminal_font_size;
+        let terminal = cx.new(move |cx| {
+            TerminalView::new(terminal_session, terminal_font_size, terminal_scheme, cx)
+        });
 
         let workspace_scroll = scrolls.status_workspace_scroll.clone();
         let status = cx.new(move |_| {
@@ -223,6 +236,10 @@ impl MainView {
         self.layout.theme_mode = mode;
         self.theme = Theme::for_mode(mode);
         self.sync_ui_font_metrics();
+        let terminal_scheme = self.theme.terminal.clone();
+        self.terminal.update(cx, |view, _| {
+            view.set_scheme(terminal_scheme);
+        });
         self.status_message =
             i18n_args("theme.switched", &[("theme", i18n(mode.label()))]);
         cx.notify();
@@ -235,6 +252,9 @@ impl MainView {
             "font.size_status",
             &[("size", &format!("{sz:.0}"))],
         );
+        self.terminal.update(cx, |view, terminal_cx| {
+            view.set_font_size(sz, terminal_cx);
+        });
         cx.notify();
     }
 
@@ -537,6 +557,8 @@ impl Render for MainView {
                 // removed; only the frames and drag splitters remain.
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .min_h_0()
                     .w_full()
                     .overflow_hidden()
                     .flex()
@@ -561,6 +583,8 @@ impl Render for MainView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
+                            .min_h_0()
                             .h_full()
                             .overflow_hidden()
                             .flex()
@@ -568,6 +592,8 @@ impl Render for MainView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
                                     .w_full()
                                     .overflow_hidden()
                                     .flex()

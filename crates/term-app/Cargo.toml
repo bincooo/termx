@@ -35,6 +35,7 @@ term-logging.workspace = true
 chrono.workspace = true
 term-theme.workspace = true
 term-ui.workspace = true
+term-terminal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true

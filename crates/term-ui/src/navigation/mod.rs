@@ -58,6 +58,8 @@ pub fn tab_title(
     let text: SharedString = text.into();
     div()
         .h_full()
+        .flex()
+        .items_center()
         .ellipsis_line()
         .text_size(text_size)
         .text_color(if selected { selected_ink } else { normal_ink })
