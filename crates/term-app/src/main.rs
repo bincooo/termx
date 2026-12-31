@@ -30,7 +30,38 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
     .clone()
 }
 
+/// On X11, GPUI talks to input methods through XIM. Some desktop sessions leave
+/// `XMODIFIERS` empty or point it at ibus even when fcitx5 is the active input
+/// method, in which case fcitx5 never sees key events. Normalize it before the
+/// X11/XIM connection is opened.
+#[cfg(target_os = "linux")]
+fn ensure_fcitx_xim_modifiers() {
+    use std::path::PathBuf;
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("DISPLAY").is_none()
+    {
+        return;
+    }
+    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) else {
+        return;
+    };
+    if !PathBuf::from(runtime_dir).join("fcitx5").exists() {
+        return;
+    }
+    let modifiers = std::env::var("XMODIFIERS").unwrap_or_default();
+    if modifiers.split('@').any(|part| part.starts_with("im=fcitx")) {
+        return;
+    }
+    log::info!("Detected running fcitx5 on X11; setting XMODIFIERS=@im=fcitx for XIM");
+    // SAFETY: called once on the main thread before any GUI or X11 threads start.
+    unsafe { std::env::set_var("XMODIFIERS", "@im=fcitx") };
+}
+
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    ensure_fcitx_xim_modifiers();
+
     let config_dir = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)

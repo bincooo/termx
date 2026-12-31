@@ -102,7 +102,24 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
     }
 
     fn handle_close(&mut self, client: &mut C, _input_method_id: u16) -> Result<(), ClientError> {
+        self.connected = false;
         client.disconnect()
+    }
+
+    fn handle_destroy_ic(
+        &mut self,
+        _client: &mut C,
+        _input_method_id: u16,
+        input_context_id: u16,
+    ) -> Result<(), ClientError> {
+        if input_context_id == self.ic_id {
+            self.connected = false;
+        }
+        Ok(())
+    }
+
+    fn handle_disconnect(&mut self) {
+        self.connected = false;
     }
 
     fn handle_preedit_draw(

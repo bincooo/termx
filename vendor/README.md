@@ -9,7 +9,7 @@
 
 | 目录 | 包名 | 版本 | 补丁文件 | 改动摘要 |
 | --- | --- | --- | --- | --- |
-| `gpui-pre-linux/` | `gpui-pre-linux` | 0.3.16 | `patches/gpui-pre-linux-0.3.16.patch` | SHAPE 输入区域裁剪、窗口四角专用光标 |
+| `gpui-pre-linux/` | `gpui-pre-linux` | 0.3.16 | `patches/gpui-pre-linux-0.3.16.patch` | SHAPE 输入区域裁剪、窗口四角专用光标、X11 XIM/fcitx5 输入法重连与 IC 复用 |
 
 补丁以 `patch -p1` 套用；升级、冲突处理与重新生成补丁的步骤见
 [`patches/README.md`](patches/README.md)。
@@ -44,3 +44,15 @@ GPUI 的 `CursorStyle` 只有 `ResizeUpLeftDownRight`（NW/SE）和
 
 Wayland 的 cursor-shape-v1 协议只有 `nwse-resize`/`nesw-resize` 标准形状，没有
 四角形状，因此 Wayland 保持原行为；主题缺少 `*_corner` 名称时同样回退到双箭头。
+
+### 3. X11 XIM / fcitx5 中文输入法修复
+
+`src/linux/x11/client.rs` 与 `src/linux/x11/xim_handler.rs`：
+
+- 原先一次 `XIMClientError`（例如 fcitx5 重启或瞬时坏应答）会永久丢弃 XIM 客户端，
+  此后按键直接以 ASCII 进入终端，中文输入法彻底失效直到重启应用；现在会在焦点会话内
+  有限次重连 XIM，并在异步握手停滞时重试。
+- `enable_ime` 不再在每次 `FocusIn` 调用 `create_ic` 泄漏孤儿输入上下文，而是复用握手阶段
+  创建的 IC，仅通过 `set_ic_values` 更新窗口与光标位置。
+- 实现 `handle_destroy_ic` / `handle_disconnect`，并在 `handle_close` 中清除 `connected`，
+  使 fcitx5 侧销毁 IC 或断开连接后能被检测到并重新建连。

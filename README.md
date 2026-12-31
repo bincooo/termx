@@ -115,6 +115,18 @@ TermX 把配置保存在 `~/.termx/` 目录中：
 
 如果不想安装，可以在 shell 中执行 `export TERM=xterm-256color`，或把会话的终端类型改回默认值（留空）。
 
+### X11 下 fcitx5 中文输入法无法使用
+
+TermX 在 X11 上通过 XIM 与输入法通信。若桌面环境把 `XMODIFIERS` 设成 `@im=ibus` 或留空，
+fcitx5 会收不到按键；应用启动时会检测到运行中的 fcitx5 并自动将 `XMODIFIERS` 修正为
+`@im=fcitx`。若仍无法输入，可在启动前手动指定：
+
+```bash
+XMODIFIERS=@im=fcitx GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx termx
+```
+
+运行过程中 fcitx5 重启或 XIM 连接出错时，应用会尝试自动重连；若仍无候选框，切换一次窗口焦点即可重新建连。
+
 ## 许可证
 
 本项目以 `Apache-2.0 OR MIT` 双许可证发布。第三方组件的归属信息见 `packaging/deb/copyright` 与 `packaging/deb/licenses/`。

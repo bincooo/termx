@@ -6,7 +6,7 @@
 
 | 补丁 | 上游包 | 基准版本 | 覆盖文件 | 内容 |
 | --- | --- | --- | --- | --- |
-| `gpui-pre-linux-0.3.16.patch` | `gpui-pre-linux` | 0.3.16 | `Cargo.toml`、`src/` | X11 SHAPE 输入区域裁剪（`Cargo.toml` 为 `x11rb` 打开 `shape` feature），以及窗口四角按光标主题解析 `top_left_corner` 等专用角光标（X11） |
+| `gpui-pre-linux-0.3.16.patch` | `gpui-pre-linux` | 0.3.16 | `Cargo.toml`、`src/` | X11 SHAPE 输入区域裁剪（`Cargo.toml` 为 `x11rb` 打开 `shape` feature）、窗口四角按光标主题解析 `top_left_corner` 等专用角光标（X11），以及 X11 XIM/fcitx5 输入法自动重连与 IC 复用 |
 
 补丁均已用 `patch -p1` 在对应版本的原始 `.crate` 上验证，应用后的 `src/`
 （以及 `gpui-pre-linux` 的 `Cargo.toml`）与 `vendor/` 中的副本逐字节一致。

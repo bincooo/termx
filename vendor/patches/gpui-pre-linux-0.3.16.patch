@@ -203,9 +203,18 @@ index 2308df1..d668e2d 100644
 +    }
 +}
 diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
-index c5dae36..25cc88d 100644
+index c5dae36..055fa79 100644
 --- a/src/linux/x11/client.rs
 +++ b/src/linux/x11/client.rs
+@@ -38,7 +38,7 @@ use x11rb::{
+     wrapper::ConnectionExt as _,
+     xcb_ffi::XCBConnection,
+ };
+-use xim::{AttributeName, Client, InputStyle, x11rb::X11rbClient};
++use xim::{AttributeName, Client, x11rb::X11rbClient};
+ use xkbc::x11::ffi::{XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSION};
+ use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
+ 
 @@ -51,7 +51,8 @@ use super::{
  };
  
@@ -216,7 +225,23 @@ index c5dae36..25cc88d 100644
      is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
      log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
      platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
-@@ -181,6 +182,32 @@ struct ScrollAxisState {
+@@ -81,6 +82,15 @@ pub(crate) const XINPUT_ALL_DEVICE_GROUPS: xinput::DeviceId = 1;
+ 
+ const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
+ 
++/// Maximum XIM reconnect attempts triggered by protocol errors within a single
++/// focus session. Prevents a tight reconnect loop when the input method server
++/// (e.g. fcitx5) keeps returning bad replies.
++const MAX_XIM_PROTOCOL_ERROR_RECONNECTS: u8 = 3;
++
++/// Events to process after a protocol-error reconnect before retrying if the
++/// asynchronous XIM handshake still has not completed.
++const MAX_XIM_RECONNECT_EVENTS: u16 = 100;
++
+ pub(crate) struct WindowRef {
+     window: X11WindowStatePtr,
+     refresh_state: Option<RefreshState>,
+@@ -181,6 +191,32 @@ struct ScrollAxisState {
      scroll_value: Option<f32>,
  }
  
@@ -249,7 +274,7 @@ index c5dae36..25cc88d 100644
  pub struct X11ClientState {
      /// A weak pointer to this state, for event-loop callbacks registered by its methods.
      this: X11ClientStatePtr,
-@@ -194,6 +221,10 @@ pub struct X11ClientState {
+@@ -194,6 +230,10 @@ pub struct X11ClientState {
      pub(crate) last_click: Instant,
      pub(crate) last_mouse_button: Option<MouseButton>,
      pub(crate) last_location: Point<Pixels>,
@@ -260,8 +285,19 @@ index c5dae36..25cc88d 100644
      pub(crate) current_count: usize,
      pub(crate) pinch_scale: f32,
  
-@@ -228,8 +259,8 @@ pub struct X11ClientState {
+@@ -226,10 +266,19 @@ pub struct X11ClientState {
+     pub(crate) compose_state: Option<xkbc::compose::State>,
+     pub(crate) pre_edit_text: Option<String>,
      pub(crate) composing: bool,
++    /// Whether a reconnect was already attempted during the current keyboard focus session.
++    /// Reset on FocusOut so each refocus gets a fresh attempt.
++    xim_reconnect_attempted_for_focus: bool,
++    /// Protocol-error reconnect attempts in the current focus session.
++    xim_protocol_error_reconnect_count: u8,
++    /// Whether a protocol-error reconnect initiated an XIM handshake that has not completed.
++    xim_handshake_reconnect_pending: bool,
++    /// Events processed since the last protocol-error reconnect while the handshake is pending.
++    xim_reconnect_event_count: u16,
      pub(crate) pre_key_char_down: Option<Keystroke>,
      pub(crate) cursor_handle: cursor::Handle,
 -    pub(crate) cursor_styles: FxHashMap<xproto::Window, CursorStyle>,
@@ -271,7 +307,7 @@ index c5dae36..25cc88d 100644
      pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
      pub(crate) cursor_hidden_window: Option<xproto::Window>,
  
-@@ -517,6 +548,7 @@ impl X11Connection {
+@@ -517,6 +566,7 @@ impl X11Connection {
                  last_click: Instant::now(),
                  last_mouse_button: None,
                  last_location: Point::new(px(0.0), px(0.0)),
@@ -279,7 +315,182 @@ index c5dae36..25cc88d 100644
                  current_count: 0,
                  pinch_scale: 1.0,
                  gpu_context: Rc::new(RefCell::new(None)),
-@@ -1347,16 +1379,17 @@ impl X11Client {
+@@ -542,6 +592,10 @@ impl X11Connection {
+                 pre_edit_text: None,
+                 pre_key_char_down: None,
+                 composing: false,
++                xim_reconnect_attempted_for_focus: false,
++                xim_protocol_error_reconnect_count: 0,
++                xim_handshake_reconnect_pending: false,
++                xim_reconnect_event_count: 0,
+ 
+                 cursor_handle,
+                 cursor_styles: FxHashMap::default(),
+@@ -769,6 +823,27 @@ impl X11Client {
+ 
+                 let mut state = self.0.borrow_mut();
+                 state.restore_xim(ximc, xim_handler);
++
++                if state.xim_handshake_reconnect_pending {
++                    let connected = state
++                        .xim_handler
++                        .as_ref()
++                        .is_some_and(|handler| handler.connected);
++                    if connected {
++                        state.xim_handshake_reconnect_pending = false;
++                        state.xim_reconnect_event_count = 0;
++                    } else {
++                        state.xim_reconnect_event_count += 1;
++                        if state.xim_reconnect_event_count >= MAX_XIM_RECONNECT_EVENTS {
++                            log::warn!(
++                                "XIM handshake did not complete after {MAX_XIM_RECONNECT_EVENTS} events, retrying reconnect"
++                            );
++                            drop(state);
++                            self.reconnect_xim_after_protocol_error();
++                            continue;
++                        }
++                    }
++                }
+                 drop(state);
+ 
+                 if let Some(event) = xim_callback_event {
+@@ -787,14 +862,13 @@ impl X11Client {
+                         }
+                     }
+                     Err(err) => {
+-                        // this might happen when xim server crashes on one of the events
+-                        // we do lose 1-2 keys when crash happens since there is no reliable way to get that info
+-                        // luckily, x11 sends us window not found error when xim server crashes upon further key press
+-                        // hence we fall back to handle_event
+-                        log::error!("XIMClientError: {}", err);
+-                        let mut state = self.0.borrow_mut();
+-                        state.take_xim();
+-                        drop(state);
++                        // Fcitx can return a bad reply after a crash or restart. Do not
++                        // permanently discard the XIM client here: open a fresh connection
++                        // and let the async handshake (handle_connect -> handle_open ->
++                        // handle_get_im_values -> handle_create_ic) rebuild the input
++                        // context on subsequent filter_event calls.
++                        log::warn!("XIMClientError: {err}");
++                        self.reconnect_xim_after_protocol_error();
+                         self.handle_event(event);
+                     }
+                 }
+@@ -820,29 +894,85 @@ impl X11Client {
+         Ok(())
+     }
+ 
+-    pub fn enable_ime(&self) {
++    /// Reopens the XIM connection after a protocol error instead of permanently
++    /// dropping IME support. The async handshake completes on subsequent
++    /// `filter_event` calls, which creates a fresh input context automatically.
++    fn reconnect_xim_after_protocol_error(&self) -> bool {
++        let mut state = self.0.borrow_mut();
++        if state.xim_protocol_error_reconnect_count >= MAX_XIM_PROTOCOL_ERROR_RECONNECTS {
++            log::warn!(
++                "Giving up on XIM reconnect after {MAX_XIM_PROTOCOL_ERROR_RECONNECTS} errors this focus session; refocus the window to retry"
++            );
++            state.discard_xim();
++            return false;
++        }
++
++        state.xim_protocol_error_reconnect_count += 1;
++        if !state.open_xim_connection() {
++            log::warn!("XIM reconnect failed: could not open a new XIM connection");
++            return false;
++        }
++        state.xim_handshake_reconnect_pending = true;
++        state.xim_reconnect_event_count = 0;
++        true
++    }
++
++    /// Ensures an XIM connection exists when a window gains keyboard focus,
++    /// attempting at most one reconnect per focus session.
++    fn ensure_xim_connection_on_focus(&self) -> bool {
+         let mut state = self.0.borrow_mut();
+-        if !state.has_xim() {
++        if state.has_xim() {
++            return true;
++        }
++        if state.xim_reconnect_attempted_for_focus {
++            log::warn!("IME unavailable: XIM reconnect already attempted for this focus session");
++            return false;
++        }
++
++        state.xim_reconnect_attempted_for_focus = true;
++        if !state.open_xim_connection() {
++            log::warn!("XIM reconnect on focus failed");
++            return false;
++        }
++        true
++    }
++
++    pub fn enable_ime(&self) {
++        if !self.ensure_xim_connection_on_focus() {
+             return;
+         }
+ 
++        let mut state = self.0.borrow_mut();
+         let Some((mut ximc, xim_handler)) = state.take_xim() else {
+             return;
+         };
++        let keyboard_focused_window = state.keyboard_focused_window;
++        drop(state);
++
++        if !xim_handler.connected {
++            // The asynchronous handshake has not completed. If the XIM server
++            // never responds (e.g. fcitx restarted mid-handshake), this connection
++            // is dead; discard it so the next attempt starts fresh.
++            drop(ximc);
++            drop(xim_handler);
++            let mut state = self.0.borrow_mut();
++            state.discard_xim();
++            state.xim_reconnect_attempted_for_focus = false;
++            drop(state);
++            self.ensure_xim_connection_on_focus();
++            return;
++        }
++
+         let mut ic_attributes = ximc
+             .build_ic_attributes()
+-            .push(AttributeName::InputStyle, InputStyle::PREEDIT_CALLBACKS)
+             .push(AttributeName::ClientWindow, xim_handler.window)
+             .push(AttributeName::FocusWindow, xim_handler.window);
+ 
+-        let window_id = state.keyboard_focused_window;
+-        drop(state);
+-        if let Some(window_id) = window_id {
++        if let Some(window_id) = keyboard_focused_window {
+             let Some(window) = self.get_window(window_id) else {
+                 log::error!("Failed to get window for IME positioning");
+                 let mut state = self.0.borrow_mut();
+-                state.ximc = Some(ximc);
+-                state.xim_handler = Some(xim_handler);
++                state.restore_xim(ximc, xim_handler);
+                 return;
+             };
+             if let Some(scaled_area) = window.get_ime_area() {
+@@ -858,7 +988,10 @@ impl X11Client {
+                     });
+             }
+         }
+-        ximc.create_ic(xim_handler.im_id, ic_attributes.build())
++        // Update the existing input context instead of creating a new one on
++        // every FocusIn; repeated create_ic leaks orphan ICs on the XIM server
++        // and can leave fcitx5 talking to a stale context.
++        ximc.set_ic_values(xim_handler.im_id, xim_handler.ic_id, ic_attributes.build())
+             .ok();
+         let mut state = self.0.borrow_mut();
+         state.restore_xim(ximc, xim_handler);
+@@ -1083,6 +1216,7 @@ impl X11Client {
+                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
+                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+                 state.keyboard_focused_window = None;
++                state.reset_xim_reconnect_state();
+                 if let Some(compose_state) = state.compose_state.as_mut() {
+                     compose_state.reset();
+                 }
+@@ -1347,16 +1481,17 @@ impl X11Client {
                  if window.is_blocked() {
                      // We want to set the cursor to the default arrow
                      // when the window is blocked
@@ -303,7 +514,7 @@ index c5dae36..25cc88d 100644
                          check_reply(
                              || "Failed to set cursor style",
                              state.xcb_connection.change_window_attributes(
-@@ -1376,6 +1409,7 @@ impl X11Client {
+@@ -1376,6 +1511,7 @@ impl X11Client {
                      px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
                      px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
                  );
@@ -311,7 +522,7 @@ index c5dae36..25cc88d 100644
                  let modifiers = modifiers_from_xinput_info(event.mods);
                  state.modifiers = modifiers;
                  drop(state);
-@@ -1406,6 +1440,10 @@ impl X11Client {
+@@ -1406,6 +1542,10 @@ impl X11Client {
                  window.set_hovered(true);
                  let mut state = self.0.borrow_mut();
                  state.mouse_focused_window = Some(event.event);
@@ -322,7 +533,7 @@ index c5dae36..25cc88d 100644
                  state.restore_cursor_after_hide();
              }
              Event::XinputLeave(event) if event.mode == xinput::NotifyMode::NORMAL => {
-@@ -1414,6 +1452,7 @@ impl X11Client {
+@@ -1414,6 +1554,7 @@ impl X11Client {
                  // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                  reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
                  state.mouse_focused_window = None;
@@ -330,7 +541,7 @@ index c5dae36..25cc88d 100644
                  let pressed_button = pressed_button_from_mask(event.buttons[0]);
                  let position = point(
                      px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-@@ -1766,30 +1805,32 @@ impl X11Client {
+@@ -1766,30 +1907,32 @@ impl X11Client {
          let Some(focused_window) = state.mouse_focused_window else {
              return;
          };
@@ -369,7 +580,49 @@ index c5dae36..25cc88d 100644
              return;
          };
  
-@@ -2095,14 +2136,25 @@ impl X11ClientState {
+@@ -1954,6 +2097,41 @@ impl X11ClientState {
+         self.ximc.is_some() && self.xim_handler.is_some()
+     }
+ 
++    /// Drops the current XIM client when the connection is broken and must be replaced.
++    fn discard_xim(&mut self) {
++        self.ximc.take();
++        self.xim_handler.take();
++        self.composing = false;
++    }
++
++    fn reset_xim_reconnect_state(&mut self) {
++        self.xim_reconnect_attempted_for_focus = false;
++        self.xim_protocol_error_reconnect_count = 0;
++        self.xim_handshake_reconnect_pending = false;
++        self.xim_reconnect_event_count = 0;
++    }
++
++    /// Opens a fresh XIM connection to the input method server (e.g. fcitx5).
++    /// `im_id` / `ic_id` are assigned asynchronously by the handshake callbacks.
++    fn open_xim_connection(&mut self) -> bool {
++        self.discard_xim();
++
++        let Some(ximc) =
++            X11rbClient::init(Rc::clone(&self.xcb_connection), self.x_root_index, None).ok()
++        else {
++            log::warn!("open_xim_connection: X11rbClient::init failed");
++            return false;
++        };
++
++        let mut xim_handler = XimHandler::new();
++        if let Some(window) = self.keyboard_focused_window {
++            xim_handler.window = window;
++        }
++        self.ximc = Some(ximc);
++        self.xim_handler = Some(xim_handler);
++        true
++    }
++
+     fn take_xim(&mut self) -> Option<(X11rbClient<Rc<XCBConnection>>, XimHandler)> {
+         let ximc = self
+             .ximc
+@@ -2095,14 +2273,25 @@ impl X11ClientState {
              .expect("Failed to initialize window refresh timer")
      }
  
@@ -398,7 +651,7 @@ index c5dae36..25cc88d 100644
              for cursor_icon_name in cursor_icon_names {
                  match self
                      .cursor_handle
-@@ -2155,7 +2207,7 @@ impl X11ClientState {
+@@ -2155,7 +2344,7 @@ impl X11ClientState {
              }
          };
  
@@ -407,7 +660,7 @@ index c5dae36..25cc88d 100644
          cursor
      }
  
-@@ -2200,15 +2252,15 @@ impl X11ClientState {
+@@ -2200,15 +2389,15 @@ impl X11ClientState {
          let Some(hidden_window) = self.cursor_hidden_window.take() else {
              return;
          };
@@ -501,3 +754,34 @@ index fd5fe9d..a098b7a 100644
      fn request_decorations(&self, mut decorations: gpui::WindowDecorations) {
          let mut state = self.0.state.borrow_mut();
  
+diff --git a/src/linux/x11/xim_handler.rs b/src/linux/x11/xim_handler.rs
+index 82b7c96..3fefe2d 100644
+--- a/src/linux/x11/xim_handler.rs
++++ b/src/linux/x11/xim_handler.rs
+@@ -102,9 +102,26 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler
+     }
+ 
+     fn handle_close(&mut self, client: &mut C, _input_method_id: u16) -> Result<(), ClientError> {
++        self.connected = false;
+         client.disconnect()
+     }
+ 
++    fn handle_destroy_ic(
++        &mut self,
++        _client: &mut C,
++        _input_method_id: u16,
++        input_context_id: u16,
++    ) -> Result<(), ClientError> {
++        if input_context_id == self.ic_id {
++            self.connected = false;
++        }
++        Ok(())
++    }
++
++    fn handle_disconnect(&mut self) {
++        self.connected = false;
++    }
++
+     fn handle_preedit_draw(
+         &mut self,
+         _client: &mut C,
