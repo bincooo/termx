@@ -182,9 +182,26 @@ fn terminal_grid_size(
     }
 }
 
+/// A byte range of `text` painted in inverted colors: the focused cursor cell
+/// inside a batched ASCII run, re-inked with the cell's background. The range
+/// is a half-open interval `[byte_start, byte_end)` over UTF-8 bytes.
+#[derive(Clone, Copy)]
+struct RunInversion {
+    byte_start: usize,
+    byte_end: usize,
+    color: gpui::Hsla,
+}
+
 /// Paint one text run at a terminal column. `force_width` is important here:
 /// GPUI's normal text shaper otherwise uses the font's advance, which can drift
 /// from the terminal grid after fallback or ligature substitution.
+///
+/// `inversion` recolors a byte range of `text` (the focused cursor cell inside
+/// a batched ASCII run) without splitting the shape call: the force-width pass
+/// keeps glyphs within 1px of their shaped position, so reshaping a substring
+/// on its own would place it slightly differently and make text visibly shift
+/// as the cursor moves. A styled sub-run of the same layout changes colors
+/// only and leaves every glyph exactly where it would be without the cursor.
 #[allow(clippy::too_many_arguments)]
 fn paint_terminal_text_run(
     window: &mut Window,
@@ -200,6 +217,7 @@ fn paint_terminal_text_run(
     line_height: f32,
     font: &gpui::Font,
     fg: gpui::Hsla,
+    inversion: Option<RunInversion>,
 ) {
     if text.is_empty() || clip_cells == 0 {
         return;
@@ -208,18 +226,35 @@ fn paint_terminal_text_run(
         grid_origin.x + px(cell_width * column as f32),
         grid_origin.y + px(line_height * row as f32),
     );
-    let run = gpui::TextRun {
-        len: text.len(),
+    let run_for = |len: usize, color: gpui::Hsla| gpui::TextRun {
+        len,
         font: font.clone(),
-        color: fg,
+        color,
         background_color: None,
         underline: None,
         strikethrough: None,
     };
+    let runs: Vec<gpui::TextRun> = if let Some(inversion) = inversion {
+        let start = inversion.byte_start.min(text.len());
+        let end = inversion.byte_end.max(start).min(text.len());
+        let mut runs = Vec::with_capacity(3);
+        if start > 0 {
+            runs.push(run_for(start, fg));
+        }
+        if end > start {
+            runs.push(run_for(end - start, inversion.color));
+        }
+        if end < text.len() {
+            runs.push(run_for(text.len() - end, fg));
+        }
+        runs
+    } else {
+        vec![run_for(text.len(), fg)]
+    };
     let shaped = window.text_system().shape_line(
         gpui::SharedString::from(text.clone()),
         font_size,
-        &[run],
+        &runs,
         Some(px(cell_width * force_width_cells)),
     );
 
@@ -236,6 +271,9 @@ fn paint_terminal_text_run(
             .any(|(index, glyph_index)| glyph_index != index);
     if drifted {
         for (offset, ch) in text.chars().enumerate() {
+            let color = inversion
+                .filter(|inversion| offset >= inversion.byte_start && offset < inversion.byte_end)
+                .map_or(fg, |inversion| inversion.color);
             paint_terminal_text_run(
                 window,
                 cx,
@@ -249,7 +287,8 @@ fn paint_terminal_text_run(
                 cell_width,
                 line_height,
                 font,
-                fg,
+                color,
+                None,
             );
         }
         return;
@@ -274,8 +313,17 @@ fn paint_terminal_text_run(
     });
 }
 
+/// Focused block cursor painted inside the grid so the glyph underneath is
+/// drawn in inverted colors instead of being covered by an overlay.
+#[derive(Clone, Copy)]
+struct TerminalCursorPaint {
+    row: usize,
+    col: usize,
+}
+
 /// Paint the complete grid in one coordinate system. In particular, spacer
 /// cells participate in background runs but never produce foreground text.
+#[allow(clippy::too_many_arguments)]
 fn paint_terminal_content(
     snapshot: &TerminalSnapshot,
     font: &gpui::Font,
@@ -283,6 +331,7 @@ fn paint_terminal_content(
     font_size: Pixels,
     cell_width: f32,
     line_height: f32,
+    cursor: Option<TerminalCursorPaint>,
     bounds: gpui::Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
@@ -336,6 +385,36 @@ fn paint_terminal_content(
             window.paint_quad(gpui::fill(rect, to_hsla(color)));
         }
 
+        // The focused cursor cell, looked up once per row. Its band is painted
+        // below and its glyph is re-inked through `cursor_inverted_ink`.
+        let cursor_column = cursor
+            .filter(|cursor| cursor.row == row_index)
+            .map(|cursor| cursor.col);
+        let cursor_cell = cursor_column.and_then(|col| {
+            row.cells
+                .iter()
+                .find(|cell| !cell.spacer && usize::from(cell.column) == col)
+        });
+        // Invert the focused cursor cell's background before text is painted,
+        // so the glyph drawn on top uses the original cell background as ink.
+        if let Some(cell) = cursor_cell {
+            let col = usize::from(cell.column);
+            let span = usize::from(cell.width).max(1);
+            let inverted_bg = cell.fg;
+            let x0 = window.pixel_snap(bounds.origin.x + cell_width_px * col as f32);
+            let x1 = window.pixel_snap(bounds.origin.x + cell_width_px * (col + span) as f32);
+            let y0 = window.pixel_snap(row_y);
+            let y1 = window.pixel_snap(row_y + line_height_px);
+            window.paint_quad(gpui::fill(
+                gpui::Bounds::from_corners(gpui::point(x0, y0), gpui::point(x1, y1)),
+                to_hsla(inverted_bg),
+            ));
+        }
+        // Ink for the cursor cell's glyph: its stored background, or the
+        // default background when the cell carries none.
+        let cursor_inverted_ink =
+            cursor_cell.map(|cell| to_hsla(cell.bg.unwrap_or(snapshot.default_bg)));
+
         let mut cell_index = 0;
         while cell_index < row.cells.len() {
             if row.cells[cell_index].spacer {
@@ -349,6 +428,12 @@ fn paint_terminal_content(
             let width = row.cells[cell_index].width;
             let bold = row.cells[cell_index].bold;
             let fg = row.cells[cell_index].fg;
+            let at_cursor = cursor_column == Some(usize::from(column));
+            let paint_fg = if at_cursor {
+                cursor_inverted_ink.unwrap_or_else(|| to_hsla(snapshot.default_bg))
+            } else {
+                to_hsla(fg)
+            };
             let text_is_ascii = row.cells[cell_index].text.is_ascii();
             let mut chars = row.cells[cell_index].text.chars();
             let first = chars.next();
@@ -368,7 +453,7 @@ fn paint_terminal_content(
                         y1,
                         cell_width,
                         window.scale_factor(),
-                        to_hsla(fg),
+                        paint_fg,
                         &mut quads,
                     );
                     if quads.is_empty() {
@@ -387,7 +472,8 @@ fn paint_terminal_content(
                             cell_width,
                             line_height,
                             if bold { bold_font } else { font },
-                            to_hsla(fg),
+                            paint_fg,
+                            None,
                         );
                     } else {
                         for quad in quads {
@@ -403,7 +489,10 @@ fn paint_terminal_content(
             if width == 1 && text_is_ascii {
                 // Batch only adjacent ASCII cells with identical paint. The
                 // original spaces remain in this string; force_width below
-                // makes each byte occupy exactly one terminal column.
+                // makes each byte occupy exactly one terminal column. The run
+                // keeps covering the cursor cell: splitting it would re-shape
+                // the text and shift glyphs, so inversion is expressed as a
+                // styled sub-run of this same shape call instead.
                 let start = cell_index;
                 let start_column = usize::from(column);
                 let mut text = String::new();
@@ -421,13 +510,24 @@ fn paint_terminal_content(
                     text.push_str(&next.text);
                     cell_index += 1;
                 }
+                let run_cells = cell_index - start;
+                let inversion = cursor_column
+                    .filter(
+                        |col| *col >= start_column && *col < start_column + run_cells,
+                    )
+                    .map(|col| RunInversion {
+                        byte_start: col - start_column,
+                        byte_end: col - start_column + 1,
+                        color: cursor_inverted_ink
+                            .unwrap_or_else(|| to_hsla(snapshot.default_bg)),
+                    });
                 paint_terminal_text_run(
                     window,
                     cx,
                     bounds.origin,
                     row_index,
                     start_column,
-                    cell_index - start,
+                    run_cells,
                     1.0,
                     text,
                     font_size,
@@ -435,6 +535,7 @@ fn paint_terminal_content(
                     line_height,
                     face,
                     to_hsla(fg),
+                    inversion,
                 );
                 continue;
             }
@@ -454,13 +555,15 @@ fn paint_terminal_content(
                 cell_width,
                 line_height,
                 face,
-                to_hsla(fg),
+                paint_fg,
+                None,
             );
             cell_index += 1;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn terminal_content_canvas(
     snapshot: Arc<TerminalSnapshot>,
     font: gpui::Font,
@@ -468,6 +571,7 @@ fn terminal_content_canvas(
     font_size: Pixels,
     cell_width: f32,
     line_height: f32,
+    cursor: Option<TerminalCursorPaint>,
 ) -> gpui::Canvas<()> {
     canvas(
         |_, _, _| (),
@@ -479,6 +583,7 @@ fn terminal_content_canvas(
                 font_size,
                 cell_width,
                 line_height,
+                cursor,
                 bounds,
                 window,
                 cx,
@@ -1477,6 +1582,13 @@ impl Render for TerminalView {
                 .bottom(px(TERMINAL_VIEWPORT_PADDING_Y))
                 .overflow_hidden()
                 .bg(background);
+            let cursor = snapshot.cursor;
+            // Focused cursor is painted in the grid itself so text under it is
+            // inverted; an unfocused terminal keeps the hollow cell outline.
+            let grid_cursor = (focused && cursor.visible).then(|| TerminalCursorPaint {
+                row: usize::from(cursor.row),
+                col: usize::from(cursor.col),
+            });
             let mut content = div().relative().size_full().overflow_hidden();
             content = content.child(terminal_content_canvas(
                 Arc::clone(&snapshot),
@@ -1485,31 +1597,18 @@ impl Render for TerminalView {
                 px(font_size),
                 cell_width,
                 line_height,
+                grid_cursor,
             ));
-
-            // Use the same cell origin as the rows. The slightly lowered block is
-            // centred in its row, matching feature/gpui's cursor geometry; focus
-            // changes it from an outline to a translucent solid block.
-            let cursor = snapshot.cursor;
-            let cursor_height = (window.pixel_snap(px(line_height * 0.74)) / px(1.0))
-                .max(1.0)
-                .min(line_height);
-            let cursor_y_offset = (line_height - cursor_height) * 0.5;
-            let cursor_element = cursor.visible.then(|| {
-                let mut element = div()
+            if let Some(cursor_element) = (!focused && cursor.visible).then(|| {
+                div()
                     .absolute()
                     .left(px(f32::from(cursor.col) * cell_width))
-                    .top(px(f32::from(cursor.row) * line_height + cursor_y_offset))
+                    .top(px(f32::from(cursor.row) * line_height))
                     .w(px(cell_width))
-                    .h(px(cursor_height));
-                if focused {
-                    element = element.bg(foreground.opacity(0.85));
-                } else {
-                    element = element.border_1().border_color(foreground);
-                }
-                element
-            });
-            if let Some(cursor_element) = cursor_element {
+                    .h(px(line_height))
+                    .border_1()
+                    .border_color(foreground)
+            }) {
                 content = content.child(cursor_element);
             }
 
