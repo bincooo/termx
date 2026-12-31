@@ -46,12 +46,12 @@ pub const WINDOW_SHADOW_INSET: f32 = 10.0;
 pub use term_ui::shell::DragTarget;
 
 /// Scroll handles and related state owned by `MainView`.
-pub(crate) struct ScrollState {
-    pub(crate) status_workspace_scroll: ScrollHandle,
+struct ScrollState {
+    status_workspace_scroll: ScrollHandle,
 }
 
 impl ScrollState {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self {
             status_workspace_scroll: ScrollHandle::new(),
         }

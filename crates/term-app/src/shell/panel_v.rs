@@ -77,7 +77,7 @@ impl PanelView {
 
     /// Handle a window mouse move for this panel. Only the panel with an active
     /// drag session responds; the parent receives the resulting typed event.
-    pub(super) fn handle_mouse_move(
+    fn handle_mouse_move(
         entity: &Entity<Self>,
         event: &MouseMoveEvent,
         cx: &mut App,
@@ -122,7 +122,7 @@ impl PanelView {
     }
 
     /// End this panel's drag session. Repeated up/out events are harmless.
-    pub(super) fn handle_mouse_up(entity: &Entity<Self>, event: &MouseUpEvent, cx: &mut App) {
+    fn handle_mouse_up(entity: &Entity<Self>, event: &MouseUpEvent, cx: &mut App) {
         if event.button != MouseButton::Left {
             return;
         }
