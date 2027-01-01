@@ -1,4 +1,17 @@
 {
+  "dialog": {
+    "about": {
+      "architecture": "Architecture",
+      "category": "HELP",
+      "license": "License",
+      "name": "TermX",
+      "ok": "OK",
+      "platform": "Platform",
+      "tagline": "Terminal workbench built with Rust and GPUI.",
+      "title": "ABOUT",
+      "version": "Version"
+    }
+  },
   "font": {
     "size_status": "Terminal font size {size}px"
   },

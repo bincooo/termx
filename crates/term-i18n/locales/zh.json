@@ -1,4 +1,17 @@
 {
+  "dialog": {
+    "about": {
+      "architecture": "架构",
+      "category": "HELP",
+      "license": "许可证",
+      "name": "TermX",
+      "ok": "确定",
+      "platform": "平台",
+      "tagline": "基于 Rust 与 GPUI 构建的终端工作台。",
+      "title": "ABOUT",
+      "version": "版本"
+    }
+  },
   "font": {
     "size_status": "终端字号 {size}px"
   },

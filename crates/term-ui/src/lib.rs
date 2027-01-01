@@ -18,7 +18,7 @@ pub mod motion;
 /// Tabs, breadcrumbs and navigation chrome.
 pub mod navigation;
 /// Dialogs, popovers and floating surfaces.
-pub mod overlays;
+pub mod modal;
 /// Icons, tooltips and the parts every component shares.
 pub mod primitives;
 /// The window: frame, title bars, status bars and splitters.

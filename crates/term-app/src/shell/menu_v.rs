@@ -9,7 +9,8 @@
 //!
 //! The Window and Help menus have items so far (Help: `About TermX...`
 //! plus a disabled version row). Item clicks are reported to the parent as
-//! [`MenuBarEvent::MenuItemClicked`]; acting on them is not implemented yet.
+//! [`MenuBarEvent::MenuItemClicked`]; the parent routes `ABOUT_CODE` to the
+//! About dialog window (`shell::dialog::about_v`).
 
 use std::{cell::Cell, rc::Rc};
 
@@ -51,7 +52,8 @@ const PREVIOUS_WINDOW_CODE: usize = 53;
 const NEXT_WINDOW_CODE: usize = 54;
 const WINDOW_ITEM_CODE: usize = 55;
 /// Action codes for the Help rows, reported via `MenuBarEvent::MenuItemClicked`.
-const ABOUT_CODE: usize = 60;
+/// `ABOUT_CODE` is consumed by `MainView` to open the About dialog window.
+pub(crate) const ABOUT_CODE: usize = 60;
 const VERSION_CODE: usize = 61;
 
 /// Gap between the bottom of the menu bar and the floating dropdown panel.
@@ -66,8 +68,8 @@ pub enum MenuBarTool {
 }
 
 /// Events emitted by the menu bar to its parent. Titles and tools are handled
-/// inside the view (open/close state); the parent subscription is currently a
-/// no-op and is the wiring point for the actions to come.
+/// inside the view (open/close state); item clicks are routed by the parent
+/// subscription in `MainView` (currently the About dialog).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuBarEvent {
     /// A top-level menu title was clicked (index into `MENU_LABEL_KEYS`).

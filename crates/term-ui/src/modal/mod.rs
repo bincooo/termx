@@ -1,41 +1,77 @@
 //! Reusable, empty dialog layout primitives. Callers own content and actions.
-use crate::layout::{h_stack, v_stack};
+use crate::layout::h_stack;
+use crate::layout::{SCROLLBAR_TRACK_WIDTH, ScrollTrack, Scrollbar, drag_thumb};
 use crate::layout::LayoutExt as _;
 use crate::primitives::{IconName, tinted_icon};
 use crate::theme::to_hsla;
 use gpui::{
-    AnyElement, App, Bounds, ElementId, FocusHandle, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Pixels, RenderOnce, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowControlArea, div, point, px, size,
+    AnyElement, App, Axis, Bounds, ElementId, FocusHandle, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, Size,
+    StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowKind, WindowOptions, div, point, px,
+    prelude::FluentBuilder, size,
 };
 use std::rc::Rc;
 
-/// Bordered session summary row: icon + name on the left, detail on the right.
-pub fn info_row(cx: &gpui::App, icon: IconName, name: &str, detail: &str) -> gpui::Div {
-        let ui = crate::theme::Theme::get(cx).ui;
-    h_stack()
-        .w_full()
-        .h(px(28.0))
-        .px(px(10.0))
-        .border_1()
-        .border_color(to_hsla(ui.control_line))
-        .gap(px(8.0))
-        .child(tinted_icon(icon, 14.0, to_hsla(ui.muted)))
-        .child(
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .ui_text(12.0, ui.ink)
-                .child(name.to_owned()),
+/// Bounds for a dialog window of `dialog_w × dialog_h` centered on the
+/// parent window bounds, falling back to the display center when the
+/// parent bounds are unknown or empty.
+pub fn dialog_window_bounds(
+    parent_bounds: Option<Bounds<Pixels>>,
+    dialog_w: f32,
+    dialog_h: f32,
+    cx: &gpui::App,
+) -> Bounds<Pixels> {
+    let dialog_size = size(px(dialog_w), px(dialog_h));
+    if let Some(pb) = parent_bounds
+        && pb.size.width > px(0.0)
+        && pb.size.height > px(0.0)
+    {
+        let center = pb.center();
+        Bounds::new(
+            point(
+                (center.x - dialog_size.width * 0.5).max(px(0.0)),
+                (center.y - dialog_size.height * 0.5).max(px(0.0)),
+            ),
+            dialog_size,
         )
-        .child(div().flex_1())
-        .child(
-            div()
-                .flex_shrink_0()
-                .ui_text(11.0, ui.muted)
-                .child(detail.to_owned()),
-        )
+    } else {
+        Bounds::centered(None, dialog_size, cx)
+    }
+}
+
+/// Native options shared by the app's dialog windows: a modal
+/// [`WindowKind::Dialog`] bound to the focused parent window — X11 sets
+/// `WM_TRANSIENT_FOR` + `_NET_WM_WINDOW_TYPE_DIALOG` and Wayland creates an
+/// `xdg_dialog` with `set_modal`, so the desktop keeps one grouped
+/// top-level window instead of two — plus client decorations over a
+/// transparent background and a transparent title bar without traffic
+/// lights.
+pub fn dialog_window_options(
+    title: impl Into<SharedString>,
+    bounds: Bounds<Pixels>,
+    min_size: Size<Pixels>,
+    app_id: &str,
+) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(min_size),
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: WindowBackgroundAppearance::Transparent,
+        kind: WindowKind::Dialog,
+        app_id: Some(app_id.to_owned()),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        focus: true,
+        show: true,
+        is_movable: true,
+        is_resizable: true,
+        is_minimizable: true,
+        ..Default::default()
+    }
 }
 
 // Shared styling only: embedded and native headers retain different hit targets.
@@ -60,7 +96,7 @@ fn dialog_category(cx: &gpui::App, category: impl Into<SharedString>) -> gpui::D
         .py(px(2.0))
         .bg(to_hsla(ui.dialog_category_bg))
         .ui_text(11.0, ui.dialog_category_ink)
-        .child(category.into().to_uppercase())
+        .child(category.into())
 }
 
 /// A title area with native window dragging and a caller-supplied close control.
@@ -89,32 +125,188 @@ pub fn dialog_titlebar(
                 .child(
                     div()
                         .font_weight(gpui::FontWeight::BOLD)
-                        .child(title.into().to_uppercase()),
+                        .child(title.into()),
                 ),
         )
         .child(close)
 }
 
-/// An empty flexible body that can contain a scrolling region and a footer.
-pub fn dialog_body() -> gpui::Div {
-    div().flex_1().min_h_0().column_stack()
+/// The body region between a dialog's fixed title bar and footer. Ported
+/// from Ely's dialog body contract: the region mounts `overflow_y_scroll`
+/// unconditionally — GPUI keeps it inert while the content fits, so no
+/// "should it scroll" decision is ever made — and an overlay scrollbar
+/// strip stays mounted with the thumb drawn during paint only when the
+/// content actually overflows. Paint-time drawing means thumb position and
+/// visibility are always current, with no one-frame lag to chase. The
+/// scroll handle lives in keyed window state, so callers neither own state
+/// nor wire wheel or drag events. The viewport owns the dialog insets and
+/// the shared content gap, as Ely's dialog body owns its `p_6` padding —
+/// callers supply bare content blocks. The strip hosts the shared animated
+/// [`Scrollbar`] thumb (hover spring), as panels and menus render theirs.
+#[derive(gpui::IntoElement)]
+pub struct DialogScroll {
+    id: ElementId,
+    /// Grow to fill the dialog between its fixed title bar and footer
+    /// (`Dialog::window`). Off for the auto-height embedded card, where a
+    /// growing flex child would fight the content-sized height, as in
+    /// Ely's dialog body, which only grows under a fixed height.
+    fill: bool,
+    body: Vec<AnyElement>,
 }
-/// Empty content viewport; add scrolling content and, optionally, a scrollbar overlay.
-pub fn dialog_content() -> gpui::Div {
-    div().relative().flex_1().min_h_0()
+
+/// A thumb drag captured on the track: the offset where the drag began, the
+/// thumb travel, and the pointer's start position.
+#[derive(Clone, Copy)]
+struct DialogScrollDrag {
+    initial: f32,
+    travel: f32,
+    start_y: f32,
 }
-/// Empty scrollable form area. The caller attaches scroll state and form elements.
-pub fn dialog_scroll_content(id: impl Into<ElementId>) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .size_full()
-        .overflow_y_scroll()
-        .restrict_scroll_to_axis()
-        .px(px(crate::theme::DIALOG_HORIZONTAL_INSET))
-        .pt(px(16.0))
-        .pb(px(16.0))
-        .column_stack()
-        .gap(px(crate::theme::SPACE_GROUP))
+
+impl DialogScroll {
+    /// A scrollable body region under `id`.
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: id.into(),
+            fill: false,
+            body: Vec::new(),
+        }
+    }
+
+    /// Grow between the fixed title bar and footer instead of sizing to the
+    /// content; the window variant sets this.
+    pub fn fill(mut self, fill: bool) -> Self {
+        self.fill = fill;
+        self
+    }
+}
+
+impl ParentElement for DialogScroll {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.body.extend(elements);
+    }
+}
+
+impl RenderOnce for DialogScroll {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = self.id;
+        let handle = window
+            .use_keyed_state((id.clone(), "handle"), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let drag = window.use_keyed_state((id.clone(), "drag"), cx, |_, _| {
+            None::<DialogScrollDrag>
+        });
+        let ui = crate::theme::Theme::get(cx).ui;
+        // The thumb floats over body text, so it needs real contrast to be
+        // found at a glance. The rest token (`sb_thumb`, tuned for rails
+        // over bare panels) washes out over content; the hover token holds
+        // roughly 4:1 in every theme, as Ely's `Scrollbar::over` promises.
+        let thumb_color = to_hsla(ui.sb_thumb_hover);
+
+        let viewport = div()
+            .id((id.clone(), "viewport"))
+            .size_full()
+            .min_w_0()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&handle)
+            .px(px(crate::theme::DIALOG_HORIZONTAL_INSET))
+            .pt(px(16.0))
+            .pb(px(16.0))
+            .column_stack()
+            .gap(px(crate::theme::SPACE_GROUP))
+            .children(
+                self.body
+                    .into_iter()
+                    .map(|child| div().w_full().min_w_0().child(child)),
+            );
+
+        // The shared custom scrollbar: a `ScrollTrack` supplies the animated
+        // thumb canvas and the press geometry (jump-on-miss, drag anchor),
+        // and `Scrollbar` adds the hover spring. The canvas repaints on every
+        // frame, so overflow flips show up on the next streamed frame; the
+        // keyed drag entity stands in as the canvas' notify target.
+        let track = ScrollTrack::new(&handle, Axis::Vertical);
+        let paint_track = track.clone();
+        let press_track = track.clone();
+        let press_drag = drag.clone();
+        let track_element = div()
+            .size_full()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                // Jumps when the press misses the thumb, then drags from there.
+                let Some((initial, travel)) = press_track.grab(ev.position) else {
+                    return;
+                };
+                press_drag.update(cx, |drag, _| {
+                    *drag = Some(DialogScrollDrag {
+                        initial,
+                        travel,
+                        start_y: f32::from(ev.position.y),
+                    });
+                });
+                window.refresh();
+                cx.stop_propagation();
+            });
+        let paint_owner = drag.clone();
+        let strip = div()
+            .id((id.clone(), "track"))
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(SCROLLBAR_TRACK_WIDTH))
+            .child(Scrollbar::new(
+                (id.clone(), "thumb"),
+                track_element,
+                move |motion| {
+                    paint_track
+                        .paint_with_motion(thumb_color, &paint_owner, &motion)
+                        .into_any_element()
+                },
+            ));
+
+        let move_drag = drag.clone();
+        let move_handle = handle.clone();
+        let up_drag = drag.clone();
+        let up_out_drag = drag.clone();
+        div()
+            .id((id.clone(), "scroll-root"))
+            .relative()
+            .min_h_0()
+            .min_w_0()
+            .when(self.fill, |root| root.flex_1())
+            .on_mouse_move(move |event, window, cx| {
+                let Some(drag) = *move_drag.read(cx) else {
+                    return;
+                };
+                if event.pressed_button != Some(MouseButton::Left) {
+                    move_drag.update(cx, |drag, _| *drag = None);
+                    window.refresh();
+                    cx.stop_propagation();
+                    return;
+                }
+                let delta = f32::from(event.position.y) - drag.start_y;
+                drag_thumb(&move_handle, Axis::Vertical, delta, drag.initial, drag.travel);
+                window.refresh();
+                cx.stop_propagation();
+            })
+            .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                if up_drag.read(cx).is_some() {
+                    up_drag.update(cx, |drag, _| *drag = None);
+                    window.refresh();
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+                if up_out_drag.read(cx).is_some() {
+                    up_out_drag.update(cx, |drag, _| *drag = None);
+                    window.refresh();
+                }
+            })
+            .child(viewport)
+            .child(strip)
+    }
 }
 /// Empty fixed footer; callers supply their own buttons and handlers.
 pub fn dialog_footer(cx: &gpui::App) -> gpui::Div {
@@ -150,18 +342,10 @@ pub fn dialog_embedded_titlebar(
                 .child(
                     div()
                         .font_weight(gpui::FontWeight::BOLD)
-                        .child(title.into().to_uppercase()),
+                        .child(title.into()),
                 ),
         )
         .child(close)
-}
-/// Insets used by non-scrolling dialog bodies.
-pub fn dialog_padded_content() -> gpui::Div {
-    v_stack()
-        .w_full()
-        .px(px(crate::theme::DIALOG_HORIZONTAL_INSET))
-        .py(px(16.0))
-        .gap(px(crate::theme::SPACE_GROUP))
 }
 
 /// Shared dialog surface; interaction and contents are supplied by the caller.
@@ -205,6 +389,8 @@ enum DialogKind {
 ///   shadowed card at a fixed width.
 /// - [`Dialog::window`] — full-window surface for native dialog windows:
 ///   a draggable title bar plus a border overlay when custom chrome is on.
+///   The body sits in a [`DialogScroll`] region between the title bar and
+///   the footer, so it scrolls when the window shrinks below its content.
 ///
 /// Dismissal triggers are opt-in. Hosts that own their key routing (Escape
 /// handling, per-dialog guards) leave them off and close from their own
@@ -359,6 +545,8 @@ impl Dialog {
 
     fn render_embedded(self, cx: &mut App) -> AnyElement {
         let ui = crate::theme::Theme::get(cx).ui;
+        let close = self.close_control(cx);
+        let body = DialogScroll::new((self.id.clone(), "body")).children(self.body);
         let mut card = div()
             .w(px(self.width_px.unwrap_or(480.0)))
             .max_w_full()
@@ -371,9 +559,9 @@ impl Dialog {
                 cx,
                 self.category.clone(),
                 self.title.clone(),
-                self.close_control(cx),
+                close,
             ))
-            .children(self.body);
+            .child(body);
         if !self.actions.is_empty() {
             card = card.child(dialog_footer(cx).children(self.actions));
         }
@@ -432,6 +620,9 @@ impl Dialog {
             }
         }
         let close = self.close_control(cx);
+        let body = DialogScroll::new((self.id.clone(), "body"))
+            .fill(true)
+            .children(self.body);
         root = if self.custom_chrome {
             root.child(dialog_titlebar(
                 cx,
@@ -440,7 +631,7 @@ impl Dialog {
                 self.title.clone(),
                 close,
             ))
-            .children(self.body)
+            .child(body)
         } else {
             root.child(dialog_embedded_titlebar(
                 cx,
@@ -448,7 +639,7 @@ impl Dialog {
                 self.title.clone(),
                 close,
             ))
-            .children(self.body)
+            .child(body)
         };
         if !self.actions.is_empty() {
             root = root.child(dialog_footer(cx).children(self.actions));
@@ -472,28 +663,6 @@ impl RenderOnce for Dialog {
             DialogKind::Embedded => self.render_embedded(cx),
             DialogKind::Window => self.render_window(cx),
         }
-    }
-}
-
-/// Centered bounds for a dialog window of `dialog_w × dialog_h` (already
-/// including any shadow inset), centered on `parent_bounds` when available.
-pub fn resolve_dialog_window_bounds(
-    parent_bounds: Option<Bounds<Pixels>>,
-    dialog_w: f32,
-    dialog_h: f32,
-    cx: &App,
-) -> Bounds<Pixels> {
-    let dialog_size = size(px(dialog_w), px(dialog_h));
-    if let Some(pb) = parent_bounds
-        && pb.size.width > px(0.0)
-        && pb.size.height > px(0.0)
-    {
-        let cx_pt = pb.center();
-        let ox = (cx_pt.x - dialog_size.width * 0.5).max(px(0.0));
-        let oy = (cx_pt.y - dialog_size.height * 0.5).max(px(0.0));
-        Bounds::new(point(ox, oy), dialog_size)
-    } else {
-        Bounds::centered(None, dialog_size, cx)
     }
 }
 

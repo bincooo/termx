@@ -4,6 +4,7 @@
 //! sibling `*_v` modules and are composed here.
 
 mod box_drawing;
+pub mod dialog;
 pub mod menu_v;
 pub mod opacity;
 pub mod panel_v;
@@ -18,8 +19,7 @@ use std::rc::Rc;
 use gpui::{
     AppContext, Bounds, Context, Decorations, Entity, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, Pixels, Render, ScrollHandle, SharedString, Styled, Window,
-    WindowDecorations, WindowHandle, div,
-    prelude::FluentBuilder, px,
+    WindowDecorations, WindowHandle, div, prelude::FluentBuilder, px,
 };
 use term_i18n::{i18n, i18n_args};
 use term_theme::{Theme, ThemeMode};
@@ -34,7 +34,8 @@ use crate::actions::{
 };
 
 use crate::shell::{
-    menu_v::{MenuBarEvent, MenuBarView},
+    dialog::{AboutView, with_about_options},
+    menu_v::{ABOUT_CODE, MenuBarEvent, MenuBarView},
     panel_v::{PanelEvent, PanelResize, PanelView},
     status_v::{StatusBarEvent, StatusBarView},
     terminal_v::TerminalView,
@@ -84,7 +85,7 @@ pub struct MainView {
     requested_decorations: Option<bool>,
     native_decorations_active: bool,
     native_window_title: String,
-    last_window_bounds: Option<Bounds<Pixels>>,
+    win_bounds: Option<Bounds<Pixels>>,
     main_window_handle: Option<WindowHandle<MainView>>,
     panel_geometry: Option<PanelGeometry>,
     window_opacity: u8,
@@ -171,13 +172,12 @@ impl MainView {
         })
         .detach();
 
-        // Menu / tool actions are not implemented yet; subscribe now so the
-        // menu bar view is wired and ready to drive them later.
-        cx.subscribe(&menu_bar, |_this, _emitter, event, _cx| {
+        // Menu titles and tool buttons manage their own open/close state; item
+        // clicks are routed to the actions that own them.
+        cx.subscribe(&menu_bar, |this, _emitter, event, cx| {
             match *event {
-                MenuBarEvent::MenuClicked(_)
-                | MenuBarEvent::ToolClicked(_)
-                | MenuBarEvent::MenuItemClicked(_) => {}
+                MenuBarEvent::MenuClicked(_) | MenuBarEvent::ToolClicked(_) => {}
+                MenuBarEvent::MenuItemClicked(code) => this.open_menu_item(code, cx),
             }
         })
         .detach();
@@ -225,7 +225,7 @@ impl MainView {
             requested_decorations: None,
             native_decorations_active: false,
             native_window_title: String::new(),
-            last_window_bounds: None,
+            win_bounds: None,
             main_window_handle: None,
             panel_geometry: None,
             window_opacity: 100,
@@ -238,6 +238,23 @@ impl MainView {
 
     pub fn request_exit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         cx.quit();
+    }
+
+    /// Route a dropdown menu item click to the action that owns it.
+    pub fn open_menu_item(&mut self, code: usize, cx: &mut Context<Self>) {
+        if code == ABOUT_CODE {
+            self.open_about_window(cx);
+        }
+    }
+
+    /// Open the `About TermX` dialog window, centered on the main window.
+    fn open_about_window(&self, cx: &mut Context<Self>) {
+        let options = with_about_options(self.win_bounds, cx);
+        cx.open_window(options, |window, cx| {
+            window.set_client_inset(px(WINDOW_SHADOW_INSET));
+            cx.new(|vcx| AboutView::new(vcx))
+        })
+        .detach();
     }
 
     pub fn sync_ui_font_metrics(&mut self) {
@@ -477,7 +494,7 @@ impl Render for MainView {
         }
         let ui = self.theme.ui;
         let m = self.theme.metrics;
-        self.last_window_bounds = Some(window.window_bounds().get_bounds());
+        self.win_bounds = Some(window.window_bounds().get_bounds());
         let win_bounds = window.bounds();
         // Shadows occupy transparent client-side margins. Keep all main view geometry
         // in content-local coordinates, while GPUI events and anchors are window-local.
