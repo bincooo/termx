@@ -8,11 +8,12 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, Axis, Bounds, Context, CursorStyle, DispatchPhase, Entity, FocusHandle,
-    Focusable, FontWeight, InputHandler, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
+    Focusable, FontWeight, Hsla, InputHandler, InteractiveElement, IntoElement, KeyDownEvent,
+    Keystroke,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
     Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, SharedString,
     StatefulInteractiveElement, Styled, UTF16Selection, Window, canvas, div, fill, px,
@@ -24,11 +25,16 @@ use crate::actions::{
 use term_i18n::i18n;
 use term_theme::{TerminalScheme, Theme};
 use term_terminal::{
-    ConnectionProfile, TerminalGridSize, TerminalMouseButton, TerminalMouseEvent,
-    TerminalMouseEventKind, TerminalSelectionPoint, TerminalSelectionRange, TerminalSession,
-    TerminalSnapshot, TerminalRow, TransportKind,
+    CommandHistory, ConnectionProfile, HISTORY_SUGGESTION_LIMIT, HistorySuggestion,
+    TerminalGridSize, TerminalMouseButton, TerminalMouseEvent, TerminalMouseEventKind,
+    TerminalSelectionPoint, TerminalSelectionRange, TerminalSession, TerminalSnapshot, TerminalRow,
+    TransportKind,
+};
+use term_ui::forms::{
+    positioned_select_menu, select_menu_height_at_scale, select_option, select_value,
 };
 use term_ui::layout::{SCROLLBAR_TRACK_WIDTH, Scrollbar, ScrollbarDrag, ScrollbarGeometry};
+use term_ui::motion::light_sweep_bar;
 use term_ui::navigation::{tab_bar, tab_close_button, tab_item, tab_title};
 use term_ui::primitives::{IconName, tinted_icon};
 use term_ui::theme::{Theme as UiTheme, to_hsla};
@@ -51,6 +57,11 @@ const TERMINAL_GUTTER_TEXT_INSET: f32 = 4.0;
 // additional four pixels only to the left side of the line-number text.
 const TERMINAL_GUTTER_LEFT_INSET: f32 = TERMINAL_GUTTER_TEXT_INSET + 4.0;
 const TERMINAL_GUTTER_RIGHT_INSET: f32 = TERMINAL_GUTTER_TEXT_INSET;
+
+/// History suggestions are recomputed at most this often while text is being
+/// entered.  The refresh loop supplies a trailing update after a typing burst.
+const TERMINAL_HISTORY_THROTTLE: Duration = Duration::from_millis(120);
+const TERMINAL_HISTORY_DROPDOWN_LIFT: f32 = 2.0;
 
 /// A drag is expressed in terminal rows, not in a GPUI list offset. Alacritty's
 /// `display_offset` grows towards older output, while the thumb grows downwards.
@@ -95,6 +106,13 @@ impl TerminalScrollState {
 #[derive(Clone, Copy)]
 struct TerminalSelectionPaint {
     selection: TerminalSelectionRange,
+}
+
+/// A clicked buffer row and the theme's translucent row-highlight color.
+#[derive(Clone, Copy)]
+struct TerminalLineHighlightPaint {
+    row: usize,
+    color: Hsla,
 }
 
 /// The last laid-out content viewport, shared with paint-phase mouse events.
@@ -424,6 +442,7 @@ fn paint_terminal_content(
     line_height: f32,
     cursor: Option<TerminalCursorPaint>,
     selection: Option<TerminalSelectionPaint>,
+    line_highlight: Option<TerminalLineHighlightPaint>,
     bounds: gpui::Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
@@ -478,6 +497,27 @@ fn paint_terminal_content(
                 gpui::point(x1, y1),
             );
             window.paint_quad(gpui::fill(rect, to_hsla(color)));
+        }
+
+        // A simple buffer click highlights the whole rendered row. Paint it
+        // after cell backgrounds so explicit cell colors remain visible through
+        // the translucent theme color, but before selection and cursor paint.
+        if let Some(highlight) = line_highlight {
+            if snapshot.buffer_row(row_index) == Some(highlight.row) {
+                let x0 = window.pixel_snap(bounds.origin.x);
+                let x1 = window.pixel_snap(
+                    bounds.origin.x + cell_width_px * row.cells.len() as f32,
+                );
+                let y0 = window.pixel_snap(row_y);
+                let y1 = window.pixel_snap(row_y + line_height_px);
+                window.paint_quad(gpui::fill(
+                    gpui::Bounds::from_corners(
+                        gpui::point(x0, y0),
+                        gpui::point(x1, y1),
+                    ),
+                    highlight.color,
+                ));
+            }
         }
 
         // Selection uses opaque inverted cell colors, not a translucent
@@ -718,6 +758,7 @@ fn terminal_content_canvas(
     line_height: f32,
     cursor: Option<TerminalCursorPaint>,
     selection: Option<TerminalSelectionPaint>,
+    line_highlight: Option<TerminalLineHighlightPaint>,
 ) -> gpui::Canvas<()> {
     canvas(
         |_, _, _| (),
@@ -731,6 +772,7 @@ fn terminal_content_canvas(
                 line_height,
                 cursor,
                 selection,
+                line_highlight,
                 bounds,
                 window,
                 cx,
@@ -743,6 +785,154 @@ fn terminal_content_canvas(
     .size_full()
 }
 
+/// The UI-side shadow of a simple shell command line.  The shell remains the
+/// owner of the real input; this shadow is used only to offer history matches
+/// and to replace that input when a suggestion is selected.
+#[derive(Clone)]
+struct TerminalInputState {
+    command: String,
+    history: CommandHistory,
+    suggestions: Vec<HistorySuggestion>,
+    selected: usize,
+    open: bool,
+    dirty: bool,
+    last_refresh: Option<Instant>,
+    /// False after an editing operation the shadow cannot safely mirror (for
+    /// example history recall or a cursor move).  Normal keys still reach the
+    /// shell, but suggestions are paused until the next submitted line.
+    tracking: bool,
+}
+
+impl TerminalInputState {
+    fn new(profile: &ConnectionProfile) -> Self {
+        Self {
+            command: String::new(),
+            history: CommandHistory::load(profile),
+            suggestions: Vec::new(),
+            selected: 0,
+            open: false,
+            dirty: false,
+            last_refresh: None,
+            tracking: true,
+        }
+    }
+
+    fn append(&mut self, text: &str) {
+        if !self.tracking
+            || text.is_empty()
+            || text.chars().any(char::is_control)
+        {
+            self.invalidate();
+            return;
+        }
+        self.command.push_str(text);
+        self.schedule();
+    }
+
+    fn backspace(&mut self) {
+        if !self.tracking {
+            return;
+        }
+        self.command.pop();
+        self.schedule();
+    }
+
+    fn invalidate(&mut self) {
+        self.tracking = false;
+        self.command.clear();
+        self.last_refresh = None;
+        self.close();
+    }
+
+    /// Finish the shadow line after Enter has been sent.  The returned command
+    /// is used only to update the in-memory frequency count.
+    fn finish(&mut self) -> Option<String> {
+        let command = self
+            .tracking
+            .then(|| self.command.clone())
+            .filter(|command| !command.trim().is_empty());
+        self.command.clear();
+        self.tracking = true;
+        self.last_refresh = None;
+        self.close();
+        command
+    }
+
+    fn replace(&mut self, command: String) {
+        self.command = command;
+        self.tracking = true;
+        self.last_refresh = None;
+        self.close();
+    }
+
+    fn schedule(&mut self) {
+        self.dirty = true;
+        // Do not leave a stale list available for insertion while a new prefix
+        // is waiting for the throttle's trailing refresh.
+        self.open = false;
+        self.selected = 0;
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.dirty = false;
+        self.suggestions.clear();
+        self.selected = 0;
+    }
+
+    fn is_open(&self) -> bool {
+        self.tracking && self.open && !self.suggestions.is_empty()
+    }
+
+    fn selected_command(&self) -> Option<String> {
+        if !self.is_open() {
+            return None;
+        }
+        self.suggestions
+            .get(self.selected)
+            .map(|suggestion| suggestion.command.clone())
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.suggestions.is_empty() {
+            return;
+        }
+        let len = self.suggestions.len() as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+    }
+
+    /// Refresh only after the throttle interval.  The caller invokes this from
+    /// the existing snapshot refresh loop, so no additional timer or persistence
+    /// task is needed.
+    fn refresh(&mut self, now: Instant) -> bool {
+        if !self.dirty || !self.tracking {
+            self.dirty = false;
+            return false;
+        }
+        if self
+            .last_refresh
+            .is_some_and(|last| now.duration_since(last) < TERMINAL_HISTORY_THROTTLE)
+        {
+            return false;
+        }
+        self.suggestions = self
+            .history
+            .suggestions(&self.command, HISTORY_SUGGESTION_LIMIT);
+        self.selected = 0;
+        self.dirty = false;
+        self.last_refresh = Some(now);
+        self.open = !self.command.is_empty() && !self.suggestions.is_empty();
+        true
+    }
+}
+
+enum TerminalInputEdit {
+    Append(String),
+    Backspace,
+    Enter,
+    Invalidate,
+}
+
 /// One independent terminal session and the metadata shown by its tab.
 #[derive(Clone)]
 struct TerminalTab {
@@ -752,6 +942,7 @@ struct TerminalTab {
     session: TerminalSession,
     snapshot: Arc<TerminalSnapshot>,
     resize_cache: Rc<Cell<Option<TerminalGridSize>>>,
+    input: TerminalInputState,
 }
 
 impl TerminalTab {
@@ -763,6 +954,7 @@ impl TerminalTab {
             profile.name.clone()
         };
         let snapshot = session.snapshot();
+        let input = TerminalInputState::new(&profile);
         Self {
             id,
             title,
@@ -770,6 +962,7 @@ impl TerminalTab {
             session,
             snapshot,
             resize_cache: Rc::new(Cell::new(None)),
+            input,
         }
     }
 }
@@ -823,6 +1016,8 @@ pub struct TerminalView {
     toolbar: Entity<TerminalToolbarView>,
     terminal_scroll: TerminalScrollState,
     selection: Option<TerminalSelectionRange>,
+    /// Absolute buffer row highlighted by a simple buffer click.
+    highlighted_buffer_row: Option<usize>,
     selecting: bool,
     /// Set when a press was sent to the application. Keeping the button here
     /// lets drag and release continue even when the pointer leaves the grid.
@@ -887,6 +1082,7 @@ impl TerminalView {
             toolbar,
             terminal_scroll: TerminalScrollState::default(),
             selection: None,
+            highlighted_buffer_row: None,
             selecting: false,
             mouse_report_button: None,
             selection_geometry: Rc::new(Cell::new(None)),
@@ -902,17 +1098,18 @@ impl TerminalView {
 
     fn refresh_snapshots(&mut self) -> Option<String> {
         let active_tab = self.active_tab;
-        let selection_active = self.selection.is_some();
+        self.refresh_active_history();
+        let interaction_active = self.selection.is_some() || self.highlighted_buffer_row.is_some();
         let mut invalidate_selection = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let next = tab.session.snapshot();
             if next.revision != tab.snapshot.revision {
                 // Scrolling changes rows/display_offset but not the buffer
-                // revision, so absolute selection coordinates remain valid.
-                // Content changes and resizes can move history and invalidate
-                // those coordinates instead of silently copying other text.
+                // revision, so absolute selection and highlight coordinates
+                // remain valid. Content changes and resizes can move history
+                // and invalidate them instead of highlighting/copying wrong text.
                 if index == active_tab
-                    && selection_active
+                    && interaction_active
                     && (next.size != tab.snapshot.size
                         || next.history_size != tab.snapshot.history_size
                         || next.buffer_revision != tab.snapshot.buffer_revision)
@@ -929,8 +1126,12 @@ impl TerminalView {
         self.take_pending_clipboard()
     }
 
+    /// Clear transient terminal interaction. The row highlight has its own
+    /// state so a click can survive the empty selection's mouse-up cleanup,
+    /// but it cannot survive a new interaction or a tab/buffer change.
     fn clear_selection(&mut self) {
         self.selection = None;
+        self.highlighted_buffer_row = None;
         self.selecting = false;
         self.pending_clipboard = None;
     }
@@ -948,6 +1149,27 @@ impl TerminalView {
 
     fn active_tab(&self) -> Option<&TerminalTab> {
         self.tabs.get(self.active_tab)
+    }
+
+    fn active_input(&self) -> Option<&TerminalInputState> {
+        self.active_tab().map(|tab| &tab.input)
+    }
+
+    fn refresh_active_history(&mut self) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return false;
+        };
+        tab.input.refresh(Instant::now())
+    }
+
+    fn close_history(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.input.close();
+        }
+    }
+
+    fn history_is_open(&self) -> bool {
+        self.active_input().is_some_and(TerminalInputState::is_open)
     }
 
     fn request_selection_copy(&mut self) -> bool {
@@ -1015,6 +1237,7 @@ impl TerminalView {
         if index >= self.tabs.len() {
             return;
         }
+        self.close_history();
         self.active_tab = index;
         self.marked_text.clear();
         self.clear_selection();
@@ -1035,6 +1258,7 @@ impl TerminalView {
         if index >= self.tabs.len() {
             return;
         }
+        self.close_history();
         let removed = self.tabs.remove(index);
         removed.session.disconnect();
         self.marked_text.clear();
@@ -1067,10 +1291,35 @@ impl TerminalView {
         if text.is_empty() {
             return;
         }
-        self.clear_selection();
-        if let Some(tab) = self.active_tab() {
-            tab.session.write(text.as_bytes());
+        let edit = if matches!(text, "\r" | "\n") {
+            TerminalInputEdit::Enter
+        } else if text == "\u{7f}" {
+            TerminalInputEdit::Backspace
+        } else if text.chars().any(char::is_control) {
+            TerminalInputEdit::Invalidate
+        } else {
+            TerminalInputEdit::Append(text.to_owned())
+        };
+        {
+            let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+                return;
+            };
+            if !tab.session.write(text.as_bytes()) {
+                return;
+            }
+            match edit {
+                TerminalInputEdit::Append(value) => tab.input.append(&value),
+                TerminalInputEdit::Backspace => tab.input.backspace(),
+                TerminalInputEdit::Enter => {
+                    if let Some(command) = tab.input.finish() {
+                        tab.input.history.record(&command);
+                    }
+                }
+                TerminalInputEdit::Invalidate => tab.input.invalidate(),
+            }
         }
+        self.clear_selection();
+        self.refresh_active_history();
         cx.notify();
     }
 
@@ -1180,9 +1429,10 @@ impl TerminalView {
             .is_some_and(|tab| tab.session.mouse(event))
     }
 
-    /// Report a press instead of starting a local selection when the running
-    /// application has enabled mouse tracking. Shift keeps the local selection
-    /// path, which is also what makes Shift+click extension available in TUIs.
+    /// Report a press instead of starting a local selection or row highlight
+    /// when the running application has enabled mouse tracking. Shift keeps the
+    /// local interaction path, which is also what makes Shift+click extension
+    /// available in TUIs.
     fn handle_terminal_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -1405,6 +1655,7 @@ impl TerminalView {
         }
         self.mouse_report_button = None;
         let point = geometry.point(event.position);
+        self.highlighted_buffer_row = None;
         if event.modifiers.shift && self.selection.is_some() {
             // Shift+click extends the existing anchor, including after the
             // viewport has been scrolled to a different part of history.
@@ -1421,6 +1672,7 @@ impl TerminalView {
             head: point,
         });
         self.selecting = true;
+        self.highlighted_buffer_row = Some(point.row);
         true
     }
 
@@ -1433,6 +1685,9 @@ impl TerminalView {
         {
             self.selection = None;
             self.pending_clipboard = None;
+        } else {
+            // A drag is a text selection, not a clicked-row highlight.
+            self.highlighted_buffer_row = None;
         }
     }
 
@@ -1628,11 +1883,20 @@ impl TerminalView {
 
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let written = self
-                .active_tab()
-                .is_some_and(|tab| tab.session.write(text.as_bytes()));
+            let written = {
+                let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+                    return;
+                };
+                if !tab.session.write(text.as_bytes()) {
+                    false
+                } else {
+                    tab.input.append(&text);
+                    true
+                }
+            };
             if written {
                 self.clear_selection();
+                self.refresh_active_history();
                 cx.notify();
             }
         }
@@ -1653,24 +1917,260 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    /// Build the detached floating history list in the main view's top layer.
+    /// It is positioned from the cursor only; there is deliberately no bottom
+    /// flip or bottom-boundary clamp.
+    pub(super) fn history_dropdown_layer(
+        &mut self,
+        content_left: f32,
+        content_top: f32,
+        content_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let (suggestions, selected, cursor) = {
+            let Some(tab) = self.active_tab() else {
+                return div().absolute().inset_0().into_any_element();
+            };
+            if !tab.input.is_open() {
+                return div().absolute().inset_0().into_any_element();
+            }
+            (
+                tab.input.suggestions.clone(),
+                tab.input.selected,
+                tab.snapshot.cursor,
+            )
+        };
+        let Some(geometry) = self.selection_geometry.get() else {
+            // The input anchor is populated by the first paint.  The existing
+            // snapshot refresh will render the list on the following frame.
+            return div().absolute().inset_0().into_any_element();
+        };
+        if suggestions.is_empty() {
+            return div().absolute().inset_0().into_any_element();
+        }
+
+        // Canvas bounds are window-local, while the main view's top layer uses
+        // content-local coordinates (excluding the window shadow margins).
+        let cursor_x = f32::from(geometry.bounds.origin.x)
+            + geometry.cell_width * f32::from(cursor.col)
+            - content_left;
+        // Keep this as the top of the cursor row.  The below-placement adds
+        // one line height below; using the row bottom here as well would move
+        // the dropdown down by an extra terminal line.
+        let cursor_y = f32::from(geometry.bounds.origin.y)
+            + geometry.line_height * f32::from(cursor.row)
+            - content_top;
+
+        let longest = suggestions
+            .iter()
+            .map(|suggestion| suggestion.command.chars().count())
+            .max()
+            .unwrap_or(1);
+        let available_width = (content_width - 16.0).max(1.0);
+        let width = (longest as f32 * geometry.cell_width + 88.0)
+            .max(220.0)
+            .min(available_width);
+        let height = select_menu_height_at_scale(suggestions.len(), window.scale_factor());
+        let left = cursor_x.clamp(4.0_f32, (content_width - width - 4.0).max(4.0_f32));
+        // This is a detached floating layer: always place it below the cursor
+        // and do not inspect the window or terminal panel bottom edge.
+        let top = cursor_y + geometry.line_height + 4.0 - TERMINAL_HISTORY_DROPDOWN_LIFT;
+
+        let ui = UiTheme::get(cx).ui;
+        let rows: Vec<gpui::AnyElement> = suggestions
+            .iter()
+            .enumerate()
+            .map(|(index, suggestion)| {
+                let command = suggestion.command.clone();
+                let uses = suggestion.uses;
+                select_option(
+                    ("terminal-history-option", index),
+                    cx,
+                    index == selected,
+                )
+                .child(select_value(command.clone()).text_ellipsis())
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(to_hsla(ui.muted))
+                        .text_size(ui_text_size(11.0))
+                        .child(format!("×{uses}")),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.insert_history_command(command.clone(), window, cx);
+                }))
+                .into_any_element()
+            })
+            .collect();
+        let menu = positioned_select_menu(
+            "terminal-history-dropdown",
+            cx,
+            left,
+            top,
+            width,
+            height,
+        )
+        .child(div().children(rows));
+
+        div()
+            .id("terminal-history-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.close_history();
+                    cx.notify();
+                }),
+            )
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(menu)
+            .into_any_element()
+    }
+
+    fn move_history_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if !tab.input.is_open() {
+            return;
+        }
+        tab.input.move_selection(delta);
+        cx.notify();
+    }
+
+    /// Insert a history row into the shell's current input.  Backspacing the
+    /// shadowed line replaces the partially typed prefix; no Enter byte is
+    /// added, so selection can never execute the command by itself.
+    fn insert_history_command(
+        &mut self,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+                return;
+            };
+            if !tab.input.is_open() || !tab.input.tracking {
+                return;
+            }
+            let backspaces = tab.input.command.chars().count();
+            let mut bytes = Vec::with_capacity(backspaces + command.len());
+            bytes.resize(backspaces, 0x7f);
+            bytes.extend_from_slice(command.as_bytes());
+            if !tab.session.write(&bytes) {
+                return;
+            }
+            tab.input.replace(command);
+        }
+        self.clear_selection();
+        let focus = self.focus_handle.clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn insert_selected_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let command = self
+            .active_input()
+            .and_then(TerminalInputState::selected_command);
+        if let Some(command) = command {
+            self.insert_history_command(command, window, cx);
+        }
+    }
+
+    /// Handle navigation inside an open suggestion list before forwarding keys
+    /// to the terminal.  Enter and Tab insert only; pressing Enter again after
+    /// insertion submits the now-visible command line.
+    fn handle_history_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.history_is_open() {
+            return false;
+        }
+        let key = event.keystroke.key.to_ascii_lowercase();
+        match key.as_str() {
+            "up" | "arrowup" => {
+                self.move_history_selection(-1, cx);
+                cx.stop_propagation();
+                true
+            }
+            "down" | "arrowdown" => {
+                self.move_history_selection(1, cx);
+                cx.stop_propagation();
+                true
+            }
+            "enter" | "tab" => {
+                self.insert_selected_history(window, cx);
+                cx.stop_propagation();
+                true
+            }
+            "escape" => {
+                self.close_history();
+                cx.notify();
+                cx.stop_propagation();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.handle_history_key(event, window, cx) {
+            return;
+        }
         let Some(bytes) = terminal_key_bytes(&event.keystroke) else {
             return;
         };
-        if self
-            .active_tab()
-            .is_some_and(|tab| tab.session.write(&bytes))
+        let key = event.keystroke.key.to_ascii_lowercase();
+        let edit = match key.as_str() {
+            "enter" => TerminalInputEdit::Enter,
+            "backspace" => TerminalInputEdit::Backspace,
+            _ if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt => event
+                .keystroke
+                .key_char
+                .as_deref()
+                .filter(|value| {
+                    !value.is_empty() && !value.chars().any(char::is_control)
+                })
+                .map(|value| TerminalInputEdit::Append(value.to_owned()))
+                .unwrap_or(TerminalInputEdit::Invalidate),
+            _ => TerminalInputEdit::Invalidate,
+        };
         {
-            self.clear_selection();
-            cx.notify();
-            cx.stop_propagation();
+            let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+                return;
+            };
+            if !tab.session.write(&bytes) {
+                return;
+            }
+            match edit {
+                TerminalInputEdit::Append(text) => tab.input.append(&text),
+                TerminalInputEdit::Backspace => tab.input.backspace(),
+                TerminalInputEdit::Enter => {
+                    if let Some(command) = tab.input.finish() {
+                        tab.input.history.record(&command);
+                    }
+                }
+                TerminalInputEdit::Invalidate => tab.input.invalidate(),
+            }
         }
+        self.clear_selection();
+        self.refresh_active_history();
+        cx.notify();
+        cx.stop_propagation();
     }
 }
 
-/// Native text-input adapter for the terminal. The terminal has no editable
-/// document buffer; mouse selection is owned by `TerminalView`, while committed
-/// text is sent directly to the session instead of being stored in a text field.
+/// Native text-input adapter for the terminal. The shell owns the real input;
+/// `TerminalView` keeps only a small shadow for history suggestions. Mouse
+/// selection remains separate, and committed text is sent directly to the
+/// session instead of being stored in an editable document buffer.
 struct TerminalInputHandler {
     view: gpui::Entity<TerminalView>,
     cursor_bounds: Option<Bounds<Pixels>>,
@@ -1805,9 +2305,11 @@ impl Render for TerminalView {
             self.focus_listeners_installed = true;
         }
 
-        let (ui, metrics) = {
+        let (ui, metrics, line_highlight) = {
             let theme = UiTheme::get(cx);
-            (theme.ui, Theme::for_mode(theme.mode).metrics)
+            let mode = theme.mode;
+            let line_highlight = to_hsla(theme.ui.terminal_line_highlight);
+            (theme.ui, Theme::for_mode(mode).metrics, line_highlight)
         };
         let active_data = self.active_tab().map(|tab| {
             (
@@ -1830,6 +2332,9 @@ impl Render for TerminalView {
         // The tab strip and toolbar are chrome for the active terminal panel,
         // not part of the terminal grid. Each tab owns its session and snapshot.
         let tab_scroll = self.tab_scroll.clone();
+        // Only the Gold palette supplies this optional accent. Keep the effect
+        // in an absolute overlay so tab sizing and hit targets stay unchanged.
+        let tab_top_accent = ui.session_tab_top_accent;
         let tab_items: Vec<_> = self
             .tabs
             .iter()
@@ -1840,7 +2345,7 @@ impl Render for TerminalView {
                 let icon = terminal_tab_icon(tab.profile.transport);
                 let dot = to_hsla(session_dot_color(tab.session.state(), ui));
                 let close_id = ("terminal-tab-close", tab.id);
-                tab_item(
+                let item = tab_item(
                     ("terminal-tab", index),
                     selected,
                     to_hsla(ui.session_tab_active_bg),
@@ -1848,6 +2353,7 @@ impl Render for TerminalView {
                 )
                 .w(px(160.0))
                 .flex_shrink_0()
+                .relative()
                 .flex()
                 .items_center()
                 .px(px(7.0))
@@ -1893,7 +2399,24 @@ impl Render for TerminalView {
                         cx.stop_propagation();
                         this.close_tab(index, window, cx);
                     })),
-                )
+                );
+                if let Some(accent) = tab_top_accent {
+                    item.child(
+                        light_sweep_bar(
+                            Duration::from_millis(2400),
+                            to_hsla(accent),
+                            56.0,
+                            216.0,
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(3.0)),
+                    )
+                } else {
+                    item
+                }
             })
             .collect();
 
@@ -2115,6 +2638,12 @@ impl Render for TerminalView {
                 .selection
                 .filter(|selection| !selection.is_empty())
                 .map(|selection| TerminalSelectionPaint { selection });
+            let line_highlight_paint = self.highlighted_buffer_row.map(|row| {
+                TerminalLineHighlightPaint {
+                    row,
+                    color: line_highlight,
+                }
+            });
             let mut content = div().relative().size_full().overflow_hidden();
             content = content.child(terminal_content_canvas(
                 Arc::clone(&snapshot),
@@ -2125,6 +2654,7 @@ impl Render for TerminalView {
                 line_height,
                 grid_cursor,
                 selection_paint,
+                line_highlight_paint,
             ));
             if let Some(cursor_element) = (!focused && cursor.visible).then(|| {
                 div()
@@ -2300,8 +2830,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &TerminalClearScrollback, _, cx| {
                 this.clear_scrollback(cx);
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                this.handle_key(event, cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_key(event, window, cx);
             }))
             .on_modifiers_changed(cx.listener(|_this, _event: &ModifiersChangedEvent, _, cx| {
                 // The cursor style reads the live Shift state during paint.

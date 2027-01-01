@@ -817,6 +817,11 @@ impl Render for MainView {
             footer_width
         };
         let menu_open = self.menu_bar.read(cx).is_open();
+        // The terminal history list is a detached floating layer mounted at
+        // the main-view top layer.  It does not perform bottom-edge detection.
+        let terminal_history_layer = self.terminal.update(cx, |view, view_cx| {
+            view.history_dropdown_layer(left, top, win_w, window, view_cx)
+        });
 
         self.sync_child_props(cx, win_w);
 
@@ -1101,7 +1106,21 @@ impl Render for MainView {
         // Unpadded window root: the inset panel sits inside, while the resize
         // handle layer is a sibling measured from the real window edge so its
         // corners cover the transparent shadow margin too.
-        term_ui::shell::window_root_with_inset(content, left, right, top, bottom, &ui)
+        // Keep the floating layer outside the clipped main content while
+        // mounting it in the same content-local coordinate system.
+        let content_with_history_layer = div()
+            .relative()
+            .size_full()
+            .child(content)
+            .child(terminal_history_layer);
+        term_ui::shell::window_root_with_inset(
+            content_with_history_layer,
+            left,
+            right,
+            top,
+            bottom,
+            &ui,
+        )
             .child(term_ui::shell::WindowResizeHandles {
                 thin_left: show_panels && !self.layout.panel_visible(PaneZone::Left),
                 thin_right: show_panels && !self.layout.panel_visible(PaneZone::Right),

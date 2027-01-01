@@ -8,6 +8,7 @@
 //! GPUI rendering and input handling live in `term-app`.
 
 pub mod engine;
+pub mod history;
 pub mod model;
 pub mod mouse;
 pub mod session;
@@ -17,6 +18,7 @@ pub use engine::{
     SharedTerm, TerminalCell, TerminalCursor, TerminalEngine, TerminalGridSize,
     TerminalSelectionPoint, TerminalSelectionRange, TerminalRow, TerminalSnapshot, TerminalSpan,
 };
+pub use history::{CommandHistory, HISTORY_SUGGESTION_LIMIT, HistorySuggestion};
 pub use model::{
     ConnectionProfile, SerialDataBits, SerialFlowControl, SerialParity, SerialSettings,
     SerialStopBits, TransportKind,
