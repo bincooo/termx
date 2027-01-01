@@ -266,6 +266,12 @@ impl MenuBarView {
         self.open_menu.is_some()
     }
 
+    pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.hovered_row = None;
+        cx.notify();
+    }
+
     /// Floating dropdown layer for the open menu: a full-window click-away
     /// backdrop with the anchored panel on top. The parent mounts this as a
     /// top layer (after the body) so the panel paints over the workspace.

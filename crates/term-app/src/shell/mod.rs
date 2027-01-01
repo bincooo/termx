@@ -4,6 +4,7 @@
 //! sibling `*_v` modules and are composed here.
 
 mod box_drawing;
+mod drag_handle;
 pub mod dialog;
 pub mod menu_v;
 pub mod opacity;
@@ -14,10 +15,8 @@ pub mod terminal_v;
 pub mod title_v;
 pub mod workspace;
 
-use std::rc::Rc;
-
 use gpui::{
-    AppContext, Bounds, Context, Decorations, Entity, FocusHandle, InteractiveElement,
+    AnyElement, AppContext, Bounds, Context, Decorations, Entity, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, Pixels, Render, ScrollHandle, SharedString, Styled, Window,
     WindowDecorations, WindowHandle, div, prelude::FluentBuilder, px,
 };
@@ -35,8 +34,9 @@ use crate::actions::{
 
 use crate::shell::{
     dialog::{AboutView, with_about_options},
+    drag_handle::{DragHandleKind, DragHandleView, HandleEvent, HandleResize},
     menu_v::{ABOUT_CODE, MenuBarEvent, MenuBarView},
-    panel_v::{PanelEvent, PanelResize, PanelView},
+    panel_v::{PanelEvent, PanelRef, PanelView},
     status_v::{StatusBarEvent, StatusBarView},
     terminal_v::TerminalView,
     title_v::{TitleBarEvent, TitleBarView},
@@ -63,16 +63,94 @@ impl ScrollState {
 }
 
 #[derive(Clone, Copy)]
+struct SplitGeometry {
+    /// Content-local origin of the primary pane on the drag axis.
+    origin: f32,
+    /// Combined primary/secondary size, excluding the divider.
+    span: f32,
+}
+
+#[derive(Clone, Copy)]
 struct PanelGeometry {
     left: f32,
     top: f32,
     width: f32,
     height: f32,
+    left_split: SplitGeometry,
+    right_split: SplitGeometry,
+    footer_split: SplitGeometry,
+}
+
+/// Independent handle entities. Edge and normal handles for the same zone have
+/// separate state as well, so no two visible handles share activation UI state.
+struct DragHandles {
+    left_edge: Entity<DragHandleView>,
+    left: Entity<DragHandleView>,
+    left_split: Entity<DragHandleView>,
+    right_edge: Entity<DragHandleView>,
+    right: Entity<DragHandleView>,
+    right_split: Entity<DragHandleView>,
+    footer_edge: Entity<DragHandleView>,
+    footer: Entity<DragHandleView>,
+    footer_split: Entity<DragHandleView>,
+}
+
+impl DragHandles {
+    fn new(cx: &mut Context<MainView>) -> Self {
+        Self {
+            left_edge: cx.new(|_| {
+                DragHandleView::new("left-edge-splitter", DragHandleKind::LeftEdge)
+            }),
+            left: cx.new(|_| DragHandleView::new("left-splitter", DragHandleKind::Left)),
+            left_split: cx.new(|_| {
+                DragHandleView::new("left-panel-split-divider", DragHandleKind::LeftSplit)
+            }),
+            right_edge: cx.new(|_| {
+                DragHandleView::new("right-edge-splitter", DragHandleKind::RightEdge)
+            }),
+            right: cx.new(|_| DragHandleView::new("right-splitter", DragHandleKind::Right)),
+            right_split: cx.new(|_| {
+                DragHandleView::new("right-panel-split-divider", DragHandleKind::RightSplit)
+            }),
+            footer_edge: cx.new(|_| {
+                DragHandleView::new("footer-edge-splitter", DragHandleKind::FooterEdge)
+            }),
+            footer: cx.new(|_| DragHandleView::new("footer-splitter", DragHandleKind::Footer)),
+            footer_split: cx.new(|_| {
+                DragHandleView::new("footer-panel-split-divider", DragHandleKind::FooterSplit)
+            }),
+        }
+    }
+
+    fn all(&self) -> [&Entity<DragHandleView>; 9] {
+        [
+            &self.left_edge,
+            &self.left,
+            &self.left_split,
+            &self.right_edge,
+            &self.right,
+            &self.right_split,
+            &self.footer_edge,
+            &self.footer,
+            &self.footer_split,
+        ]
+    }
+
+    fn listeners(&self) -> Vec<AnyElement> {
+        self.all()
+            .into_iter()
+            .map(|handle| {
+                DragHandleView::drag_listener((*handle).clone()).into_any_element()
+            })
+            .collect()
+    }
 }
 
 pub struct MainView {
     pub focus_handle: FocusHandle,
     pub layout: LayoutState,
+    persistence: Option<term_persist::Store>,
+    handles: DragHandles,
     pub theme: Theme,
     pub status_message: String,
     title: Entity<TitleBarView>,
@@ -80,6 +158,9 @@ pub struct MainView {
     left_panel: Entity<PanelView>,
     right_panel: Entity<PanelView>,
     footer_panel: Entity<PanelView>,
+    left_panel_secondary: Entity<PanelView>,
+    right_panel_secondary: Entity<PanelView>,
+    footer_panel_secondary: Entity<PanelView>,
     terminal: Entity<TerminalView>,
     status: Entity<StatusBarView>,
     requested_decorations: Option<bool>,
@@ -117,6 +198,17 @@ impl MainView {
     }
 
     pub fn new(initial_theme: ThemeMode, cx: &mut Context<Self>) -> Self {
+        Self::new_with_layout(initial_theme, LayoutState::default(), None, cx)
+    }
+
+    /// Build a main view with restored layout and an optional persistent store.
+    /// `MainView::new` remains the default, non-persistent constructor.
+    pub fn new_with_layout(
+        initial_theme: ThemeMode,
+        mut layout: LayoutState,
+        persistence: Option<term_persist::Store>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let initial_theme = cx
             .try_global::<term_ui::theme::Theme>()
             .map_or(initial_theme, |t| t.mode);
@@ -128,10 +220,7 @@ impl MainView {
             }
         })
         .detach();
-        let layout = LayoutState {
-            theme_mode: initial_theme,
-            ..Default::default()
-        };
+        layout.theme_mode = initial_theme;
         let theme = Theme::for_mode(initial_theme);
         let metrics = theme.metrics;
         let scrolls = ScrollState::new();
@@ -147,9 +236,15 @@ impl MainView {
         let left_panel = cx.new(move |_| PanelView::new(PaneZone::Left, left_width));
         let right_panel = cx.new(move |_| PanelView::new(PaneZone::Right, right_width));
         let footer_panel = cx.new(move |_| PanelView::new(PaneZone::Footer, footer_height));
+        let left_panel_secondary =
+            cx.new(move |_| PanelView::new_split(PaneZone::Left, left_width));
+        let right_panel_secondary =
+            cx.new(move |_| PanelView::new_split(PaneZone::Right, right_width));
+        let footer_panel_secondary =
+            cx.new(move |_| PanelView::new_split(PaneZone::Footer, footer_height));
         let terminal_session = terminal_v::local_session(theme.terminal.clone());
         let terminal_scheme = theme.terminal.clone();
-        let terminal_font_size = metrics.terminal_font_size;
+        let terminal_font_size = layout.font_size_px;
         let terminal = cx.new(move |cx| {
             TerminalView::new(terminal_session, terminal_font_size, terminal_scheme, cx)
         });
@@ -164,10 +259,25 @@ impl MainView {
             )
         });
 
+        let handles = DragHandles::new(cx);
+        for handle in handles.all() {
+            cx.subscribe(handle, |this, _emitter, event, cx| {
+                match *event {
+                    HandleEvent::Resize(resize) => this.resize_drag_handle(resize),
+                    HandleEvent::DragEnded(_) => this.persist_workspace(),
+                }
+                cx.notify();
+            })
+            .detach();
+        }
+
         // Subscribe directly to the child views' typed events.
-        cx.subscribe(&title, |_this, _emitter, event, cx| {
+        cx.subscribe(&title, |this, _emitter, event, cx| {
             match *event {
-                TitleBarEvent::Close => cx.quit(),
+                TitleBarEvent::Close => {
+                    this.persist_workspace();
+                    cx.quit();
+                }
             }
         })
         .detach();
@@ -176,25 +286,53 @@ impl MainView {
         // clicks are routed to the actions that own them.
         cx.subscribe(&menu_bar, |this, _emitter, event, cx| {
             match *event {
-                MenuBarEvent::MenuClicked(_) | MenuBarEvent::ToolClicked(_) => {}
-                MenuBarEvent::MenuItemClicked(code) => this.open_menu_item(code, cx),
+                MenuBarEvent::MenuClicked(_) | MenuBarEvent::ToolClicked(_) => {
+                    this.close_panel_settings(None, cx);
+                }
+                MenuBarEvent::MenuItemClicked(code) => {
+                    this.close_panel_settings(None, cx);
+                    this.open_menu_item(code, cx);
+                }
             }
         })
         .detach();
 
-        for panel in [&left_panel, &right_panel, &footer_panel] {
+        for panel in [
+            &left_panel,
+            &right_panel,
+            &footer_panel,
+            &left_panel_secondary,
+            &right_panel_secondary,
+            &footer_panel_secondary,
+        ] {
             cx.subscribe(panel, |this, _emitter, event, cx| {
                 match *event {
-                    PanelEvent::Close(zone) => {
-                        this.layout.set_panel_visible(zone, false);
+                    PanelEvent::Close(reference) => {
+                        if reference.index == 0 {
+                            this.layout.set_panel_visible(reference.zone, false);
+                            this.layout.set_panel_split(reference.zone, false);
+                        } else {
+                            // Closing the empty pane simply restores the original
+                            // single-panel layout.
+                            this.layout.set_panel_split(reference.zone, false);
+                        }
+                        this.persist_workspace();
                         cx.notify();
                     }
-                    PanelEvent::Resize(resize) => {
-                        this.resize_panel(resize);
+                    PanelEvent::SettingsOpened(reference) => {
+                        this.close_panel_settings(Some(reference), cx);
+                        this.menu_bar.update(cx, |view, view_cx| {
+                            view.close(view_cx);
+                        });
                         cx.notify();
                     }
-                    PanelEvent::DragStarted(_) | PanelEvent::DragEnded(_) => {
-                        cx.notify();
+                    PanelEvent::Split(reference) => {
+                        if reference.index == 0 {
+                            this.layout.set_panel_visible(reference.zone, true);
+                            this.layout.set_panel_split(reference.zone, true);
+                            this.persist_workspace();
+                            cx.notify();
+                        }
                     }
                 }
             })
@@ -213,6 +351,8 @@ impl MainView {
         Self {
             focus_handle: cx.focus_handle(),
             layout,
+            persistence,
+            handles,
             theme,
             status_message: String::new(),
             title,
@@ -220,6 +360,9 @@ impl MainView {
             left_panel,
             right_panel,
             footer_panel,
+            left_panel_secondary,
+            right_panel_secondary,
+            footer_panel_secondary,
             terminal,
             status,
             requested_decorations: None,
@@ -236,7 +379,25 @@ impl MainView {
         }
     }
 
-    pub fn request_exit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Save the current workspace document without terminating the app.
+    fn persist_workspace(&mut self) {
+        if let Some(bounds) = self.win_bounds {
+            self.layout.set_window_size(
+                bounds.size.width / px(1.0),
+                bounds.size.height / px(1.0),
+            );
+            self.layout.clamp_sizes();
+        }
+        if let Some(store) = &self.persistence {
+            if let Err(error) = store.save_workspace(&self.layout) {
+                log::warn!("Could not persist workspace: {error}");
+            }
+        }
+    }
+
+    pub fn request_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.win_bounds = Some(window.window_bounds().get_bounds());
+        self.persist_workspace();
         cx.quit();
     }
 
@@ -244,6 +405,63 @@ impl MainView {
     pub fn open_menu_item(&mut self, code: usize, cx: &mut Context<Self>) {
         if code == ABOUT_CODE {
             self.open_about_window(cx);
+        }
+    }
+
+    /// Keep at most one panel settings menu open. `except` is the panel that
+    /// just requested its menu; `None` closes all of them.
+    fn close_panel_settings(&mut self, except: Option<PanelRef>, cx: &mut Context<Self>) {
+        let panels = [
+            (
+                PanelRef {
+                    zone: PaneZone::Left,
+                    index: 0,
+                },
+                &self.left_panel,
+            ),
+            (
+                PanelRef {
+                    zone: PaneZone::Right,
+                    index: 0,
+                },
+                &self.right_panel,
+            ),
+            (
+                PanelRef {
+                    zone: PaneZone::Footer,
+                    index: 0,
+                },
+                &self.footer_panel,
+            ),
+            (
+                PanelRef {
+                    zone: PaneZone::Left,
+                    index: 1,
+                },
+                &self.left_panel_secondary,
+            ),
+            (
+                PanelRef {
+                    zone: PaneZone::Right,
+                    index: 1,
+                },
+                &self.right_panel_secondary,
+            ),
+            (
+                PanelRef {
+                    zone: PaneZone::Footer,
+                    index: 1,
+                },
+                &self.footer_panel_secondary,
+            ),
+        ];
+        for (reference, panel) in panels {
+            if except == Some(reference) {
+                continue;
+            }
+            panel.update(cx, |view, view_cx| {
+                view.close_settings_menu(view_cx);
+            });
         }
     }
 
@@ -326,37 +544,17 @@ impl MainView {
 }
 
 impl MainView {
-    /// Apply a panel resize emitted by `PanelView`. The panel owns the drag
-    /// session; this method only applies the persisted layout constraints.
-    fn resize_panel(&mut self, resize: PanelResize) {
+    /// Apply an outer panel resize from an independent drag handle.
+    fn resize_panel(&mut self, resize: HandleResize) {
         let m = self.theme.metrics;
         let Some(geometry) = self.panel_geometry else {
-            // A drag can only start from a rendered splitter, so geometry is
-            // normally present. Keep a safe fallback for programmatic events.
-            let minimum = match resize.zone {
-                PaneZone::Footer => m.footer_panel_min_height,
-                PaneZone::Left | PaneZone::Right => m.panel_min_width,
-            };
-            if resize.size < minimum {
-                self.layout.set_panel_visible(resize.zone, false);
-            } else {
-                self.layout.set_panel_visible(resize.zone, true);
-                match resize.zone {
-                    PaneZone::Left => self.layout.left_width = resize.size,
-                    PaneZone::Right => self.layout.right_width = resize.size,
-                    PaneZone::Footer => {
-                        self.layout.footer_height = resize.size;
-                    }
-                }
-            }
-            self.layout.clamp_sizes();
             return;
         };
-
+        let zone = resize.kind.zone();
         let x = resize.position_x - geometry.left;
         let y = resize.position_y - geometry.top;
         let splitter_half = m.splitter_hairline * 0.5;
-        match resize.zone {
+        match zone {
             PaneZone::Left => {
                 let proposed_w = x - splitter_half;
                 if proposed_w < m.panel_min_width {
@@ -401,64 +599,86 @@ impl MainView {
         }
     }
 
+    /// Route an independent handle event to either an outer panel resize or an
+    /// internal split-pane resize.
+    fn resize_drag_handle(&mut self, resize: HandleResize) {
+        if resize.kind.is_split() {
+            self.resize_split(resize.kind.zone(), resize);
+        } else {
+            self.resize_panel(resize);
+        }
+    }
+
+    /// Resize either stacked side-panel panes or the footer's side-by-side
+    /// panes using the pointer's absolute position and the saved split span.
+    fn resize_split(&mut self, zone: PaneZone, resize: HandleResize) {
+        let Some(geometry) = self.panel_geometry else {
+            return;
+        };
+        let split = match zone {
+            PaneZone::Left => geometry.left_split,
+            PaneZone::Right => geometry.right_split,
+            PaneZone::Footer => geometry.footer_split,
+        };
+        let m = self.theme.metrics;
+        let pointer = if zone == PaneZone::Footer {
+            resize.position_x - geometry.left
+        } else {
+            resize.position_y - geometry.top
+        };
+        let relative = pointer - split.origin;
+        let available = split.span;
+        if available <= 0.0 {
+            return;
+        }
+
+        let minimum = if zone == PaneZone::Footer {
+            m.panel_min_width
+        } else {
+            m.footer_panel_min_height
+        };
+        let min_pane = minimum.min(available * 0.5);
+        let max_primary = (available - min_pane).max(min_pane);
+        let primary = (relative - m.splitter_hairline * 0.5).clamp(min_pane, max_primary);
+        self.layout.set_split_ratio(zone, primary / available);
+    }
+
     /// Keep child props aligned with the parent's layout state. Child views
     /// still read theme values from their own GPUI context.
     fn sync_child_props(&mut self, cx: &mut Context<Self>, status_width: f32) {
         let left_width = self.layout.left_width;
         let right_width = self.layout.right_width;
         let footer_height = self.layout.footer_height;
+        let left_split = self.layout.panel_split(PaneZone::Left);
+        let right_split = self.layout.panel_split(PaneZone::Right);
+        let footer_split = self.layout.panel_split(PaneZone::Footer);
         self.left_panel.update(cx, |view, cx| {
             view.set_size(left_width, cx);
+            view.set_split_pane(false, cx);
+        });
+        self.left_panel_secondary.update(cx, |view, cx| {
+            view.set_size(left_width, cx);
+            view.set_split_pane(left_split, cx);
         });
         self.right_panel.update(cx, |view, cx| {
             view.set_size(right_width, cx);
+            view.set_split_pane(false, cx);
+        });
+        self.right_panel_secondary.update(cx, |view, cx| {
+            view.set_size(right_width, cx);
+            view.set_split_pane(right_split, cx);
         });
         self.footer_panel.update(cx, |view, cx| {
             view.set_size(footer_height, cx);
+            view.set_split_pane(false, cx);
+        });
+        self.footer_panel_secondary.update(cx, |view, cx| {
+            view.set_size(footer_height, cx);
+            view.set_split_pane(footer_split, cx);
         });
         self.status.update(cx, |view, cx| {
             view.set_width(status_width, cx);
         });
-    }
-
-    fn zone_splitter_v(
-        &self,
-        id: &'static str,
-        target: DragTarget,
-        panel: &Entity<PanelView>,
-        cx: &mut Context<Self>,
-    ) -> term_ui::shell::VerticalSplitter {
-        let active = panel.read(cx).is_dragging();
-        let panel = panel.clone();
-        term_ui::shell::VerticalSplitter {
-            id,
-            target,
-            active,
-            thickness: self.theme.metrics.splitter_hairline,
-            on_start: Rc::new(move |window, cx| {
-                let _ = panel.update(cx, |view, cx| view.start_drag(window, cx));
-            }),
-        }
-    }
-
-    fn zone_splitter_h(
-        &self,
-        id: &'static str,
-        target: DragTarget,
-        panel: &Entity<PanelView>,
-        cx: &mut Context<Self>,
-    ) -> term_ui::shell::HorizontalSplitter {
-        let active = panel.read(cx).is_dragging();
-        let panel = panel.clone();
-        term_ui::shell::HorizontalSplitter {
-            id,
-            target,
-            active,
-            thickness: self.theme.metrics.splitter_hairline,
-            on_start: Rc::new(move |window, cx| {
-                let _ = panel.update(cx, |view, cx| view.start_drag(window, cx));
-            }),
-        }
     }
 
 }
@@ -506,17 +726,150 @@ impl Render for MainView {
         } else {
             m.window_chrome_height
         };
+        let status_visible = self.layout.status_bar_visible;
+        let show_panels = !self.layout.terminal_fullscreen;
+        let left_split = self.layout.panel_split(PaneZone::Left);
+        let right_split = self.layout.panel_split(PaneZone::Right);
+        let footer_split = self.layout.panel_split(PaneZone::Footer);
+        let left_width = self.layout.left_width;
+        let right_width = self.layout.right_width;
+        let footer_height = self.layout.footer_height;
+        // The footer spans the center and right columns. Account for the left
+        // panel (or its collapsed edge splitter) when measuring its width.
+        let footer_left = if show_panels {
+            if self.layout.panel_visible(PaneZone::Left) {
+                left_width + m.splitter_hairline
+            } else {
+                m.splitter_hairline
+            }
+        } else {
+            0.0
+        };
+        let footer_width = (win_w - footer_left).max(1.0);
+        let footer_visible = self.layout.panel_visible(PaneZone::Footer);
+        let status_height = if status_visible {
+            m.status_bar_height
+        } else {
+            0.0
+        };
+        let body_top = chrome_height + m.menu_bar_height;
+        let body_height = (win_h - chrome_height - m.menu_bar_height - status_height).max(1.0);
+        let footer_outer_space = if show_panels {
+            if footer_visible {
+                m.splitter_hairline + footer_height
+            } else {
+                m.splitter_hairline
+            }
+        } else {
+            0.0
+        };
+        let right_body_height = (body_height - footer_outer_space).max(1.0);
+        let left_split_geometry = SplitGeometry {
+            origin: body_top,
+            span: (body_height - m.splitter_hairline).max(0.0),
+        };
+        let right_split_geometry = SplitGeometry {
+            origin: body_top,
+            span: (right_body_height - m.splitter_hairline).max(0.0),
+        };
+        let footer_available_width = (footer_width - m.splitter_hairline).max(0.0);
+        let footer_split_geometry = SplitGeometry {
+            origin: footer_left,
+            span: footer_available_width,
+        };
         self.panel_geometry = Some(PanelGeometry {
             left,
             top,
             width: win_w,
             height: win_h,
+            left_split: left_split_geometry,
+            right_split: right_split_geometry,
+            footer_split: footer_split_geometry,
         });
-        let status_visible = self.layout.status_bar_visible;
-        let show_panels = !self.layout.terminal_fullscreen;
+        let left_primary_height = left_split_geometry.span
+            * self
+                .layout
+                .split_ratio(PaneZone::Left)
+                .clamp(0.0, 1.0);
+        let right_primary_height = right_split_geometry.span
+            * self
+                .layout
+                .split_ratio(PaneZone::Right)
+                .clamp(0.0, 1.0);
+        let footer_primary_width = footer_split_geometry.span
+            * self
+                .layout
+                .split_ratio(PaneZone::Footer)
+                .clamp(0.0, 1.0);
+        let left_primary_slot_height = if left_split {
+            left_primary_height
+        } else {
+            body_height
+        };
+        let right_primary_slot_height = if right_split {
+            right_primary_height
+        } else {
+            right_body_height
+        };
+        let footer_primary_slot_width = if footer_split {
+            footer_primary_width
+        } else {
+            footer_width
+        };
         let menu_open = self.menu_bar.read(cx).is_open();
 
         self.sync_child_props(cx, win_w);
+
+        // Panel settings use the same top-layer approach as the main menu so
+        // they are not clipped by a panel's `overflow_hidden` frame.
+        let mut panel_settings_layers = Vec::new();
+        if show_panels {
+            if self.layout.panel_visible(PaneZone::Left)
+                && self.left_panel.read(cx).settings_menu_open()
+            {
+                panel_settings_layers.push(self.left_panel.update(cx, |view, view_cx| {
+                    view.settings_dropdown_layer(left, top, win_w, win_h, window, view_cx)
+                }));
+            }
+            if self.layout.panel_visible(PaneZone::Right)
+                && self.right_panel.read(cx).settings_menu_open()
+            {
+                panel_settings_layers.push(self.right_panel.update(cx, |view, view_cx| {
+                    view.settings_dropdown_layer(left, top, win_w, win_h, window, view_cx)
+                }));
+            }
+            if self.layout.panel_visible(PaneZone::Footer)
+                && self.footer_panel.read(cx).settings_menu_open()
+            {
+                panel_settings_layers.push(self.footer_panel.update(cx, |view, view_cx| {
+                    view.settings_dropdown_layer(left, top, win_w, win_h, window, view_cx)
+                }));
+            }
+            if left_split
+                && self.layout.panel_visible(PaneZone::Left)
+                && self.left_panel_secondary.read(cx).settings_menu_open()
+            {
+                panel_settings_layers.push(self.left_panel_secondary.update(cx, |view, view_cx| {
+                    view.settings_dropdown_layer(left, top, win_w, win_h, window, view_cx)
+                }));
+            }
+            if right_split
+                && self.layout.panel_visible(PaneZone::Right)
+                && self.right_panel_secondary.read(cx).settings_menu_open()
+            {
+                panel_settings_layers.push(self.right_panel_secondary.update(cx, |view, view_cx| {
+                    view.settings_dropdown_layer(left, top, win_w, win_h, window, view_cx)
+                }));
+            }
+            if footer_split
+                && self.layout.panel_visible(PaneZone::Footer)
+                && self.footer_panel_secondary.read(cx).settings_menu_open()
+            {
+                panel_settings_layers.push(self.footer_panel_secondary.update(cx, |view, view_cx| {
+                    view.settings_dropdown_layer(left, top, win_w, win_h, window, view_cx)
+                }));
+            }
+        }
 
         let content = div()
             .id("termx-root")
@@ -527,18 +880,22 @@ impl Render for MainView {
             // Global GPUI Actions
             .on_action(cx.listener(|this, _: &ToggleLeftPanel, _, cx| {
                 this.layout.set_panel_visible(PaneZone::Left, !this.layout.panel_visible(PaneZone::Left));
+                this.persist_workspace();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
                 this.layout.set_panel_visible(PaneZone::Right, !this.layout.panel_visible(PaneZone::Right));
+                this.persist_workspace();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleFooterPanel, _, cx| {
                 this.layout.set_panel_visible(PaneZone::Footer, !this.layout.panel_visible(PaneZone::Footer));
+                this.persist_workspace();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleTerminalFullscreen, _, cx| {
                 this.layout.terminal_fullscreen = !this.layout.terminal_fullscreen;
+                this.persist_workspace();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleFocusMode, _, cx| {
@@ -565,9 +922,7 @@ impl Render for MainView {
             .column_stack()
             // Mount these first so capture-phase drag events are not blocked
             // by foreground controls. They remain active for collapsed panels.
-            .child(PanelView::drag_listener(self.left_panel.clone()))
-            .child(PanelView::drag_listener(self.right_panel.clone()))
-            .child(PanelView::drag_listener(self.footer_panel.clone()))
+            .children(self.handles.listeners())
             .when(chrome_height > 0.0, |el| {
                 el.child(self.title.clone())
             })
@@ -588,21 +943,39 @@ impl Render for MainView {
                     .flex()
                     .flex_row()
                     .when(show_panels && !self.layout.panel_visible(PaneZone::Left), |el| {
-                        el.child(self.zone_splitter_v(
-                            "left-edge-splitter",
-                            DragTarget::LeftWidth,
-                            &self.left_panel,
-                            cx,
-                        ))
+                        el.child(self.handles.left_edge.clone())
                     })
                     .when(show_panels && self.layout.panel_visible(PaneZone::Left), |el| {
-                        el.child(self.left_panel.clone())
-                            .child(self.zone_splitter_v(
-                                "left-splitter",
-                                DragTarget::LeftWidth,
-                                &self.left_panel,
-                                cx,
-                            ))
+                        el.child(
+                            div()
+                                .id("left-panel-zone")
+                                .w(px(left_width))
+                                .h_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .id("left-panel-primary-slot")
+                                        .h(px(left_primary_slot_height))
+                                        .min_h_0()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .child(self.left_panel.clone()),
+                                )
+                                .when(left_split, |el| {
+                                    el.child(self.handles.left_split.clone())
+                                        .child(
+                                            div()
+                                                .id("left-panel-secondary-slot")
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full()
+                                                .child(self.left_panel_secondary.clone()),
+                                        )
+                                }),
+                        )
+                        .child(self.handles.left.clone())
                     })
                     .child(
                         div()
@@ -626,45 +999,84 @@ impl Render for MainView {
                                     .when(
                                         show_panels && self.layout.panel_visible(PaneZone::Right),
                                         |el| {
-                                            el.child(self.zone_splitter_v(
-                                                "right-splitter",
-                                                DragTarget::RightWidth,
-                                                &self.right_panel,
-                                                cx,
-                                            ))
-                                                .child(self.right_panel.clone())
+                                            el.child(self.handles.right.clone())
+                                            .child(
+                                                div()
+                                                    .id("right-panel-zone")
+                                                    .w(px(right_width))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .id("right-panel-primary-slot")
+                                                            .h(px(right_primary_slot_height))
+                                                            .min_h_0()
+                                                            .w_full()
+                                                            .flex_shrink_0()
+                                                            .child(self.right_panel.clone()),
+                                                    )
+                                                    .when(right_split, |el| {
+                                                        el.child(self.handles.right_split.clone())
+                                                        .child(
+                                                            div()
+                                                                .id("right-panel-secondary-slot")
+                                                                .flex_1()
+                                                                .min_h_0()
+                                                                .w_full()
+                                                                .child(
+                                                                    self.right_panel_secondary
+                                                                        .clone(),
+                                                                ),
+                                                        )
+                                                    }),
+                                            )
                                         },
                                     )
                                     .when(
                                         show_panels && !self.layout.panel_visible(PaneZone::Right),
                                         |el| {
-                                            el.child(self.zone_splitter_v(
-                                                "right-edge-splitter",
-                                                DragTarget::RightWidth,
-                                                &self.right_panel,
-                                                cx,
-                                            ))
+                                            el.child(self.handles.right_edge.clone())
                                         },
                                     ),
                             )
                             .when(show_panels && self.layout.panel_visible(PaneZone::Footer), |el| {
-                                el.child(self.zone_splitter_h(
-                                    "footer-splitter",
-                                    DragTarget::FooterHeight,
-                                    &self.footer_panel,
-                                    cx,
-                                ))
+                                el.child(self.handles.footer.clone())
                             })
                             .when(show_panels && self.layout.panel_visible(PaneZone::Footer), |el| {
-                                el.child(self.footer_panel.clone())
+                                el.child(
+                                    div()
+                                        .id("footer-panel-zone")
+                                        .w_full()
+                                        .h(px(footer_height))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .child(
+                                            div()
+                                                .id("footer-panel-primary-slot")
+                                                .w(px(footer_primary_slot_width))
+                                                .h_full()
+                                                .min_w_0()
+                                                .flex_shrink_0()
+                                                .child(self.footer_panel.clone()),
+                                        )
+                                        .when(footer_split, |el| {
+                                            el.child(self.handles.footer_split.clone())
+                                            .child(
+                                                div()
+                                                    .id("footer-panel-secondary-slot")
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h_full()
+                                                    .child(self.footer_panel_secondary.clone()),
+                                            )
+                                        }),
+                                )
                             })
                             .when(show_panels && !self.layout.panel_visible(PaneZone::Footer), |el| {
-                                el.child(self.zone_splitter_h(
-                                    "footer-edge-splitter",
-                                    DragTarget::FooterHeight,
-                                    &self.footer_panel,
-                                    cx,
-                                ))
+                                el.child(self.handles.footer_edge.clone())
                             }),
                     ),
             )
@@ -679,6 +1091,8 @@ impl Render for MainView {
                     view.dropdown_layer(chrome_height, win_w, win_h, window, view_cx)
                 }))
             })
+            // Floating panel settings menus, above the workspace and status bar.
+            .children(panel_settings_layers)
             // macOS-style crisp `1px` outer window perimeter border (adapts to Dark / Light / Gold)
             .child(term_ui::shell::WindowBorderOverlay {
                 visible: !self.native_decorations_active,

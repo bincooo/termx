@@ -77,9 +77,9 @@ TermX 把配置保存在 `~/.termx/` 目录中：
 
 | 文件 | 内容 |
 | :--- | :--- |
-| `workspaces.json` | 工作区、布局、会话配置与窗口尺寸 |
+| `setting.json` | 应用配置、日志级别与轮转设置、窗体数据 |
+| `workspace.json` | 工作区、布局、主窗口尺寸与侧边面板拆分 |
 | `lock.json` | 锁屏设置（密码以 PBKDF2-SHA256 摘要保存） |
-| `log-settings.json` | 日志级别与轮转设置 |
 | `mcp.json` | MCP 服务设置（令牌明文保存，仅当前用户可读写） |
 | `logs/` | 应用日志与崩溃日志 |
 

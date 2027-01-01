@@ -18,6 +18,11 @@
   "lock": {
     "screen_tip": "Lock screen (right-click to set password)"
   },
+  "panel": {
+    "settings": {
+      "split": "Split"
+    }
+  },
   "menu_bar": {
     "focus_mode": "Focus mode",
     "focus_mode_tip": "Enter focus mode (Ctrl+Shift+F)",

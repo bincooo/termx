@@ -3,7 +3,6 @@
 //! This is a GUI-only desktop application: launching the binary opens the native
 //! GPUI main view. It takes no command-line modes or options.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -12,7 +11,7 @@ use gpui::{
     WindowDecorations, WindowOptions, point, px, size,
 };
 use log::info;
-use term_theme::ThemeMode;
+use term_persist::{LayoutState, Store, default_config_dir};
 
 use term_app::actions::register_keybindings;
 use term_app::desktop_application;
@@ -62,11 +61,7 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     ensure_fcitx_xim_modifiers();
 
-    let config_dir = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".termx");
+    let config_dir = default_config_dir();
     // One-time migration: early GPUI builds persisted into `~/.termxGpu`.
     // Adopt that data only when the shared `~/.termx` directory is absent,
     // so an existing mainline install is never overwritten.
@@ -74,8 +69,19 @@ fn main() -> Result<()> {
     if !config_dir.exists() && legacy_dir.exists() {
         let _ = std::fs::rename(&legacy_dir, &config_dir);
     }
-    term_logging::install_panic_reporter(config_dir);
+    term_log::install_panic_reporter(config_dir.clone());
     info!("Starting TermX v{}", env!("CARGO_PKG_VERSION"));
+
+    let store = Store::new(config_dir);
+    let (workspace, persistence) = match store.load_workspace() {
+        Ok(workspace) => (workspace, Some(store)),
+        Err(error) => {
+            log::warn!("Could not load workspace; persistence is disabled: {error}");
+            (LayoutState::default(), None)
+        }
+    };
+    let initial_theme = workspace.theme_mode;
+    let (initial_window_width, initial_window_height) = workspace.window_size();
 
     #[cfg(unix)]
     let instance = match term_app::single_instance::PrimaryInstance::acquire()? {
@@ -86,8 +92,12 @@ fn main() -> Result<()> {
     desktop_application().run(move |cx| {
         register_keybindings(cx);
         term_ui::init(cx);
+        term_ui::theme::Theme::set(initial_theme, cx);
 
-        let window_bounds = Bounds::new(point(px(60.0), px(40.0)), size(px(1440.0), px(900.0)));
+        let window_bounds = Bounds::new(
+            point(px(60.0), px(40.0)),
+            size(px(initial_window_width), px(initial_window_height)),
+        );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(window_bounds)),
             window_min_size: Some(size(px(800.0), px(520.0))),
@@ -108,12 +118,19 @@ fn main() -> Result<()> {
             ..Default::default()
         };
 
-        let opened = cx.open_window(options, |window, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             // Publish the CSD shadow insets before the window is mapped so the
             // window manager's first placement already accounts for them
             // (mutter otherwise grows the client by 2×insets after mapping).
             window.set_client_inset(px(term_app::shell::WINDOW_SHADOW_INSET));
-            let view = cx.new(|vcx| MainView::new(ThemeMode::Dark, vcx));
+            let view = cx.new(move |vcx| {
+                MainView::new_with_layout(
+                    initial_theme,
+                    workspace.clone(),
+                    persistence.clone(),
+                    vcx,
+                )
+            });
             view.update(cx, |main_view, vcx| {
                 main_view.observe_popup_parent(window, vcx);
                 main_view.focus_initial_terminal(window, vcx);

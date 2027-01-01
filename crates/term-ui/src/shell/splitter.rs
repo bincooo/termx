@@ -1,10 +1,12 @@
-//! Splitter drag handles. PanelView owns panel drag sessions and emits typed
-//! resize events to its parent; other hosts can use [`DragTarget::ratio_at`]
-//! for ratio-based split panes.
+//! Splitter drag handles. Each handle owner keeps its own drag session and
+//! emits typed resize events to its parent; other hosts can use
+//! [`DragTarget::ratio_at`] for ratio-based split panes with captured geometry.
 //!
 //! A drag session starts from a splitter's `on_start` callback (or a host's
 //! own resize handle). The host receiving the typed event applies and persists
-//! the resulting layout geometry.
+//! the resulting layout geometry. Panel split variants are markers consumed by
+//! `MainView`; only targets carrying drag-start geometry use `ratio_at`.
+
 use std::rc::Rc;
 
 use gpui::{
@@ -19,8 +21,11 @@ use crate::theme::to_hsla;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DragTarget {
     LeftWidth,
+    LeftSplitHeight,
     RightWidth,
+    RightSplitHeight,
     FooterHeight,
+    FooterSplitWidth,
     TerminalSplitResize {
         path: usize,
         vertical: bool,
@@ -38,7 +43,7 @@ pub enum DragTarget {
 impl DragTarget {
     /// New split ratio for a pointer at `current` on the drag axis (the
     /// host supplies the axis-appropriate coordinate). `None` for targets
-    /// that do not resize a ratio-based split.
+    /// that do not carry drag-start ratio geometry.
     pub fn ratio_at(&self, current: f32) -> Option<f32> {
         match self {
             DragTarget::TerminalSplitResize {

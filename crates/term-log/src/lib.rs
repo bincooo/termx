@@ -89,18 +89,14 @@ pub struct AppLogger {
 impl AppLogger {
     /// Load existing settings. Invalid settings are reported instead of silently overwritten.
     pub fn load(config_dir: PathBuf) -> io::Result<Self> {
-        let mut f_log = match fs::read(config_dir.join("setting.json")) {
-            Ok(bytes) => serde_json::from_slice::<LogForm>(&bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => LogForm::default(),
-            Err(e) => return Err(e),
-        };
+        let store = term_persist::Store::new(config_dir.clone());
+        let mut f_log = store.load_setting::<LogForm>()?;
         f_log.config_dir = config_dir;
         f_log.validate()?;
         Ok(Self { f_log })
     }
-    /// Load settings, preferring an already-migrated `settings.json` `log` section
-    /// over the legacy standalone `setting.json` file.
+    /// Load settings from an already-loaded log form, preferring it over the
+    /// standalone `setting.json` file.
     pub fn load_preferred(config_dir: PathBuf, preferred: Option<LogForm>) -> io::Result<Self> {
         let Some(mut f_log) = preferred else {
             return Self::load(config_dir);
@@ -144,15 +140,13 @@ impl AppLogger {
             )
         })
     }
-    /// Validate the destination before atomically replacing the on-disk settings.
-    /// Validate the destination before atomically replacing the on-disk settings
-    /// (legacy `setting.json`; apps that migrated to `settings.json` should
-    /// use [`Self::configure_with`]).
+    /// Validate the destination and atomically update `setting.json` through
+    /// `term-persist`, preserving unrelated settings and form data.
     pub fn configure(&mut self, f_log: LogForm) -> io::Result<()> {
-        self.configure_with(f_log, |f_log| Self::write_legacy_form(f_log))
+        self.configure_with(f_log, |f_log| Self::write_form(f_log))
     }
     /// Validate the destination, create the log file, then persist through `persist`
-    /// (the app writes the `settings.json` `log` section) and apply `f_log`.
+    /// and apply `f_log`.
     pub fn configure_with<F>(&mut self, mut f_log: LogForm, persist: F) -> io::Result<()>
     where
         F: FnOnce(&LogForm) -> io::Result<()>,
@@ -169,22 +163,8 @@ impl AppLogger {
         self.f_log = f_log;
         Ok(())
     }
-    fn write_legacy_form(f_log: &LogForm) -> io::Result<()> {
-        let config_dir = &f_log.config_dir;
-        fs::create_dir_all(config_dir)?;
-        let temp = config_dir.join(format!(".setting-{}.tmp", std::process::id()));
-        let result: io::Result<()> = (|| {
-            let mut f = create_private(&temp, true)?;
-            serde_json::to_writer_pretty(&mut f, f_log).map_err(io::Error::other)?;
-            f.write_all(b"\n")?;
-            f.sync_all()?;
-            fs::rename(&temp, config_dir.join("setting.json"))?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result
+    fn write_form(f_log: &LogForm) -> io::Result<()> {
+        term_persist::Store::new(f_log.config_dir.clone()).save_setting(f_log)
     }
     pub fn record(&self, level: LogLevel, target: &str, message: &str) -> io::Result<()> {
         if !self.f_log.level.allows(level) {

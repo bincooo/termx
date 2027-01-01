@@ -3,7 +3,8 @@ members = [
     "crates/term-theme",
     "crates/term-i18n",
     "crates/term-ui",
-    "crates/term-logging",
+    "crates/term-log",
+    "crates/term-persist",
     "crates/term-agent",
     "crates/term-terminal",
     "crates/term-app",
@@ -23,7 +24,8 @@ license = "Apache-2.0 OR MIT"
 term-theme = { path = "crates/term-theme" }
 term-i18n = { path = "crates/term-i18n" }
 term-ui = { path = "crates/term-ui" }
-term-logging = { path = "crates/term-logging" }
+term-log = { path = "crates/term-log" }
+term-persist = { path = "crates/term-persist" }
 term-terminal = { path = "crates/term-terminal" }
 
 # Desktop GPUI primitives and platform backend

@@ -18,6 +18,11 @@
   "lock": {
     "screen_tip": "锁定屏幕（右键设置密码）"
   },
+  "panel": {
+    "settings": {
+      "split": "拆分"
+    }
+  },
   "menu_bar": {
     "focus_mode": "专注模式",
     "focus_mode_tip": "进入专注模式 (Ctrl+Shift+F)",

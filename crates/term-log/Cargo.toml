@@ -1,5 +1,5 @@
 [package]
-name = "term-logging"
+name = "term-log"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,5 +10,6 @@ workspace = true
 
 [dependencies]
 chrono.workspace = true
+term-persist.workspace = true
 serde.workspace = true
 serde_json.workspace = true
