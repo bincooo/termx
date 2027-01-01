@@ -30,9 +30,6 @@ use term_terminal::{
     TerminalSelectionPoint, TerminalSelectionRange, TerminalSession, TerminalSnapshot, TerminalRow,
     TransportKind,
 };
-use term_ui::forms::{
-    positioned_select_menu, select_menu_height_at_scale, select_option, select_value,
-};
 use term_ui::layout::{SCROLLBAR_TRACK_WIDTH, Scrollbar, ScrollbarDrag, ScrollbarGeometry};
 use term_ui::motion::light_sweep_bar;
 use term_ui::navigation::{tab_bar, tab_close_button, tab_item, tab_title};
@@ -61,7 +58,6 @@ const TERMINAL_GUTTER_RIGHT_INSET: f32 = TERMINAL_GUTTER_TEXT_INSET;
 /// History suggestions are recomputed at most this often while text is being
 /// entered.  The refresh loop supplies a trailing update after a typing burst.
 const TERMINAL_HISTORY_THROTTLE: Duration = Duration::from_millis(120);
-const TERMINAL_HISTORY_DROPDOWN_LIFT: f32 = 2.0;
 
 /// A drag is expressed in terminal rows, not in a GPUI list offset. Alacritty's
 /// `display_offset` grows towards older output, while the thumb grows downwards.
@@ -117,10 +113,10 @@ struct TerminalLineHighlightPaint {
 
 /// The last laid-out content viewport, shared with paint-phase mouse events.
 #[derive(Clone, Copy)]
-struct TerminalSelectionGeometry {
-    bounds: Bounds<Pixels>,
-    cell_width: f32,
-    line_height: f32,
+pub(crate) struct TerminalSelectionGeometry {
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) cell_width: f32,
+    pub(crate) line_height: f32,
     columns: usize,
     rows: usize,
     history_size: usize,
@@ -248,7 +244,7 @@ fn register_terminal_fonts(cx: &App) {
 
 /// OpenType features used by tty7's terminal shaper. In particular, disabling
 /// only `calt` still allows `liga` and `clig` to join terminal cells.
-fn terminal_font_features() -> gpui::FontFeatures {
+pub(crate) fn terminal_font_features() -> gpui::FontFeatures {
     gpui::FontFeatures(Arc::new(vec![
         ("calt".to_string(), 0),
         ("liga".to_string(), 0),
@@ -789,11 +785,11 @@ fn terminal_content_canvas(
 /// owner of the real input; this shadow is used only to offer history matches
 /// and to replace that input when a suggestion is selected.
 #[derive(Clone)]
-struct TerminalInputState {
+pub(crate) struct TerminalInputState {
     command: String,
     history: CommandHistory,
-    suggestions: Vec<HistorySuggestion>,
-    selected: usize,
+    pub(crate) suggestions: Vec<HistorySuggestion>,
+    pub(crate) selected: usize,
     open: bool,
     dirty: bool,
     last_refresh: Option<Instant>,
@@ -880,7 +876,7 @@ impl TerminalInputState {
         self.selected = 0;
     }
 
-    fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         self.tracking && self.open && !self.suggestions.is_empty()
     }
 
@@ -935,14 +931,14 @@ enum TerminalInputEdit {
 
 /// One independent terminal session and the metadata shown by its tab.
 #[derive(Clone)]
-struct TerminalTab {
+pub(crate) struct TerminalTab {
     id: usize,
     title: String,
     profile: ConnectionProfile,
     session: TerminalSession,
-    snapshot: Arc<TerminalSnapshot>,
+    pub(crate) snapshot: Arc<TerminalSnapshot>,
     resize_cache: Rc<Cell<Option<TerminalGridSize>>>,
-    input: TerminalInputState,
+    pub(crate) input: TerminalInputState,
 }
 
 impl TerminalTab {
@@ -1022,13 +1018,13 @@ pub struct TerminalView {
     /// Set when a press was sent to the application. Keeping the button here
     /// lets drag and release continue even when the pointer leaves the grid.
     mouse_report_button: Option<TerminalMouseButton>,
-    selection_geometry: Rc<Cell<Option<TerminalSelectionGeometry>>>,
+    pub(crate) selection_geometry: Rc<Cell<Option<TerminalSelectionGeometry>>>,
     /// A worker copy request is tied to the tab and request ID that created it.
     pending_clipboard: Option<(usize, u64)>,
     next_selection_request: u64,
     pub focus_handle: FocusHandle,
     font_size_px: f32,
-    font_family: SharedString,
+    pub(crate) font_family: SharedString,
     /// Native IME composition, kept separate from the terminal snapshot.
     marked_text: String,
     /// Focus subscriptions need a Window, so install them on the first render.
@@ -1147,7 +1143,7 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn active_tab(&self) -> Option<&TerminalTab> {
+    pub(crate) fn active_tab(&self) -> Option<&TerminalTab> {
         self.tabs.get(self.active_tab)
     }
 
@@ -1162,7 +1158,7 @@ impl TerminalView {
         tab.input.refresh(Instant::now())
     }
 
-    fn close_history(&mut self) {
+    pub(crate) fn close_history(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.input.close();
         }
@@ -1917,119 +1913,6 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Build the detached floating history list in the main view's top layer.
-    /// It is positioned from the cursor only; there is deliberately no bottom
-    /// flip or bottom-boundary clamp.
-    pub(super) fn history_dropdown_layer(
-        &mut self,
-        content_left: f32,
-        content_top: f32,
-        content_width: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let (suggestions, selected, cursor) = {
-            let Some(tab) = self.active_tab() else {
-                return div().absolute().inset_0().into_any_element();
-            };
-            if !tab.input.is_open() {
-                return div().absolute().inset_0().into_any_element();
-            }
-            (
-                tab.input.suggestions.clone(),
-                tab.input.selected,
-                tab.snapshot.cursor,
-            )
-        };
-        let Some(geometry) = self.selection_geometry.get() else {
-            // The input anchor is populated by the first paint.  The existing
-            // snapshot refresh will render the list on the following frame.
-            return div().absolute().inset_0().into_any_element();
-        };
-        if suggestions.is_empty() {
-            return div().absolute().inset_0().into_any_element();
-        }
-
-        // Canvas bounds are window-local, while the main view's top layer uses
-        // content-local coordinates (excluding the window shadow margins).
-        let cursor_x = f32::from(geometry.bounds.origin.x)
-            + geometry.cell_width * f32::from(cursor.col)
-            - content_left;
-        // Keep this as the top of the cursor row.  The below-placement adds
-        // one line height below; using the row bottom here as well would move
-        // the dropdown down by an extra terminal line.
-        let cursor_y = f32::from(geometry.bounds.origin.y)
-            + geometry.line_height * f32::from(cursor.row)
-            - content_top;
-
-        let longest = suggestions
-            .iter()
-            .map(|suggestion| suggestion.command.chars().count())
-            .max()
-            .unwrap_or(1);
-        let available_width = (content_width - 16.0).max(1.0);
-        let width = (longest as f32 * geometry.cell_width + 88.0)
-            .max(220.0)
-            .min(available_width);
-        let height = select_menu_height_at_scale(suggestions.len(), window.scale_factor());
-        let left = cursor_x.clamp(4.0_f32, (content_width - width - 4.0).max(4.0_f32));
-        // This is a detached floating layer: always place it below the cursor
-        // and do not inspect the window or terminal panel bottom edge.
-        let top = cursor_y + geometry.line_height + 4.0 - TERMINAL_HISTORY_DROPDOWN_LIFT;
-
-        let ui = UiTheme::get(cx).ui;
-        let rows: Vec<gpui::AnyElement> = suggestions
-            .iter()
-            .enumerate()
-            .map(|(index, suggestion)| {
-                let command = suggestion.command.clone();
-                let uses = suggestion.uses;
-                select_option(
-                    ("terminal-history-option", index),
-                    cx,
-                    index == selected,
-                )
-                .child(select_value(command.clone()).text_ellipsis())
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(to_hsla(ui.muted))
-                        .text_size(ui_text_size(11.0))
-                        .child(format!("×{uses}")),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.insert_history_command(command.clone(), window, cx);
-                }))
-                .into_any_element()
-            })
-            .collect();
-        let menu = positioned_select_menu(
-            "terminal-history-dropdown",
-            cx,
-            left,
-            top,
-            width,
-            height,
-        )
-        .child(div().children(rows));
-
-        div()
-            .id("terminal-history-backdrop")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    this.close_history();
-                    cx.notify();
-                }),
-            )
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(menu)
-            .into_any_element()
-    }
-
     fn move_history_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
@@ -2044,7 +1927,7 @@ impl TerminalView {
     /// Insert a history row into the shell's current input.  Backspacing the
     /// shadowed line replaces the partially typed prefix; no Enter byte is
     /// added, so selection can never execute the command by itself.
-    fn insert_history_command(
+    pub(crate) fn insert_history_command(
         &mut self,
         command: String,
         window: &mut Window,
