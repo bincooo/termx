@@ -98,7 +98,9 @@
       "split": "拆分"
     },
     "tab": {
-      "close": "关闭面板标签"
+      "close": "关闭面板标签",
+      "scroll_left": "向左滚动标签页",
+      "scroll_right": "向右滚动标签页"
     }
   },
   "menu_bar": {
@@ -151,6 +153,8 @@
       "shell_sessions": "Shell 会话"
     },
     "empty": "无终端",
+    "empty_title": "暂无打开的终端",
+    "empty_hint": "从“会话”菜单新建终端，或在 Explorer 中打开连接。",
     "location": {
       "local": "本地",
       "network": "网络",

@@ -59,6 +59,7 @@ icon_assets!(
     (ChevronDown, "chevron-down"),
     (ChevronUp, "chevron-up"),
     (ChevronRight, "chevron-right"),
+    (ChevronLeft, "chevron-left"),
     (StepperUp, "stepper-up"),
     (StepperDown, "stepper-down"),
     (ArrowUp, "arrow-up"),

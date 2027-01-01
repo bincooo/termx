@@ -16,7 +16,8 @@ use gpui::{
     Keystroke,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
     Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, SharedString,
-    StatefulInteractiveElement, Styled, UTF16Selection, Window, canvas, div, fill, px,
+    StatefulInteractiveElement, Styled, UTF16Selection, Window, canvas, div, fill,
+    prelude::FluentBuilder, px,
 };
 use crate::actions::{
     TERMINAL_KEY_CONTEXT, TERMINAL_WITH_SELECTION_KEY_CONTEXT, TerminalClearScrollback,
@@ -2272,6 +2273,9 @@ impl Render for TerminalView {
                 .as_ref()
                 .map_or(ui.ink, |data| data.0.default_fg),
         );
+        // With no open tabs the tab strip and toolbar rows are hidden and
+        // the panel shows the empty-state hint instead.
+        let has_tabs = active_data.is_some();
 
         // The tab strip and toolbar are chrome for the active terminal panel,
         // not part of the terminal grid. Each tab owns its session and snapshot.
@@ -2735,6 +2739,8 @@ impl Render for TerminalView {
             grid = grid.child(terminal_area);
             grid.into_any_element()
         } else {
+            // Empty state: centered icon badge, title and a short hint on
+            // how to get a terminal back, instead of a blank panel.
             div()
                 .id("terminal-empty")
                 .flex_1()
@@ -2742,6 +2748,43 @@ impl Render for TerminalView {
                 .min_h_0()
                 .w_full()
                 .bg(background)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .px(px(24.0))
+                .child(
+                    div()
+                        .w(px(56.0))
+                        .h(px(56.0))
+                        .mb(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(to_hsla(ui.line_soft))
+                        .bg(to_hsla(ui.panel_2))
+                        .child(tinted_icon(
+                            IconName::Terminal,
+                            26.0,
+                            to_hsla(ui.faint),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(ui_text_size(13.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(to_hsla(ui.ink))
+                        .child(i18n("terminal.empty_title").to_owned()),
+                )
+                .child(
+                    div()
+                        .max_w(px(420.0))
+                        .text_size(ui_text_size(12.0))
+                        .text_color(to_hsla(ui.muted))
+                        .child(i18n("terminal.empty_hint").to_owned()),
+                )
                 .into_any_element()
         };
 
@@ -2782,8 +2825,8 @@ impl Render for TerminalView {
                 cx.notify();
             }))
             .child(scroll_drag_listener)
-            .child(tab_strip)
-            .child(self.toolbar.clone())
+            .when(has_tabs, |el| el.child(tab_strip))
+            .when(has_tabs, |el| el.child(self.toolbar.clone()))
             .child(body)
     }
 }

@@ -98,7 +98,9 @@
       "split": "Split"
     },
     "tab": {
-      "close": "Close panel tab"
+      "close": "Close panel tab",
+      "scroll_left": "Scroll tabs left",
+      "scroll_right": "Scroll tabs right"
     }
   },
   "menu_bar": {
@@ -151,6 +153,8 @@
       "shell_sessions": "Shell sessions"
     },
     "empty": "No terminal",
+    "empty_title": "No open terminals",
+    "empty_hint": "Create a new terminal from the Session menu, or open a connection in Explorer.",
     "location": {
       "local": "Local",
       "network": "Network",
