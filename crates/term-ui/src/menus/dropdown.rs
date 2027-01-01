@@ -17,7 +17,8 @@ use gpui::{
 };
 
 use super::{
-    MENU_ROW_HEIGHT, MENU_SEPARATOR_HEIGHT, MenuItem, floating_menu_shadows, menu_panel,
+    MENU_PANEL_BORDER, MENU_PANEL_PADDING, MENU_ROW_HEIGHT, MENU_SEPARATOR_HEIGHT, MenuItem,
+    floating_menu_shadows, menu_panel,
     menu_scroll_content, menu_separator,
 };
 
@@ -257,7 +258,9 @@ where
             let sub_entries = MenuEntries {
                 rows: sub.rows,
                 id_prefix: "top-submenu-item",
-                start_y: sub.top,
+                // `sub.top` is the panel's outer edge; rows sit inside its frame
+                // and padding, exactly as the main panel's rows do.
+                start_y: sub.top + MENU_PANEL_PADDING + MENU_PANEL_BORDER,
                 hovered,
                 open_submenu,
                 hover_bg,

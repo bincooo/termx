@@ -47,6 +47,22 @@
       "previous_window": "上一个窗口",
       "rename_window": "重命名窗口...",
       "window_item": "窗口 {index}"
+    },
+    "session_option": {
+      "new_session": "新建会话...",
+      "duplicate_session": "复制会话",
+      "disconnect_session": "断开会话",
+      "reconnect_session": "重新连接会话",
+      "open_recent": "最近打开",
+      "save_session_as": "另存会话为...",
+      "save_selection_as": "另存选中内容为...",
+      "proxy": "代理...",
+      "log": "日志",
+      "preferences": "偏好设置",
+      "close_view": "关闭视图",
+      "close_all_views": "关闭所有视图",
+      "exit": "退出",
+      "clear_recent_list": "清空最近列表"
     }
   },
   "status": {

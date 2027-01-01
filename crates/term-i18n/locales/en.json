@@ -47,6 +47,22 @@
       "previous_window": "Previous Window",
       "rename_window": "Rename Window...",
       "window_item": "Window {index}"
+    },
+    "session_option": {
+      "new_session": "New Session...",
+      "duplicate_session": "Duplicate Session",
+      "disconnect_session": "Disconnect Session",
+      "reconnect_session": "Reconnect Session",
+      "open_recent": "Open Recent",
+      "save_session_as": "Save Session As...",
+      "save_selection_as": "Save Selection As...",
+      "proxy": "Proxy...",
+      "log": "Log",
+      "preferences": "Preferences",
+      "close_view": "Close View",
+      "close_all_views": "Close All Views",
+      "exit": "Exit",
+      "clear_recent_list": "Clear recent list"
     }
   },
   "status": {

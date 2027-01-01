@@ -147,6 +147,7 @@ impl Store {
     // Compatibility names for callers that use config/layout terminology.
     pub const CONFIG_FILE: &'static str = "setting.json";
     pub const LAYOUT_FILE: &'static str = "workspace.json";
+    pub const RECENT_FILE: &'static str = "recent.json";
 
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -305,6 +306,20 @@ impl Store {
 
     pub fn save_layout(&self, layout: &LayoutState) -> io::Result<()> {
         self.save_workspace(layout)
+    }
+
+    pub fn recent_path(&self) -> PathBuf {
+        self.root.join(Self::RECENT_FILE)
+    }
+
+    /// Load the recently opened sessions from `recent.json`.
+    pub fn load_recent(&self) -> io::Result<crate::recent::RecentSessions> {
+        read_json_or_default(&self.recent_path())
+    }
+
+    /// Save the recently opened sessions to `recent.json`.
+    pub fn save_recent(&self, recent: &crate::recent::RecentSessions) -> io::Result<()> {
+        write_json_atomic(&self.recent_path(), recent)
     }
 }
 

@@ -36,7 +36,7 @@ use crate::actions::{
 use crate::shell::{
     dialog::{AboutView, with_about_options},
     drag_handle::{DragHandleKind, DragHandleView, HandleEvent, HandleResize},
-    menu_v::{ABOUT_CODE, MenuBarEvent, MenuBarView},
+    menu_v::{ABOUT_CODE, CLEAR_RECENT_CODE, MenuBarEvent, MenuBarView},
     panel_v::{PanelEvent, PanelRef, PanelView},
     status_v::{StatusBarEvent, StatusBarView},
     terminal_v::TerminalView,
@@ -244,6 +244,15 @@ impl MainView {
         let footer_panel_secondary =
             cx.new(move |_| PanelView::new_split(PaneZone::Footer, footer_height));
         let terminal_session = terminal_v::local_session(theme.terminal.clone());
+        // Opening a session records it in Open Recent; the menu shows the
+        // stored list from the first frame on.
+        let recent_sessions = persistence.as_ref().map_or_else(Vec::new, |store| {
+            record_recent_session(store, terminal_session.profile())
+        });
+        menu_bar.update(cx, |view, view_cx| {
+            view.set_recent(recent_sessions);
+            view_cx.notify();
+        });
         let terminal_scheme = theme.terminal.clone();
         let terminal_font_size = layout.font_size_px;
         let terminal = cx.new(move |cx| {
@@ -406,7 +415,22 @@ impl MainView {
     pub fn open_menu_item(&mut self, code: usize, cx: &mut Context<Self>) {
         if code == ABOUT_CODE {
             self.open_about_window(cx);
+        } else if code == CLEAR_RECENT_CODE {
+            self.clear_recent_sessions(cx);
         }
+    }
+
+    /// Empty the Open Recent list in the store and in the menu.
+    fn clear_recent_sessions(&mut self, cx: &mut Context<Self>) {
+        if let Some(store) = &self.persistence {
+            if let Err(error) = store.save_recent(&term_persist::RecentSessions::default()) {
+                log::warn!("Could not persist recent sessions: {error}");
+            }
+        }
+        self.menu_bar.update(cx, |view, view_cx| {
+            view.set_recent(Vec::new());
+            view_cx.notify();
+        });
     }
 
     /// Keep at most one panel settings menu open. `except` is the panel that
@@ -1130,4 +1154,36 @@ impl Render for MainView {
             })
             .into_any_element()
     }
+}
+
+/// Stable key for a transport, as stored in `recent.json`.
+fn transport_key(kind: &term_terminal::TransportKind) -> &'static str {
+    match kind {
+        term_terminal::TransportKind::Tty => "local",
+        term_terminal::TransportKind::Ssh => "ssh",
+        term_terminal::TransportKind::Tcp => "tcp",
+        term_terminal::TransportKind::Serial => "serial",
+        term_terminal::TransportKind::Telnet => "telnet",
+    }
+}
+
+/// Record an opened session in the stored recent list and return the updated
+/// entries, newest first. Storage failures are logged and never block startup.
+fn record_recent_session(
+    store: &term_persist::Store,
+    profile: &term_terminal::ConnectionProfile,
+) -> Vec<term_persist::RecentSession> {
+    let mut recent = store.load_recent().unwrap_or_else(|error| {
+        log::warn!("Could not read recent sessions: {error}");
+        term_persist::RecentSessions::default()
+    });
+    recent.record(term_persist::RecentSession {
+        id: profile.id.clone(),
+        name: profile.name.clone(),
+        transport: transport_key(&profile.transport).to_owned(),
+    });
+    if let Err(error) = store.save_recent(&recent) {
+        log::warn!("Could not persist recent sessions: {error}");
+    }
+    recent.items
 }
