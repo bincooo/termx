@@ -1,9 +1,9 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Bounds, Context, EventEmitter, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled, Window,
-    canvas, div, prelude::FluentBuilder, px,
+    AnyElement, App, Bounds, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use term_i18n::i18n;
 use term_theme::ThemeMode;
@@ -11,17 +11,37 @@ use term_ui::menus::{
     MENU_PANEL_BORDER, MENU_PANEL_PADDING, MenuClickHandler, MenuDropdown, MenuHoverHandler,
     MenuItem, MenuRowData, menu_panel_height_at_scale,
 };
+use term_ui::navigation::{tab_bar, tab_close_button, tab_item, tab_title};
 use term_ui::primitives::{IconName, tinted_icon};
 use term_ui::theme::to_hsla;
+use term_ui::typography::ui_text_size;
 
+use super::panel::explorer_v::ExplorerView;
+use super::panel::filer_v::FilerView;
 use super::workspace::PaneZone;
 
 /// Identifies one rendered panel instance within a zone. Index zero is the
-/// original panel; index one is the empty panel created by `Split`.
+/// original panel; index one is the secondary panel created by `Split`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PanelRef {
     pub zone: PaneZone,
     pub index: usize,
+}
+
+/// Application views that can be opened as tabs inside a layout panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelTab {
+    Explorer,
+    Files,
+}
+
+impl PanelTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Explorer => "panel.settings.explorer",
+            Self::Files => "panel.settings.files",
+        }
+    }
 }
 
 /// Events emitted by a panel to its parent.
@@ -30,6 +50,7 @@ pub enum PanelEvent {
     Close(PanelRef),
     SettingsOpened(PanelRef),
     Split(PanelRef),
+    TabSelected(PanelRef, PanelTab),
 }
 
 impl EventEmitter<PanelEvent> for PanelView {}
@@ -44,6 +65,12 @@ pub struct PanelView {
     settings_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     hovered_settings_row: Option<usize>,
     settings_anim_seq: u64,
+    /// Shared application views available to this panel. `tabs` determines
+    /// which of them are open here and which one is currently rendered.
+    explorer: Option<Entity<ExplorerView>>,
+    filer: Option<Entity<FilerView>>,
+    tabs: Vec<PanelTab>,
+    active_tab: Option<PanelTab>,
 }
 
 fn close_settings(host: &gpui::WeakEntity<PanelView>, app: &mut App) {
@@ -71,6 +98,10 @@ impl PanelView {
             settings_bounds: Rc::new(Cell::new(None)),
             hovered_settings_row: None,
             settings_anim_seq: 0,
+            explorer: None,
+            filer: None,
+            tabs: Vec::new(),
+            active_tab: None,
         }
     }
 
@@ -81,7 +112,66 @@ impl PanelView {
         panel
     }
 
-    fn panel_ref(&self) -> PanelRef {
+    /// Attach the shared application views available to this panel. Opening a
+    /// tab is a separate operation so a panel can keep several tabs open.
+    pub(super) fn set_content(
+        &mut self,
+        explorer: Entity<ExplorerView>,
+        filer: Entity<FilerView>,
+    ) {
+        self.explorer = Some(explorer);
+        self.filer = Some(filer);
+    }
+
+    /// Set the initial tabs without emitting a parent event. The first tab is
+    /// active; subsequent tabs can be added through the settings menu.
+    pub(super) fn set_initial_tabs(&mut self, tabs: Vec<PanelTab>) {
+        self.tabs = tabs;
+        self.active_tab = self.tabs.first().copied();
+    }
+
+    /// The shared file browser remains available to the parent even when the
+    /// Files tab is closed or another tab is active.
+    pub(super) fn filer(&self) -> Option<Entity<FilerView>> {
+        self.filer.clone()
+    }
+
+    fn tab_available(&self, tab: PanelTab) -> bool {
+        match tab {
+            PanelTab::Explorer => self.explorer.is_some(),
+            PanelTab::Files => self.filer.is_some(),
+        }
+    }
+
+    /// Open or activate a tab in this panel. The parent uses the emitted event
+    /// to enforce the one-open-instance-per-tab-type rule across panels.
+    pub(super) fn select_tab(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
+        if !self.tab_available(tab) {
+            return;
+        }
+        if !self.tabs.contains(&tab) {
+            self.tabs.push(tab);
+        }
+        self.active_tab = Some(tab);
+        cx.emit(PanelEvent::TabSelected(self.panel_ref(), tab));
+        cx.notify();
+    }
+
+    /// Close a tab without destroying its shared view, so it can be reopened
+    /// later with its existing state intact.
+    pub(super) fn close_tab(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
+        let old_len = self.tabs.len();
+        let was_active = self.active_tab == Some(tab);
+        self.tabs.retain(|open| *open != tab);
+        if was_active {
+            self.active_tab = self.tabs.last().copied();
+        }
+        if old_len != self.tabs.len() || was_active {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn panel_ref(&self) -> PanelRef {
         PanelRef {
             zone: self.zone,
             index: self.index,
@@ -151,26 +241,48 @@ impl PanelView {
                 )
             };
 
-        // Only Split and its separator are populated for now. The multi-select
-        // rows shown in the reference are intentionally left for a later change.
-        let label = i18n("panel.settings.split").to_owned();
-        let rows: Vec<Option<MenuRowData<usize, ()>>> = vec![
-            Some(MenuRowData {
+        let make_row = |
+            action: usize,
+            label: String,
+            icon: Option<IconName>,
+            checked: bool,
+        | -> MenuRowData<usize, ()> {
+            MenuRowData {
                 item: MenuItem {
-                    action: 0,
+                    action,
                     label: label.clone(),
-                    icon: Some(IconName::SplitRow),
+                    icon,
                     shortcut: "",
-                    checked: false,
+                    checked,
                     disabled: false,
                     submenu: None,
                 },
                 label: label.into(),
                 raw: false,
-            }),
+            }
+        };
+        let rows: Vec<Option<MenuRowData<usize, ()>>> = vec![
+            Some(make_row(
+                0,
+                i18n("panel.settings.split").to_owned(),
+                Some(IconName::SplitRow),
+                false,
+            )),
             None,
+            Some(make_row(
+                1,
+                i18n(PanelTab::Explorer.label()).to_owned(),
+                None,
+                self.tabs.contains(&PanelTab::Explorer),
+            )),
+            Some(make_row(
+                2,
+                i18n(PanelTab::Files.label()).to_owned(),
+                None,
+                self.tabs.contains(&PanelTab::Files),
+            )),
         ];
-        let height = menu_panel_height_at_scale(1, 1, window.scale_factor())
+        let height = menu_panel_height_at_scale(3, 1, window.scale_factor())
             .min((win_h - 8.0).max(80.0));
         let top = (button_y + button_height + 4.0)
             .clamp(4.0, (win_h - height - 4.0).max(4.0));
@@ -214,8 +326,11 @@ impl PanelView {
                 let _ = host.update(app, |this, cx| {
                     this.settings_menu_open = false;
                     this.hovered_settings_row = None;
-                    if code == 0 {
-                        cx.emit(PanelEvent::Split(panel_ref));
+                    match code {
+                        0 => cx.emit(PanelEvent::Split(panel_ref)),
+                        1 => this.select_tab(PanelTab::Explorer, cx),
+                        2 => this.select_tab(PanelTab::Files, cx),
+                        _ => {}
                     }
                     cx.notify();
                 });
@@ -270,6 +385,94 @@ impl Render for PanelView {
         let panel_ref = self.panel_ref();
         let size = self.size;
         let split_pane = self.split_pane;
+        let explorer = self.explorer.clone();
+        let filer = self.filer.clone();
+        let tabs = self.tabs.clone();
+        let active_tab = self.active_tab;
+        let tab_prefix = match zone {
+            PaneZone::Left => "left-panel",
+            PaneZone::Right => "right-panel",
+            PaneZone::Footer => "footer-panel",
+        };
+        let tab_items: Vec<gpui::AnyElement> = tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                let tab = *tab;
+                let selected = active_tab == Some(tab);
+                let tab_id = SharedString::from(format!("{tab_prefix}-tab-{index}"));
+                let close_id = SharedString::from(format!("{tab_prefix}-tab-close-{index}"));
+                tab_item(
+                    tab_id,
+                    selected,
+                    to_hsla(ui.session_tab_active_bg),
+                    to_hsla(ui.tab_bar_bg),
+                )
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .px(px(7.0))
+                .gap(px(5.0))
+                .border_r_1()
+                .border_color(to_hsla(ui.line))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.select_tab(tab, cx);
+                }))
+                .child(
+                    tab_title(
+                        i18n(tab.label()).to_owned(),
+                        selected,
+                        to_hsla(ui.ink),
+                        to_hsla(ui.session_tab_ink),
+                        ui_text_size(11.0),
+                    )
+                    .flex_1()
+                    .min_w_0(),
+                )
+                .child(
+                    tab_close_button(
+                        close_id,
+                        i18n("panel.tab.close").to_owned(),
+                        cx,
+                        18.0,
+                        12.5,
+                    )
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(tab, cx);
+                    })),
+                )
+                .into_any_element()
+            })
+            .collect();
+        let tab_strip: gpui::AnyElement = if tabs.is_empty() {
+            div().into_any_element()
+        } else {
+            tab_bar(
+                SharedString::from(format!("{tab_prefix}-tabs")),
+                header_height,
+                to_hsla(ui.tab_bar_bg),
+                Some(to_hsla(ui.line)),
+            )
+            .children(tab_items)
+            .into_any_element()
+        };
+        let active_explorer = if active_tab == Some(PanelTab::Explorer) {
+            explorer
+        } else {
+            None
+        };
+        let active_filer = if active_tab == Some(PanelTab::Files) {
+            filer
+        } else {
+            None
+        };
         let host = cx.weak_entity();
         let settings_host = cx.weak_entity();
         let settings_probe = self.settings_bounds.clone();
@@ -317,8 +520,7 @@ impl Render for PanelView {
             .bg(to_hsla(header_bg))
             .border_b_1()
             .border_color(to_hsla(ui.line))
-            // Left side intentionally empty: reserved for future tab expansion.
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0().child(tab_strip))
             .child(
                 div()
                     .id(settings_id)
@@ -392,7 +594,15 @@ impl Render for PanelView {
             .relative()
             .bg(to_hsla(ui.panel))
             .child(header)
-            .child(div().flex_1().w_full().overflow_hidden())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .when_some(active_explorer, |el, explorer| el.child(explorer))
+                    .when_some(active_filer, |el, filer| el.child(filer)),
+            )
             .when(split_pane, |el| {
                 el.w_full().h_full()
             })

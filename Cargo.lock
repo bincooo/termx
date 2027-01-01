@@ -5139,6 +5139,8 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "term-explorer",
+ "term-filer",
  "term-i18n",
  "term-log",
  "term-persist",
@@ -5148,6 +5150,25 @@ dependencies = [
  "url",
  "windows-sys 0.61.2",
  "x11rb",
+]
+
+[[package]]
+name = "term-explorer"
+version = "0.0.1"
+dependencies = [
+ "log",
+ "serde_json",
+ "term-persist",
+ "term-terminal",
+]
+
+[[package]]
+name = "term-filer"
+version = "0.0.1"
+dependencies = [
+ "async-channel",
+ "chrono",
+ "term-terminal",
 ]
 
 [[package]]

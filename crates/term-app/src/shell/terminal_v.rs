@@ -1143,8 +1143,69 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Open a saved connection as a new tab and make it active.
+    ///
+    /// Connection failures are reported by the session worker in the terminal
+    /// snapshot. A preview fallback is used only when the worker itself could
+    /// not be started, matching the default local-session behavior.
+    pub fn open_profile(
+        &mut self,
+        profile: ConnectionProfile,
+        scheme: TerminalScheme,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let size = TerminalGridSize::default();
+        let session = match TerminalSession::connect(
+            profile.clone(),
+            size,
+            scheme.clone(),
+            10_000,
+        ) {
+            Ok(session) => Some(session),
+            Err(connect_error) => {
+                log::warn!("Could not initialize terminal worker: {connect_error}");
+                match TerminalSession::preview(profile, size, scheme, 10_000) {
+                    Ok(session) => Some(session),
+                    Err(preview_error) => {
+                        log::warn!("Could not initialize terminal preview: {preview_error}");
+                        None
+                    }
+                }
+            }
+        };
+        let Some(session) = session else {
+            return false;
+        };
+
+        let id = self
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let tab = TerminalTab::new(id, session);
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.tab_scroll.scroll_to_item(self.active_tab);
+        self.close_history();
+        self.marked_text.clear();
+        self.clear_selection();
+        self.mouse_report_button = None;
+        self.selection_geometry.set(None);
+        self.terminal_scroll.reset();
+        cx.notify();
+        true
+    }
+
     pub(crate) fn active_tab(&self) -> Option<&TerminalTab> {
         self.tabs.get(self.active_tab)
+    }
+
+    /// Connection metadata for the visible tab, used by companion panels such
+    /// as the local/SFTP file browser.
+    pub(crate) fn active_profile(&self) -> Option<&ConnectionProfile> {
+        self.active_tab().map(|tab| &tab.profile)
     }
 
     fn active_input(&self) -> Option<&TerminalInputState> {

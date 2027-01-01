@@ -8,6 +8,7 @@ mod drag_handle;
 pub mod dialog;
 pub mod menu_v;
 pub mod opacity;
+pub mod panel;
 pub mod panel_v;
 pub mod status_v;
 pub mod terminal_popup_v;
@@ -37,7 +38,9 @@ use crate::shell::{
     dialog::{AboutView, with_about_options},
     drag_handle::{DragHandleKind, DragHandleView, HandleEvent, HandleResize},
     menu_v::{ABOUT_CODE, CLEAR_RECENT_CODE, MenuBarEvent, MenuBarView},
-    panel_v::{PanelEvent, PanelRef, PanelView},
+    panel::explorer_v::{ExplorerEvent, ExplorerView},
+    panel::filer_v::FilerView,
+    panel_v::{PanelEvent, PanelRef, PanelTab, PanelView},
     status_v::{StatusBarEvent, StatusBarView},
     terminal_v::TerminalView,
     title_v::{TitleBarEvent, TitleBarView},
@@ -234,6 +237,9 @@ impl MainView {
         let left_width = layout.left_width;
         let right_width = layout.right_width;
         let footer_height = layout.footer_height;
+        let explorer = cx.new(|cx| ExplorerView::with_store(persistence.clone(), cx));
+        let explorer_events = explorer.clone();
+        let filer = cx.new(|cx| FilerView::new(cx));
         let left_panel = cx.new(move |_| PanelView::new(PaneZone::Left, left_width));
         let right_panel = cx.new(move |_| PanelView::new(PaneZone::Right, right_width));
         let footer_panel = cx.new(move |_| PanelView::new(PaneZone::Footer, footer_height));
@@ -243,6 +249,28 @@ impl MainView {
             cx.new(move |_| PanelView::new_split(PaneZone::Right, right_width));
         let footer_panel_secondary =
             cx.new(move |_| PanelView::new_split(PaneZone::Footer, footer_height));
+
+        // Every layout panel can open either shared view. The initial tabs
+        // preserve the original left Explorer / right Files arrangement;
+        // additional tabs are opened from each panel's Settings menu.
+        for panel in [
+            &left_panel,
+            &right_panel,
+            &footer_panel,
+            &left_panel_secondary,
+            &right_panel_secondary,
+            &footer_panel_secondary,
+        ] {
+            panel.update(cx, |panel, _| {
+                panel.set_content(explorer.clone(), filer.clone());
+            });
+        }
+        left_panel.update(cx, |panel, _| {
+            panel.set_initial_tabs(vec![PanelTab::Explorer]);
+        });
+        right_panel.update(cx, |panel, _| {
+            panel.set_initial_tabs(vec![PanelTab::Files]);
+        });
         let terminal_session = terminal_v::local_session(theme.terminal.clone());
         // Opening a session records it in Open Recent; the menu shows the
         // stored list from the first frame on.
@@ -322,8 +350,8 @@ impl MainView {
                             this.layout.set_panel_visible(reference.zone, false);
                             this.layout.set_panel_split(reference.zone, false);
                         } else {
-                            // Closing the empty pane simply restores the original
-                            // single-panel layout.
+                            // Closing the secondary pane simply restores the
+                            // original single-panel layout.
                             this.layout.set_panel_split(reference.zone, false);
                         }
                         this.persist_workspace();
@@ -344,10 +372,23 @@ impl MainView {
                             cx.notify();
                         }
                     }
+                    PanelEvent::TabSelected(reference, tab) => {
+                        this.close_tab_elsewhere(reference, tab, cx);
+                        cx.notify();
+                    }
                 }
             })
             .detach();
         }
+
+        cx.subscribe(&explorer_events, |this, _emitter, event, cx| {
+            let profile = match event {
+                ExplorerEvent::ConnectionAdded(profile)
+                | ExplorerEvent::OpenConnection(profile) => profile,
+            };
+            this.open_connection(profile.clone(), cx);
+        })
+        .detach();
 
         cx.subscribe(&status, |this, _emitter, event, cx| {
             match *event {
@@ -420,6 +461,34 @@ impl MainView {
         }
     }
 
+    /// Open a profile from the shell explorer as a new terminal tab.
+    fn open_connection(
+        &mut self,
+        profile: term_terminal::ConnectionProfile,
+        cx: &mut Context<Self>,
+    ) {
+        let scheme = self.theme.terminal.clone();
+        let opened = self.terminal.update(cx, |terminal, terminal_cx| {
+            terminal.open_profile(profile.clone(), scheme, terminal_cx)
+        });
+        if !opened {
+            self.status_message = i18n("explorer.error.session").to_owned();
+            cx.notify();
+            return;
+        }
+
+        // Opening from the explorer follows the same recent-session path as
+        // the startup local session, so the menu stays in sync with the store.
+        if let Some(store) = self.persistence.clone() {
+            let recent = record_recent_session(&store, &profile);
+            self.menu_bar.update(cx, |view, view_cx| {
+                view.set_recent(recent);
+                view_cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     /// Empty the Open Recent list in the store and in the menu.
     fn clear_recent_sessions(&mut self, cx: &mut Context<Self>) {
         if let Some(store) = &self.persistence {
@@ -433,10 +502,9 @@ impl MainView {
         });
     }
 
-    /// Keep at most one panel settings menu open. `except` is the panel that
-    /// just requested its menu; `None` closes all of them.
-    fn close_panel_settings(&mut self, except: Option<PanelRef>, cx: &mut Context<Self>) {
-        let panels = [
+    /// All panel instances in a stable order, including split panes.
+    fn panel_list(&self) -> [(PanelRef, &Entity<PanelView>); 6] {
+        [
             (
                 PanelRef {
                     zone: PaneZone::Left,
@@ -479,13 +547,38 @@ impl MainView {
                 },
                 &self.footer_panel_secondary,
             ),
-        ];
+        ]
+    }
+
+    /// Keep at most one panel settings menu open. `except` is the panel that
+    /// just requested its menu; `None` closes all of them.
+    fn close_panel_settings(&mut self, except: Option<PanelRef>, cx: &mut Context<Self>) {
+        let panels = self.panel_list();
         for (reference, panel) in panels {
             if except == Some(reference) {
                 continue;
             }
             panel.update(cx, |view, view_cx| {
                 view.close_settings_menu(view_cx);
+            });
+        }
+    }
+
+    /// Enforce one open instance of each panel tab type across all zones.
+    /// Closing a tab here is local only; it does not emit another selection
+    /// event, so moving a tab cannot recurse through the parent subscription.
+    fn close_tab_elsewhere(
+        &mut self,
+        except: PanelRef,
+        tab: PanelTab,
+        cx: &mut Context<Self>,
+    ) {
+        for (reference, panel) in self.panel_list() {
+            if reference == except {
+                continue;
+            }
+            panel.update(cx, |view, view_cx| {
+                view.close_tab(tab, view_cx);
             });
         }
     }
@@ -666,6 +759,21 @@ impl MainView {
         let max_primary = (available - min_pane).max(min_pane);
         let primary = (relative - m.splitter_hairline * 0.5).clamp(min_pane, max_primary);
         self.layout.set_split_ratio(zone, primary / available);
+    }
+
+    /// Keep the file browser attached to the active terminal tab. The filer
+    /// ignores an unchanged profile, so this is safe to call during render.
+    fn sync_filer(&self, cx: &mut Context<Self>) {
+        let profile = self.terminal.read(cx).active_profile().cloned();
+        let Some(profile) = profile else {
+            return;
+        };
+        let filer = self.right_panel.read(cx).filer();
+        if let Some(filer) = filer {
+            filer.update(cx, |view, view_cx| {
+                view.set_profile(&profile, view_cx);
+            });
+        }
     }
 
     /// Keep child props aligned with the parent's layout state. Child views
@@ -849,6 +957,7 @@ impl Render for MainView {
             view.history_dropdown_layer(left, top, win_w, win_h, window, view_cx)
         });
 
+        self.sync_filer(cx);
         self.sync_child_props(cx, win_w);
 
         // Panel settings use the same top-layer approach as the main menu so
@@ -962,9 +1071,9 @@ impl Render for MainView {
             // where there is no client title bar above it.
             .child(self.menu_bar.clone())
             .child(
-                // Four-zone body with empty shells: left panel | (center |
-                // right panel) over the footer strip. Panel contents were
-                // removed; only the frames and drag splitters remain.
+                // Four-zone body: left panel | (center | right panel) over
+                // the footer strip. The primary side panels host the shell
+                // explorer and local/SFTP file browser respectively.
                 div()
                     .flex_1()
                     .min_w_0()

@@ -1,0 +1,14 @@
+[package]
+name = "term-filer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-channel.workspace = true
+chrono.workspace = true
+term-terminal.workspace = true

@@ -12,6 +12,79 @@
       "version": "版本"
     }
   },
+  "explorer": {
+    "title": "Shell 连接",
+    "connections": "已保存连接",
+    "empty": "还没有保存的终端连接",
+    "add": "添加连接",
+    "cancel": "取消",
+    "delete": "删除连接",
+    "transport": {
+      "local": "本地 PTY",
+      "tcp": "原始 TCP",
+      "telnet": "Telnet"
+    },
+    "form": {
+      "title": "新建终端连接"
+    },
+    "field": {
+      "name": "连接名称",
+      "shell": "Shell 程序",
+      "cwd": "工作目录",
+      "host": "主机地址",
+      "port": "端口号",
+      "username": "用户名",
+      "device": "串口设备",
+      "baud_rate": "波特率",
+      "data_bits": "数据位",
+      "parity": "校验位",
+      "stop_bits": "停止位",
+      "flow_control": "流控制"
+    },
+    "placeholder": {
+      "name": "例如：生产服务器",
+      "shell": "例如：/bin/bash",
+      "cwd": "例如：/home/user",
+      "host": "例如：192.168.1.10",
+      "username": "可选用户名",
+      "device": "例如：/dev/ttyUSB0"
+    },
+    "error": {
+      "invalid_port": "请输入有效端口号",
+      "invalid_serial": "串口参数无效",
+      "invalid_shell": "请输入 Shell 程序路径",
+      "required_host": "请输入主机地址",
+      "required_device": "请输入串口设备",
+      "invalid_baud": "请输入有效波特率",
+      "session": "无法创建终端会话"
+    }
+  },
+  "filer": {
+    "title": "文件浏览器",
+    "path_placeholder": "输入本地路径或 SFTP 目录",
+    "unsupported": "当前连接不支持文件浏览",
+    "local": "本机文件",
+    "back": "返回上一目录",
+    "forward": "前进下一目录",
+    "up": "上级目录",
+    "home": "用户主目录",
+    "refresh": "刷新目录列表",
+    "items": "{count} 个条目",
+    "column": {
+      "name": "文件名称",
+      "modified": "修改时间",
+      "type": "条目类型",
+      "size": "文件大小",
+      "permissions": "访问权限"
+    },
+    "kind": {
+      "link": "符号链接",
+      "directory": "目录条目",
+      "file": "普通文件"
+    },
+    "empty": "此目录没有条目",
+    "loading": "正在读取目录…"
+  },
   "font": {
     "size_status": "终端字号 {size}px"
   },
@@ -20,7 +93,12 @@
   },
   "panel": {
     "settings": {
+      "explorer": "Explorer",
+      "files": "文件",
       "split": "拆分"
+    },
+    "tab": {
+      "close": "关闭面板标签"
     }
   },
   "menu_bar": {

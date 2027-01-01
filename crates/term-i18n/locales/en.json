@@ -12,6 +12,79 @@
       "version": "Version"
     }
   },
+  "explorer": {
+    "title": "Shell connections",
+    "connections": "Saved connections",
+    "empty": "No saved terminal connections",
+    "add": "Add connection",
+    "cancel": "Cancel",
+    "delete": "Delete connection",
+    "transport": {
+      "local": "Local PTY",
+      "tcp": "Raw TCP",
+      "telnet": "Telnet"
+    },
+    "form": {
+      "title": "New terminal connection"
+    },
+    "field": {
+      "name": "Connection name",
+      "shell": "Shell program",
+      "cwd": "Working directory",
+      "host": "Host",
+      "port": "Port",
+      "username": "Username",
+      "device": "Serial device",
+      "baud_rate": "Baud rate",
+      "data_bits": "Data bits",
+      "parity": "Parity",
+      "stop_bits": "Stop bits",
+      "flow_control": "Flow control"
+    },
+    "placeholder": {
+      "name": "e.g. Production server",
+      "shell": "e.g. /bin/bash",
+      "cwd": "e.g. /home/user",
+      "host": "e.g. 192.168.1.10",
+      "username": "Optional username",
+      "device": "e.g. /dev/ttyUSB0"
+    },
+    "error": {
+      "invalid_port": "Enter a valid port number",
+      "invalid_serial": "Invalid serial settings",
+      "invalid_shell": "Enter a shell program path",
+      "required_host": "Enter a host address",
+      "required_device": "Enter a serial device",
+      "invalid_baud": "Enter a valid baud rate",
+      "session": "Could not create a terminal session"
+    }
+  },
+  "filer": {
+    "title": "File browser",
+    "path_placeholder": "Local path or SFTP directory",
+    "unsupported": "File browsing is not available for this connection",
+    "local": "Local machine",
+    "back": "Back",
+    "forward": "Forward",
+    "up": "Parent directory",
+    "home": "Home directory",
+    "refresh": "Refresh directory",
+    "items": "{count} items",
+    "column": {
+      "name": "Name",
+      "modified": "Modified",
+      "type": "Type",
+      "size": "Size",
+      "permissions": "Permissions"
+    },
+    "kind": {
+      "link": "Symbolic link",
+      "directory": "Directory",
+      "file": "File"
+    },
+    "empty": "This directory is empty",
+    "loading": "Loading directory…"
+  },
   "font": {
     "size_status": "Terminal font size {size}px"
   },
@@ -20,7 +93,12 @@
   },
   "panel": {
     "settings": {
+      "explorer": "Explorer",
+      "files": "Files",
       "split": "Split"
+    },
+    "tab": {
+      "close": "Close panel tab"
     }
   },
   "menu_bar": {
