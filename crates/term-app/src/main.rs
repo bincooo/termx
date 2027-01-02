@@ -70,9 +70,11 @@ fn main() -> Result<()> {
         let _ = std::fs::rename(&legacy_dir, &config_dir);
     }
     term_log::install_panic_reporter(config_dir.clone());
+    term_log::install_logger(config_dir.clone());
     info!("Starting TermX v{}", env!("CARGO_PKG_VERSION"));
 
     let store = Store::new(config_dir);
+    term_app::shell::MainView::generate_builtin_terminal_themes();
     let (workspace, persistence) = match store.load_workspace() {
         Ok(workspace) => (workspace, Some(store)),
         Err(error) => {

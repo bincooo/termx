@@ -60,6 +60,14 @@ pub struct LayoutState {
     pub right_width: f32,
     pub footer_height: f32,
     pub font_size_px: f32,
+    /// Optional user terminal color scheme (`.itermcolors` file path);
+    /// `None` uses the built-in scheme for the active theme mode.
+    #[serde(default)]
+    pub terminal_scheme_path: Option<String>,
+    /// Whether bold cells render with a bold font weight. Bold never alters
+    /// the cell colour (see the terminal engine).
+    #[serde(default = "default_true")]
+    pub bold_text: bool,
     /// Main window size in logical pixels, also stored in `workspace.json`.
     #[serde(default = "default_window_width")]
     pub window_width: f32,
@@ -90,6 +98,8 @@ impl Default for LayoutState {
             right_width: m.right_panel_default_width,
             footer_height: m.footer_panel_default_height,
             font_size_px: m.terminal_font_size,
+            terminal_scheme_path: None,
+            bold_text: true,
             window_width: default_window_width(),
             window_height: default_window_height(),
         }

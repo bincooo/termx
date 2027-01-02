@@ -180,6 +180,16 @@ fn open_ssh(profile: &ConnectionProfile, size: TerminalGridSize) -> Result<Trans
     command.arg("-tt");
     command.arg("-o");
     command.arg(format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"));
+    // ssh forwards TERM to the server with the pty request, but not
+    // COLORTERM. Without it, remote programs (nvim, bat, ...) fall back to
+    // the 256-color palette while local ones render truecolor, so the same
+    // program shows different colors over SSH than in a local TTY. Ask ssh
+    // to send COLORTERM=truecolor; the server only accepts variables listed
+    // in its sshd_config AcceptEnv and silently ignores the rest.
+    command.arg("-o");
+    command.arg("SendEnv=COLORTERM");
+    command.arg("-o");
+    command.arg("SetEnv=COLORTERM=truecolor");
     command.arg("-p");
     command.arg(port.to_string());
     command.arg("--");

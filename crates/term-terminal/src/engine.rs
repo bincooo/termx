@@ -4,7 +4,7 @@
 //! bytes into [`TerminalEngine::feed`]; the GPUI view only reads immutable
 //! snapshots.  This keeps protocol handling out of the renderer.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{cell::Cell, collections::BTreeSet, sync::Arc};
 
 use alacritty_terminal::{
     Term,
@@ -651,14 +651,13 @@ impl TerminalEngine {
                         }
                     }
 
+                    // Bold affects glyph weight only (the renderer picks the
+                    // bold font from the span/cell flag); the colour is never
+                    // promoted to its bright variant. This matches the gpui
+                    // branch's colour resolution and keeps the same program
+                    // coloured identically over SSH and locally, even when a
+                    // remote shell prompt bolds its green.
                     let mut fg = resolve_color(cell.fg, &scheme, &palette);
-                    if cell.flags.contains(Flags::BOLD) {
-                        if let Color::Named(name) = cell.fg
-                            && (name as usize) < 8
-                        {
-                            fg = resolve_color(Color::Indexed((name as u8) + 8), &scheme, &palette);
-                        }
-                    }
                     let mut bg = (cell.bg != Color::Named(NamedColor::Background))
                         .then(|| resolve_color(cell.bg, &scheme, &palette));
                     if cell.flags.contains(Flags::INVERSE) {
@@ -667,6 +666,10 @@ impl TerminalEngine {
                             resolve_color(Color::Named(NamedColor::Background), &scheme, &palette)
                         });
                         bg = Some(old_fg);
+                    }
+                    if cell.flags.contains(Flags::DIM) {
+                        let under = bg.unwrap_or(scheme.background);
+                        fg = dim_color(fg, under);
                     }
                     let bold = cell.flags.contains(Flags::BOLD);
                     let width = if cell.flags.contains(Flags::WIDE_CHAR) {
@@ -770,6 +773,119 @@ fn resolve_color(color: Color, scheme: &TerminalScheme, palette: &[ColorRgba; 25
             }
         }
     }
+}
+
+/// Opacity applied to SGR 2 (faint) text before the legibility rescue.
+/// Ported from the gpui branch's `term-terminal/src/render/color.rs`
+/// (`DIM_OPACITY` / `dim_fg`), adapted from gpui `Hsla` to `ColorRgba`.
+const DIM_OPACITY: f32 = 0.66;
+/// WCAG AA text floor used to walk faint ink back toward its undimmed contrast.
+const TEXT_FLOOR: f32 = 4.5;
+
+fn pack_rgb(c: ColorRgba) -> u32 {
+    (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)
+}
+
+fn unpack_rgb(n: u32, a: u8) -> ColorRgba {
+    ColorRgba {
+        r: (n >> 16) as u8,
+        g: (n >> 8) as u8,
+        b: n as u8,
+        a,
+    }
+}
+
+fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let (ar, ag, ab) = (a >> 16 & 0xff, a >> 8 & 0xff, a & 0xff);
+    let (br, bgc, bb) = (b >> 16 & 0xff, b >> 8 & 0xff, b & 0xff);
+    let ch = |x: u32, y: u32| (x as f32 + (y as f32 - x as f32) * t).round() as u32;
+    (ch(ar, br) << 16) | (ch(ag, bgc) << 8) | ch(ab, bb)
+}
+
+fn relative_luminance(c: u32) -> f32 {
+    fn chan(v: u32) -> f32 {
+        let s = v as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * chan(c >> 16 & 0xff) + 0.7152 * chan(c >> 8 & 0xff) + 0.0722 * chan(c & 0xff)
+}
+
+fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let (l1, l2) = (relative_luminance(a), relative_luminance(b));
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn is_dark(bg: u32) -> bool {
+    relative_luminance(bg) < 0.5
+}
+
+fn bisect_contrast(from: u32, toward: u32, against: u32, target: f32) -> u32 {
+    const STEPS: u32 = 12;
+    let rising = contrast_ratio(toward, against) > contrast_ratio(from, against);
+    if rising && contrast_ratio(toward, against) <= target {
+        return toward;
+    }
+    if !rising && contrast_ratio(toward, against) >= target {
+        return toward;
+    }
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..STEPS {
+        let m = 0.5 * (lo + hi);
+        let reached = if rising {
+            contrast_ratio(mix_rgb(from, toward, m), against) >= target
+        } else {
+            contrast_ratio(mix_rgb(from, toward, m), against) <= target
+        };
+        if reached {
+            hi = m;
+        } else {
+            lo = m;
+        }
+    }
+    mix_rgb(from, toward, hi)
+}
+
+/// The opaque ink faint text is painted in on a light cell when the plain fade
+/// would drop under the text floor; `None` when the fade already reads.
+fn legible_dim(ink: u32, bg: u32, opacity: f32) -> Option<u32> {
+    if is_dark(bg) {
+        return None;
+    }
+    let faded = mix_rgb(bg, ink, opacity);
+    let floor = TEXT_FLOOR.min(contrast_ratio(ink, bg));
+    if contrast_ratio(faded, bg) >= floor {
+        return None;
+    }
+    Some(bisect_contrast(faded, ink, bg, floor))
+}
+
+/// SGR 2's colour: the ink at `DIM_OPACITY` over its cell, or — on a light
+/// cell where that fade would be illegible — the opaque ink the contrast
+/// bisection solves for. Ported from the gpui branch's `dim_fg`, whose
+/// translucent wash composites to exactly this opaque mix over the cell.
+fn dim_color(fg: ColorRgba, under: ColorRgba) -> ColorRgba {
+    // A faint run is one (ink, background) pair repeated across the row, and
+    // the rescue is a contrast bisection — remember the last answer so a
+    // screen of dim text costs one solve per colour change, not one per cell.
+    thread_local! {
+        static LAST_DIM: Cell<Option<(u32, u32, Option<u32>)>> = const { Cell::new(None) };
+    }
+    let (ink, bg) = (pack_rgb(fg), pack_rgb(under));
+    let solved = LAST_DIM.with(|last| match last.get() {
+        Some((i, b, s)) if i == ink && b == bg => s,
+        _ => {
+            let s = legible_dim(ink, bg, DIM_OPACITY);
+            last.set(Some((ink, bg, s)));
+            s
+        }
+    });
+    let packed = solved.unwrap_or_else(|| mix_rgb(bg, ink, DIM_OPACITY));
+    unpack_rgb(packed, fg.a)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -930,5 +1046,30 @@ mod tests {
         let after = engine.snapshot();
         assert_eq!(after.history_size, before.history_size);
         assert_eq!(after.rows[0].line_number, before.rows[0].line_number);
+    }
+
+    #[test]
+    fn dim_text_stays_readable_on_dark_and_light_schemes() {
+        for scheme in [TerminalScheme::dark(), TerminalScheme::light()] {
+            let dim = dim_color(scheme.foreground, scheme.background);
+            let ratio = contrast_ratio(pack_rgb(dim), pack_rgb(scheme.background));
+            assert!(ratio >= 4.5, "dim contrast {ratio}");
+            assert_ne!(dim, scheme.foreground);
+        }
+    }
+
+    #[test]
+    fn dim_color_matches_plain_fade_on_dark_cells() {
+        let scheme = TerminalScheme::dark();
+        let dim = dim_color(scheme.foreground, scheme.background);
+        let expected = unpack_rgb(
+            mix_rgb(
+                pack_rgb(scheme.background),
+                pack_rgb(scheme.foreground),
+                DIM_OPACITY,
+            ),
+            scheme.foreground.a,
+        );
+        assert_eq!(dim, expected);
     }
 }

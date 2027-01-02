@@ -202,11 +202,13 @@
     "view": "视图",
     "window": "窗口",
     "window_option": {
+      "bold_text": "粗体文本",
       "close_window": "关闭当前窗口",
       "new_window": "新建窗口",
       "next_window": "下一个窗口",
       "previous_window": "上一个窗口",
       "rename_window": "重命名窗口...",
+      "terminal_scheme_default": "默认终端配色",
       "window_item": "窗口 {index}"
     },
     "session_option": {
@@ -277,6 +279,10 @@
       "pane_menu": "面板菜单",
       "refresh": "刷新终端"
     }
+  },
+  "terminal_scheme": {
+    "invalid": "无效的终端配色方案：{error}",
+    "switched": "终端配色方案：{scheme}"
   },
   "theme": {
     "dark": "深色",

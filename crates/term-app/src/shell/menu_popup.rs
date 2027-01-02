@@ -55,6 +55,7 @@ pub(crate) enum MenuRowSpec {
         label: String,
         shortcut: &'static str,
         disabled: bool,
+        checked: bool,
         submenu: Option<MenuSubmenu>,
     },
 }
@@ -112,6 +113,7 @@ fn menu_rows(specs: Vec<MenuRowSpec>) -> Vec<Option<MenuRowData<usize, MenuSubme
                 label,
                 shortcut,
                 disabled,
+                checked,
                 submenu,
             } => Some(MenuRowData {
                 item: MenuItem {
@@ -119,7 +121,7 @@ fn menu_rows(specs: Vec<MenuRowSpec>) -> Vec<Option<MenuRowData<usize, MenuSubme
                     label: label.clone(),
                     icon,
                     shortcut,
-                    checked: false,
+                    checked,
                     disabled,
                     submenu,
                 },

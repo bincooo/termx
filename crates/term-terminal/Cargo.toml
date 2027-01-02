@@ -12,6 +12,7 @@ workspace = true
 alacritty_terminal = "=0.26.0"
 anyhow.workspace = true
 async-channel.workspace = true
+log.workspace = true
 portable-pty.workspace = true
 serialport = { version = "4.8", default-features = false }
 serde.workspace = true

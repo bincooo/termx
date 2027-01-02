@@ -27,7 +27,7 @@ use gpui::{
     WindowDecorations, WindowHandle, div, prelude::FluentBuilder, px,
 };
 use term_i18n::{i18n, i18n_args};
-use term_theme::{Theme, ThemeMode};
+use term_theme::{TerminalScheme, Theme, ThemeMode};
 use term_ui::layout::LayoutExt;
 use term_ui::primitives::dismiss_tooltips;
 use term_ui::shell::apply_shadow_margins;
@@ -42,7 +42,11 @@ use crate::shell::{
     dialog::{AboutView, ExplorerPropsView, with_about_options, with_explorer_props_options},
     drag_handle::{DragHandleKind, DragHandleView, HandleEvent, HandleResize},
     menu_popup::MenuDropdownBinding,
-    menu_v::{ABOUT_CODE, CLEAR_RECENT_CODE, MenuBarEvent, MenuBarView},
+    menu_v::{
+        ABOUT_CODE, BOLD_TEXT_CODE, CLEAR_RECENT_CODE, SCHEME_ITEM_CODE_BASE, THEME_DARK_CODE,
+        THEME_GOLD_CODE, THEME_LIGHT_CODE, MenuBarEvent, MenuBarView, TerminalAppearanceState,
+        TerminalSchemeChoice,
+    },
     settings_popup::PanelSettingsBinding,
     panel::explorer_popup::{
         FloatingLayerBinding, FloatingMenuCloseHandler, context_menu_layer,
@@ -205,6 +209,13 @@ pub struct MainView {
     window_opacity_supported: bool,
     ui_font_size: u8,
     native_title_bar: bool,
+    /// Selected custom terminal colour scheme (`.itermcolors` path);
+    /// `None` uses the built-in scheme for the active theme mode.
+    terminal_scheme_path: Option<String>,
+    terminal_scheme_custom: Option<TerminalScheme>,
+    /// Scanned custom schemes offered in the Window menu, in menu order.
+    terminal_scheme_choices: Vec<TerminalSchemeChoice>,
+    bold_text: bool,
 }
 
 impl MainView {
@@ -319,6 +330,19 @@ impl MainView {
         .detach();
         layout.theme_mode = initial_theme;
         let theme = Theme::for_mode(initial_theme);
+        let terminal_scheme_path = layout
+            .terminal_scheme_path
+            .clone()
+            .filter(|path| !path.trim().is_empty() && path.len() <= 1024);
+        let terminal_scheme_custom = terminal_scheme_path
+            .as_deref()
+            .and_then(Self::load_itermcolors_scheme);
+        let bold_text = layout.bold_text;
+        let terminal_scheme_choices =
+            Self::scan_terminal_schemes(initial_theme, terminal_scheme_path.as_deref());
+        let initial_terminal_scheme = terminal_scheme_custom
+            .clone()
+            .unwrap_or_else(|| theme.terminal.clone());
         let metrics = theme.metrics;
         let scrolls = ScrollState::new();
 
@@ -364,7 +388,7 @@ impl MainView {
         right_panel.update(cx, |panel, _| {
             panel.set_initial_tabs(vec![PanelTab::Files]);
         });
-        let terminal_session = terminal_v::local_session(theme.terminal.clone());
+        let terminal_session = terminal_v::local_session(initial_terminal_scheme.clone());
         // Opening a session records it in Open Recent; the menu shows the
         // stored list from the first frame on.
         let recent_sessions = persistence.as_ref().map_or_else(Vec::new, |store| {
@@ -374,10 +398,20 @@ impl MainView {
             view.set_recent(recent_sessions);
             view_cx.notify();
         });
-        let terminal_scheme = theme.terminal.clone();
         let terminal_font_size = layout.font_size_px;
         let terminal = cx.new(move |cx| {
-            TerminalView::new(terminal_session, terminal_font_size, terminal_scheme, cx)
+            TerminalView::new(terminal_session, terminal_font_size, initial_terminal_scheme, cx)
+        });
+        terminal.update(cx, |view, view_cx| {
+            view.set_render_bold(bold_text, view_cx);
+        });
+        menu_bar.update(cx, |view, _| {
+            view.set_terminal_appearance(TerminalAppearanceState {
+                theme_mode: initial_theme,
+                schemes: terminal_scheme_choices.clone(),
+                current_scheme_path: terminal_scheme_path.clone().unwrap_or_default(),
+                bold_text,
+            });
         });
 
         let workspace_scroll = scrolls.status_workspace_scroll.clone();
@@ -540,6 +574,10 @@ impl MainView {
             window_opacity_supported: false,
             ui_font_size: 13,
             native_title_bar: false,
+            terminal_scheme_path,
+            terminal_scheme_custom,
+            terminal_scheme_choices,
+            bold_text,
         }
     }
 
@@ -572,6 +610,16 @@ impl MainView {
             self.open_about_window(cx);
         } else if code == CLEAR_RECENT_CODE {
             self.clear_recent_sessions(cx);
+        } else if code == THEME_DARK_CODE {
+            self.set_theme_mode(ThemeMode::Dark, cx);
+        } else if code == THEME_LIGHT_CODE {
+            self.set_theme_mode(ThemeMode::Light, cx);
+        } else if code == THEME_GOLD_CODE {
+            self.set_theme_mode(ThemeMode::Gold, cx);
+        } else if code == BOLD_TEXT_CODE {
+            self.toggle_bold_text(cx);
+        } else if code >= SCHEME_ITEM_CODE_BASE {
+            self.select_terminal_scheme_by_index(code - SCHEME_ITEM_CODE_BASE, cx);
         }
     }
 
@@ -581,7 +629,7 @@ impl MainView {
         profile: term_terminal::ConnectionProfile,
         cx: &mut Context<Self>,
     ) {
-        let scheme = self.theme.terminal.clone();
+        let scheme = self.effective_terminal_scheme();
         let opened = self.terminal.update(cx, |terminal, terminal_cx| {
             terminal.open_profile(profile.clone(), scheme, terminal_cx)
         });
@@ -771,15 +819,269 @@ impl MainView {
         self.theme.metrics.ui_font_small = (size * 11.0 / 12.0).round();
     }
 
+    /// Terminal scheme honoring a validated `.itermcolors` override; absent
+    /// or invalid overrides fall back to the active theme mode's built-in
+    /// scheme. Mirrors the gpui branch's `effective_terminal_scheme`.
+    fn effective_terminal_scheme(&self) -> TerminalScheme {
+        self.terminal_scheme_custom
+            .clone()
+            .unwrap_or_else(|| self.theme.terminal.clone())
+    }
+
+    /// Directory holding user `.itermcolors` schemes for a theme folder
+    /// (`~/.termx/themes/black|white/`), mirroring the gpui branch layout.
+    fn terminal_themes_dir(folder: &str) -> std::path::PathBuf {
+        term_persist::default_config_dir().join("themes").join(folder)
+    }
+
+    /// Whether `path` is one of the reserved built-in preset files written by
+    /// [`Self::generate_builtin_terminal_themes`]; those stay represented by
+    /// the built-in schemes and are not offered as custom choices.
+    fn is_builtin_terminal_theme_path(path: &std::path::Path) -> bool {
+        let themes = term_persist::default_config_dir().join("themes");
+        [
+            ("black", "TermX Dark.itermcolors"),
+            ("white", "TermX Light.itermcolors"),
+        ]
+        .iter()
+        .any(|(folder, name)| {
+            path.parent() == Some(themes.join(folder).as_path())
+                && path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        })
+    }
+
+    /// Validate without mutating live settings. The byte limit is enforced while reading,
+    /// not after an arbitrarily large file has already been allocated.
+    pub(crate) fn read_terminal_scheme(
+        path: &str,
+    ) -> Result<Option<TerminalScheme>, String> {
+        use std::io::Read;
+        const MAX_BYTES: u64 = 1024 * 1024;
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed.len() > 1024 {
+            return Err("Scheme path exceeds 1024 bytes".to_owned());
+        }
+        let metadata =
+            std::fs::metadata(trimmed).map_err(|e| format!("Cannot inspect scheme file: {e}"))?;
+        if !metadata.is_file() {
+            return Err("Scheme path is not a regular file".to_owned());
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A file swapped for a FIFO after metadata must not block the UI at open.
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let file = options
+            .open(trimmed)
+            .map_err(|e| format!("Cannot open scheme file: {e}"))?;
+        if !file
+            .metadata()
+            .map_err(|e| format!("Cannot inspect scheme file: {e}"))?
+            .is_file()
+        {
+            return Err("Scheme path is not a regular file".to_owned());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Cannot read scheme file: {e}"))?;
+        if bytes.len() > MAX_BYTES as usize {
+            return Err("Scheme file exceeds 1 MiB".to_owned());
+        }
+        let text =
+            String::from_utf8(bytes).map_err(|_| "Scheme file is not valid UTF-8".to_owned())?;
+        term_theme::itermcolors::parse_itermcolors(&text).map(Some)
+    }
+
+    /// On startup, invalid or missing files fall back to the theme scheme.
+    fn load_itermcolors_scheme(path: &str) -> Option<TerminalScheme> {
+        Self::read_terminal_scheme(path).ok().flatten()
+    }
+
+    /// Scan the themes folder for `theme_mode` and build the menu choices.
+    /// A saved path that no longer resolves to a scanned file is preserved
+    /// as a trailing choice rather than silently discarded.
+    fn scan_terminal_schemes(
+        theme_mode: ThemeMode,
+        current_path: Option<&str>,
+    ) -> Vec<TerminalSchemeChoice> {
+        let current = current_path.unwrap_or_default();
+        let folder = if theme_mode == ThemeMode::Light {
+            "white"
+        } else {
+            "black"
+        };
+        let dir = Self::terminal_themes_dir(folder);
+        let mut choices = Vec::new();
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            log::warn!("Cannot create terminal themes folder {}: {error}", dir.display());
+        } else if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut paths: Vec<_> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("itermcolors"))
+                        && path.is_file()
+                        && !Self::is_builtin_terminal_theme_path(path)
+                })
+                .take(256)
+                .collect();
+            paths.sort_by_cached_key(|path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase()
+            });
+            for path in paths {
+                let Some(path_str) = path.to_str() else {
+                    continue;
+                };
+                let label = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path_str)
+                    .to_owned();
+                let available = matches!(Self::read_terminal_scheme(path_str), Ok(Some(_)));
+                choices.push(TerminalSchemeChoice {
+                    path: path_str.to_owned(),
+                    label,
+                    available,
+                });
+            }
+        }
+        if !current.is_empty() && !choices.iter().any(|choice| choice.path == current) {
+            let label = std::path::Path::new(current)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(current)
+                .to_owned();
+            choices.push(TerminalSchemeChoice {
+                path: current.to_owned(),
+                label,
+                available: Self::load_itermcolors_scheme(current).is_some(),
+            });
+        }
+        choices
+    }
+
+    /// Write the built-in palettes into `~/.termx/themes/` at startup so
+    /// saved scheme paths and external tools can resolve them. Existing
+    /// files are never overwritten.
+    pub fn generate_builtin_terminal_themes() {
+        let base = term_persist::default_config_dir().join("themes");
+        for (folder, name, scheme) in [
+            ("black", "TermX Dark.itermcolors", TerminalScheme::dark()),
+            ("white", "TermX Light.itermcolors", TerminalScheme::light()),
+        ] {
+            let dir = base.join(folder);
+            let path = dir.join(name);
+            if path.exists() {
+                continue;
+            }
+            if std::fs::create_dir_all(&dir).is_err() {
+                continue;
+            }
+            let text = term_theme::itermcolors::serialize_itermcolors(&scheme);
+            let _ = std::fs::write(&path, text);
+        }
+    }
+
+    /// Push the current appearance state into the Window menu checkmarks.
+    fn sync_terminal_appearance_menu(&mut self, cx: &mut Context<Self>) {
+        let appearance = TerminalAppearanceState {
+            theme_mode: self.theme.mode,
+            schemes: self.terminal_scheme_choices.clone(),
+            current_scheme_path: self.terminal_scheme_path.clone().unwrap_or_default(),
+            bold_text: self.bold_text,
+        };
+        self.menu_bar
+            .update(cx, |view, _| view.set_terminal_appearance(appearance));
+    }
+
+    /// Apply a custom terminal scheme choice (empty path = built-in).
+    /// Invalid files keep the current scheme and report the error.
+    fn select_terminal_scheme(&mut self, path: String, cx: &mut Context<Self>) {
+        match Self::read_terminal_scheme(&path) {
+            Ok(maybe_scheme) => {
+                let trimmed = path.trim();
+                let label = if trimmed.is_empty() {
+                    self.terminal_scheme_custom = None;
+                    self.terminal_scheme_path = None;
+                    i18n("menu_bar.window_option.terminal_scheme_default").to_owned()
+                } else {
+                    self.terminal_scheme_custom = maybe_scheme;
+                    self.terminal_scheme_path = Some(trimmed.to_owned());
+                    std::path::Path::new(trimmed)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(trimmed)
+                        .to_owned()
+                };
+                self.layout.terminal_scheme_path = self.terminal_scheme_path.clone();
+                let scheme = self.effective_terminal_scheme();
+                self.terminal.update(cx, |view, _| {
+                    view.set_scheme(scheme);
+                });
+                self.persist_workspace();
+                self.sync_terminal_appearance_menu(cx);
+                self.status_message =
+                    i18n_args("terminal_scheme.switched", &[("scheme", &label)]);
+            }
+            Err(error) => {
+                self.status_message =
+                    i18n_args("terminal_scheme.invalid", &[("error", &error)]);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Resolve a Window-menu scheme row (0 = built-in, then scanned choices).
+    fn select_terminal_scheme_by_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let path = if index == 0 {
+            String::new()
+        } else {
+            match self.terminal_scheme_choices.get(index - 1) {
+                Some(choice) => choice.path.clone(),
+                None => return,
+            }
+        };
+        self.select_terminal_scheme(path, cx);
+    }
+
+    fn toggle_bold_text(&mut self, cx: &mut Context<Self>) {
+        self.bold_text = !self.bold_text;
+        self.layout.bold_text = self.bold_text;
+        let bold = self.bold_text;
+        self.terminal
+            .update(cx, |view, view_cx| view.set_render_bold(bold, view_cx));
+        self.persist_workspace();
+        self.sync_terminal_appearance_menu(cx);
+        cx.notify();
+    }
+
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         term_ui::theme::Theme::set(mode, cx);
         self.layout.theme_mode = mode;
         self.theme = Theme::for_mode(mode);
         self.sync_ui_font_metrics();
-        let terminal_scheme = self.theme.terminal.clone();
+        let terminal_scheme = self.effective_terminal_scheme();
         self.terminal.update(cx, |view, _| {
             view.set_scheme(terminal_scheme);
         });
+        self.terminal_scheme_choices =
+            Self::scan_terminal_schemes(mode, self.terminal_scheme_path.as_deref());
+        self.sync_terminal_appearance_menu(cx);
         self.status_message =
             i18n_args("theme.switched", &[("theme", i18n(mode.label()))]);
         cx.notify();

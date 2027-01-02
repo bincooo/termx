@@ -99,6 +99,9 @@ pub enum SessionEvent {
     /// The prompt was answered (for example by typing in the pane, which
     /// the dialog cannot observe directly) or the session ended prompting.
     AuthPromptResolved(u64),
+    /// Command history fetched through this live session by the worker
+    /// (already parsed by the history module); merge into the UI tracker.
+    RemoteHistoryLoaded(Vec<String>),
 }
 
 enum SessionCommand {
@@ -119,6 +122,9 @@ enum SessionCommand {
         id: u64,
         answer: Option<String>,
     },
+    /// Fetch the remote shell's command history through this live session
+    /// (used when the side-channel ssh exec cannot authenticate).
+    FetchRemoteHistory,
     Disconnect,
 }
 
@@ -265,6 +271,18 @@ impl TerminalSession {
             .is_ok()
     }
 
+    /// Ask the worker to fetch the remote shell's command history through
+    /// this live session. The worker writes the fetch script only once the
+    /// authenticated shell prompt is idle; results arrive as
+    /// [`SessionEvent::RemoteHistoryLoaded`]. Returns false when the
+    /// command queue is full or the session has stopped.
+    pub fn request_remote_history_fetch(&self) -> bool {
+        self.inner
+            .command_tx
+            .try_send(SessionCommand::FetchRemoteHistory)
+            .is_ok()
+    }
+
     /// Queue a mouse event for encoding and delivery to the terminal
     /// application. The worker checks the live parser mode before writing;
     /// the UI snapshot is used only to choose the local interaction path.
@@ -344,6 +362,86 @@ impl TerminalSession {
 
     pub fn disconnect(&self) {
         let _ = self.inner.command_tx.try_send(SessionCommand::Disconnect);
+    }
+}
+
+/// State of an in-band remote-history fetch (SSH sessions only).
+enum HistoryFetch {
+    /// No fetch requested.
+    Idle,
+    /// Requested; waiting for the authenticated shell prompt to go idle.
+    Pending,
+    /// Script written to the PTY; collecting output bytes (not displayed
+    /// or scanned) until the end marker arrives.
+    Capturing {
+        token: String,
+        captured: Vec<u8>,
+        deadline: Instant,
+    },
+    /// Attempt finished (delivered or abandoned); never retried.
+    Done,
+}
+
+/// Upper bound on bytes buffered during an in-band history capture.
+const MAX_HISTORY_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+
+fn history_fetch_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "__TERMX_HIST_END_{:x}__",
+        nanos ^ u128::from(std::process::id())
+    )
+}
+
+/// Heuristic readiness check for the in-band history fetch: the normalised
+/// tail's last non-empty line ends like a shell prompt.
+/// Find the in-band fetch end marker as a whole line. The echoed command
+/// line itself contains the token (`...; echo <token>`), so a bare substring
+/// search would match the echo and mistake everything after it (the real
+/// output) for the post-marker suffix. Only an occurrence delimited by
+/// line boundaries (or buffer ends) counts as the printed marker.
+fn find_end_marker(text: &str, token: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(token) {
+        let start = from + rel;
+        let before_ok =
+            start == 0 || matches!(bytes.get(start - 1), Some(b'\n' | b'\r'));
+        let after_ok = matches!(
+            bytes.get(start + token.len()),
+            None | Some(b'\n') | Some(b'\r')
+        );
+        if before_ok && after_ok {
+            return Some(start);
+        }
+        from = start + 1;
+    }
+    None
+}
+
+/// True when the tail's last line looks like a login/password prompt.
+/// The idle history-fetch fallback must not fire there: the script bytes
+/// would be consumed as the username or password answer.
+fn tail_looks_like_login_prompt(tail: &str) -> bool {
+    match tail.lines().rev().find(|line| !line.trim().is_empty()) {
+        Some(line) => {
+            let line = line.trim().to_ascii_lowercase();
+            line.ends_with(':')
+                && (line.contains("login")
+                    || line.contains("password")
+                    || line.contains("username"))
+        }
+        None => false,
+    }
+}
+
+fn tail_looks_like_shell_prompt(tail: &str) -> bool {
+    match tail.lines().rev().find(|line| !line.trim().is_empty()) {
+        Some(line) => line.trim_end().ends_with(['$', '#', '%', '>', '❯', '➜']),
+        None => false,
     }
 }
 
@@ -444,6 +542,11 @@ impl AuthPromptScanner {
 
     fn observe(&mut self, bytes: &[u8]) -> Vec<ScannerEvent> {
         if !self.enabled {
+            // Non-SSH transports get no auth dialogs, but the tail is
+            // still tracked: the in-band history fetch uses it to recognise
+            // an idle shell prompt on TCP/Telnet/Serial sessions too.
+            append_normalised(&mut self.tail, bytes);
+            self.trim_tail();
             return Vec::new();
         }
         let outstanding_at_entry = self.outstanding.is_some();
@@ -735,12 +838,22 @@ fn run_session(
     let mut auth_scanner = AuthPromptScanner::new(
         real_transport && profile.transport == TransportKind::Ssh,
     );
+    let mut history_fetch = HistoryFetch::Idle;
+    let mut history_user_input_seen = false;
+    let mut last_read_at = Instant::now();
     'session: loop {
         // Commands are drained without blocking output processing.  A full
         // input queue applies backpressure to the caller instead of the UI.
         loop {
             match command_rx.try_recv() {
                 Ok(SessionCommand::Write(bytes)) => {
+                    // Track a partial user line: the history fetch
+                    // script must never splice into it.
+                    if bytes.iter().any(|byte| *byte == b'\r' || *byte == b'\n') {
+                        history_user_input_seen = false;
+                    } else if !bytes.is_empty() {
+                        history_user_input_seen = true;
+                    }
                     // Ctrl+L is delegated to readline. Arm the engine's
                     // one-shot exemption only when there is a real transport;
                     // readline's ED 2 must not restart logical line numbers.
@@ -838,10 +951,81 @@ fn run_session(
                         }
                     }
                 }
+                Ok(SessionCommand::FetchRemoteHistory) => {
+                    if matches!(history_fetch, HistoryFetch::Idle) {
+                        history_fetch = HistoryFetch::Pending;
+                    }
+                }
                 Ok(SessionCommand::Disconnect) => break 'session,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Closed) => break 'session,
             }
+        }
+
+        // Start an in-band remote-history fetch as soon as the shell can
+        // run it as the first command: a prompt-shaped tail line (or, for
+        // unrecognised prompt shapes, a long idle stretch with no login
+        // prompt showing), output idle briefly, no auth prompt outstanding,
+        // and no partial user line the script could splice into. Writing
+        // during the auth phase is unsafe (bytes could be consumed as the
+        // password/host-key answer), and writing while startup output is
+        // still streaming risks the queued line being discarded or echoed
+        // by the tty discipline before readline ever reads it.
+        let auth_completed = auth_scanner.answered_any && !auth_scanner.auth_phase;
+        let prompt_ready = tail_looks_like_shell_prompt(&auth_scanner.tail);
+        let output_idle = last_read_at.elapsed() >= Duration::from_millis(400);
+        let idle_fallback = (auth_completed || profile.transport != TransportKind::Ssh)
+            && !history_user_input_seen
+            && !tail_looks_like_login_prompt(&auth_scanner.tail)
+            && last_read_at.elapsed() >= Duration::from_millis(1500);
+        if matches!(history_fetch, HistoryFetch::Pending)
+            && transport.is_some()
+            && auth_scanner.outstanding.is_none()
+            && !history_user_input_seen
+            && output_idle
+            && (prompt_ready || idle_fallback)
+        {
+            let token = history_fetch_token();
+            let token_hex = token
+                .strip_prefix("__TERMX_HIST_END_")
+                .and_then(|hex| hex.strip_suffix("__"))
+                .unwrap_or_default();
+            let script = format!(
+                "echo __TERMX_HISTORY__:$HOME/.bash_history; tail -n 5000 $HOME/.bash_history 2>/dev/null; echo __TERMX_HISTORY__:$HOME/.zsh_history; tail -n 5000 $HOME/.zsh_history 2>/dev/null; echo __TERMX_HISTORY__:$HOME/.local/share/fish/fish_history; tail -n 5000 $HOME/.local/share/fish/fish_history 2>/dev/null; echo __TERMX_HISTORY__:$HOME/.sh_history; tail -n 5000 $HOME/.sh_history 2>/dev/null; echo __TERMX_HIST_END_''{token_hex}__\r"
+            );
+            if let Some(active) = transport.as_mut() {
+                match active.write(script.as_bytes()) {
+                    Ok(()) => {
+                        history_fetch = HistoryFetch::Capturing {
+                            token,
+                            captured: Vec::new(),
+                            deadline: Instant::now() + Duration::from_secs(15),
+                        };
+                    }
+                    Err(error) => {
+                        log::warn!("remote history fetch write failed: {error}");
+                        history_fetch = HistoryFetch::Done;
+                    }
+                }
+            }
+        }
+        // Abandon a capture that overran its deadline: discard what
+        // arrived instead of showing it (a dump on screen is never wanted),
+        // and give up on this fetch.
+        let capture_expired = matches!(
+            &history_fetch,
+            HistoryFetch::Capturing { deadline, .. } if Instant::now() >= *deadline
+        );
+        if capture_expired
+            && let HistoryFetch::Capturing { captured, .. } =
+                std::mem::replace(&mut history_fetch, HistoryFetch::Done)
+        {
+            let buffered = String::from_utf8_lossy(&captured);
+            log::warn!(
+                "in-band remote history fetch timed out; discarding {} buffered bytes ({} section markers seen)",
+                captured.len(),
+                buffered.matches("__TERMX_HISTORY__:").count()
+            );
         }
 
         if let Some(active) = transport.as_mut() {
@@ -852,22 +1036,87 @@ fn run_session(
                     break;
                 }
                 Ok(count) => {
+                    last_read_at = Instant::now();
+                    // While an in-band history fetch captures, incoming
+                    // bytes are held back from both the display and the auth
+                    // scanner (a history dump can contain "password:" lines
+                    // that must not raise dialogs) until the end marker
+                    // arrives; only the suffix after the marker is shown.
+                    let mut chunk = std::borrow::Cow::Borrowed(&buffer[..count]);
+                    let mut scan_chunk = true;
+                    if matches!(history_fetch, HistoryFetch::Capturing { .. }) {
+                        let HistoryFetch::Capturing {
+                            token,
+                            mut captured,
+                            deadline,
+                        } = std::mem::replace(&mut history_fetch, HistoryFetch::Done)
+                        else {
+                            unreachable!("checked capturing above");
+                        };
+                        captured.extend_from_slice(&buffer[..count]);
+                        let text = String::from_utf8_lossy(&captured).into_owned();
+                        if let Some(end) = find_end_marker(&text, &token) {
+                            let commands =
+                                crate::history::parse_remote_history(&text[..end]);
+                            let mut suffix = &text[end + token.len()..];
+                            for ending in ["\r\n", "\n", "\r"] {
+                                if let Some(rest) = suffix.strip_prefix(ending) {
+                                    suffix = rest;
+                                    break;
+                                }
+                            }
+                            chunk = std::borrow::Cow::Owned(suffix.as_bytes().to_vec());
+                            log::info!(
+                                "in-band remote history fetch captured {} commands from {} buffered bytes",
+                                commands.len(),
+                                captured.len()
+                            );
+                            // The event queue also carries frame updates;
+                            // wait briefly for room instead of dropping
+                            // this one-shot delivery.
+                            let mut waits = 0;
+                            while event_tx.is_full() && waits < 50 {
+                                std::thread::sleep(Duration::from_millis(10));
+                                waits += 1;
+                            }
+                            let _ = event_tx
+                                .try_send(SessionEvent::RemoteHistoryLoaded(commands));
+                        } else if captured.len() > MAX_HISTORY_CAPTURE_BYTES {
+                            // Overran the cap with no end marker: discard
+                            // the buffer (never show a dump) and give up.
+                            log::warn!(
+                                "in-band remote history fetch exceeded capture cap; discarding buffered output"
+                            );
+                            chunk = std::borrow::Cow::Owned(Vec::new());
+                            scan_chunk = false;
+                        } else {
+                            history_fetch = HistoryFetch::Capturing {
+                                token,
+                                captured,
+                                deadline,
+                            };
+                            chunk = std::borrow::Cow::Owned(Vec::new());
+                            scan_chunk = false;
+                        }
+                    }
                     // Surface ssh auth prompts to the UI (dialog) before
                     // publishing the frame; the bytes still feed the engine
                     // below, so pane-typed answers keep working.
-                    for scanner_event in auth_scanner.observe(&buffer[..count]) {
-                        match scanner_event {
-                            ScannerEvent::Prompt(prompt) => {
-                                let _ = event_tx
-                                    .try_send(SessionEvent::AuthPrompt(prompt));
-                            }
-                            ScannerEvent::Resolved(id) => {
-                                let _ = event_tx
-                                    .try_send(SessionEvent::AuthPromptResolved(id));
+                    if scan_chunk {
+                        for scanner_event in auth_scanner.observe(&chunk) {
+                            match scanner_event {
+                                ScannerEvent::Prompt(prompt) => {
+                                    let _ = event_tx
+                                        .try_send(SessionEvent::AuthPrompt(prompt));
+                                }
+                                ScannerEvent::Resolved(id) => {
+                                    let _ = event_tx
+                                        .try_send(SessionEvent::AuthPromptResolved(id));
+                                }
                             }
                         }
                     }
-                    let replies = engine.feed(&buffer[..count]);
+                    let replies = engine.feed(&chunk);
                     if scroll_to_bottom_pending {
                         engine.scroll_to_bottom();
                         scroll_to_bottom_pending = false;
@@ -1009,5 +1258,16 @@ mod tests {
     fn scanner_disabled_never_emits() {
         let mut scanner = AuthPromptScanner::new(false);
         assert!(scanner.observe(b"user@host's password: ").is_empty());
+    }
+
+    #[test]
+    fn end_marker_search_skips_the_echoed_echo_command() {
+        let token = "__TERMX_HIST_END_abc123__";
+        // The tty echoes the typed script line, which contains the token
+        // mid-line; only the printed marker line may match.
+        let echoed = format!("echo {token}\r\nreal output\r\n{token}\r\nprompt$ ");
+        assert_eq!(find_end_marker(&echoed, token), Some(echoed.rfind(token)));
+        // No standalone marker line yet: keep waiting.
+        assert_eq!(find_end_marker(&format!("echo {token}\r\npartial"), token), None);
     }
 }

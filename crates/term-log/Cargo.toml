@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 chrono.workspace = true
+log.workspace = true
 term-persist.workspace = true
 serde.workspace = true
 serde_json.workspace = true

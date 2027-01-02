@@ -268,6 +268,78 @@ pub fn install_panic_reporter(config_dir: PathBuf) {
     }));
 }
 
+/// Adapter from the `log` facade to [`AppLogger`] file recording.
+struct FacadeLogger {
+    logger: AppLogger,
+}
+
+impl log::Log for FacadeLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        self.logger
+            .f_log
+            .level
+            .allows(LogLevel::from(metadata.level()))
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let level = LogLevel::from(record.level());
+        // Recording is best-effort: logging must never crash the caller.
+        let _ = self
+            .logger
+            .record(level, record.target(), &record.args().to_string());
+    }
+
+    fn flush(&self) {
+        // `record` opens, writes, and closes the file on every event, so
+        // there is no buffered state to flush.
+    }
+}
+
+impl From<log::Level> for LogLevel {
+    fn from(level: log::Level) -> Self {
+        match level {
+            log::Level::Error => Self::Error,
+            log::Level::Warn => Self::Warn,
+            log::Level::Info => Self::Info,
+            log::Level::Debug => Self::Debug,
+            log::Level::Trace => Self::Trace,
+        }
+    }
+}
+
+impl From<LogLevel> for log::LevelFilter {
+    fn from(level: LogLevel) -> Self {
+        match level {
+            LogLevel::Off => Self::Off,
+            LogLevel::Error => Self::Error,
+            LogLevel::Warn => Self::Warn,
+            LogLevel::Info => Self::Info,
+            LogLevel::Debug => Self::Debug,
+            LogLevel::Trace => Self::Trace,
+        }
+    }
+}
+
+/// Install the configurable file logger as the process-wide `log` backend,
+/// loading persisted settings from `config_dir/setting.json` (falling back
+/// to defaults when they cannot be read). Call once at startup; without it
+/// every `log::*` call in the process is silently discarded. Returns false
+/// when a logger was already installed by someone else.
+pub fn install_logger(config_dir: PathBuf) -> bool {
+    let logger =
+        AppLogger::load(config_dir.clone()).unwrap_or_else(|_| AppLogger::default_for(config_dir));
+    let max_level = log::LevelFilter::from(logger.f_log.level);
+    let facade = Box::leak(Box::new(FacadeLogger { logger }));
+    if log::set_logger(facade).is_err() {
+        return false;
+    }
+    log::set_max_level(max_level);
+    true
+}
+
 fn write_panic_report(config_dir: &Path, info: &std::panic::PanicHookInfo<'_>) -> io::Result<()> {
     let dir = config_dir.join("logs");
     fs::create_dir_all(&dir)?;

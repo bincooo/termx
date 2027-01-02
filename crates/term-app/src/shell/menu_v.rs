@@ -21,7 +21,7 @@ use gpui::{
 };
 use term_i18n::{i18n, i18n_args};
 use term_persist::RecentSession;
-use term_theme::UiTokens;
+use term_theme::{ThemeMode, UiTokens};
 use term_ui::menus::{MenuBar, MenuBarEntry, MenuToolButton};
 use term_ui::modal::WindowHandleRegistry;
 use term_ui::primitives::IconName;
@@ -75,6 +75,15 @@ const EXIT_CODE: usize = 22;
 pub(crate) const CLEAR_RECENT_CODE: usize = 23;
 /// Open Recent rows: entry `n` of the list uses `RECENT_ITEM_CODE_BASE + n`.
 pub(crate) const RECENT_ITEM_CODE_BASE: usize = 70;
+/// Appearance rows in the Window menu, reported via `MenuBarEvent` and
+/// routed by `MainView` (theme mode, terminal colour scheme, bold text).
+pub(crate) const THEME_DARK_CODE: usize = 24;
+pub(crate) const THEME_LIGHT_CODE: usize = 25;
+pub(crate) const THEME_GOLD_CODE: usize = 26;
+pub(crate) const BOLD_TEXT_CODE: usize = 27;
+/// Custom terminal scheme rows: entry `n` (0 = built-in default, then the
+/// scanned `.itermcolors` choices) uses `SCHEME_ITEM_CODE_BASE + n`.
+pub(crate) const SCHEME_ITEM_CODE_BASE: usize = 80;
 
 /// Right-side tool buttons on the menu bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,13 +146,37 @@ fn item(
         label,
         shortcut,
         disabled,
+        checked: false,
+        submenu: None,
+    }
+}
+
+/// A row without a submenu, with an explicit checkmark state.
+fn checked_item(
+    code: usize,
+    icon: Option<IconName>,
+    label: String,
+    shortcut: &'static str,
+    disabled: bool,
+    checked: bool,
+) -> MenuRowSpec {
+    MenuRowSpec::Item {
+        code,
+        icon,
+        label,
+        shortcut,
+        disabled,
+        checked,
         submenu: None,
     }
 }
 
 /// Dropdown rows for a top-level menu index. Menus without items yet do not
 /// open a panel.
-fn menu_row_specs(menu: usize) -> Vec<MenuRowSpec> {
+fn menu_row_specs(
+    menu: usize,
+    appearance: &TerminalAppearanceState,
+) -> Vec<MenuRowSpec> {
     match menu {
         SESSION_MENU_INDEX => vec![
             item(
@@ -182,6 +215,7 @@ fn menu_row_specs(menu: usize) -> Vec<MenuRowSpec> {
                 label: i18n("menu_bar.session_option.open_recent").to_owned(),
                 shortcut: "",
                 disabled: false,
+                checked: false,
                 submenu: Some(MenuSubmenu::OpenRecent),
             },
             MenuRowSpec::Separator,
@@ -245,54 +279,115 @@ fn menu_row_specs(menu: usize) -> Vec<MenuRowSpec> {
                 false,
             ),
         ],
-        WINDOW_MENU_INDEX => vec![
-            item(
-                NEW_WINDOW_CODE,
-                Some(IconName::Plus),
-                i18n("menu_bar.window_option.new_window").to_owned(),
+        WINDOW_MENU_INDEX => {
+            let mut rows = vec![
+                item(
+                    NEW_WINDOW_CODE,
+                    Some(IconName::Plus),
+                    i18n("menu_bar.window_option.new_window").to_owned(),
+                    "",
+                    false,
+                ),
+                item(
+                    RENAME_WINDOW_CODE,
+                    Some(IconName::Rename),
+                    i18n("menu_bar.window_option.rename_window").to_owned(),
+                    "",
+                    false,
+                ),
+                // Disabled while there is only one window (pictured state):
+                // closing or switching away from it is not possible yet.
+                item(
+                    CLOSE_WINDOW_CODE,
+                    Some(IconName::Close),
+                    i18n("menu_bar.window_option.close_window").to_owned(),
+                    "",
+                    true,
+                ),
+                MenuRowSpec::Separator,
+                item(
+                    PREVIOUS_WINDOW_CODE,
+                    None,
+                    i18n("menu_bar.window_option.previous_window").to_owned(),
+                    "Ctrl+Shift+PgUp",
+                    true,
+                ),
+                item(
+                    NEXT_WINDOW_CODE,
+                    None,
+                    i18n("menu_bar.window_option.next_window").to_owned(),
+                    "Ctrl+Shift+PgDn",
+                    true,
+                ),
+                MenuRowSpec::Separator,
+                item(
+                    WINDOW_ITEM_CODE,
+                    Some(IconName::List),
+                    i18n_args("menu_bar.window_option.window_item", &[("index", "1")]),
+                    "Ctrl+Shift+1",
+                    false,
+                ),
+            ];
+            // Appearance, mirroring the gpui branch's terminal colour
+            // settings: theme mode, custom `.itermcolors` scheme, bold text.
+            rows.push(MenuRowSpec::Separator);
+            let mode = appearance.theme_mode;
+            rows.push(checked_item(
+                THEME_DARK_CODE,
+                Some(IconName::Moon),
+                i18n("theme.dark").to_owned(),
                 "",
                 false,
-            ),
-            item(
-                RENAME_WINDOW_CODE,
-                Some(IconName::Rename),
-                i18n("menu_bar.window_option.rename_window").to_owned(),
+                mode == ThemeMode::Dark,
+            ));
+            rows.push(checked_item(
+                THEME_LIGHT_CODE,
+                Some(IconName::Sun),
+                i18n("theme.light").to_owned(),
                 "",
                 false,
-            ),
-            // Disabled while there is only one window (pictured state):
-            // closing or switching away from it is not possible yet.
-            item(
-                CLOSE_WINDOW_CODE,
-                Some(IconName::Close),
-                i18n("menu_bar.window_option.close_window").to_owned(),
+                mode == ThemeMode::Light,
+            ));
+            rows.push(checked_item(
+                THEME_GOLD_CODE,
+                Some(IconName::Crown),
+                i18n("theme.gold").to_owned(),
                 "",
-                true,
-            ),
-            MenuRowSpec::Separator,
-            item(
-                PREVIOUS_WINDOW_CODE,
+                false,
+                mode == ThemeMode::Gold,
+            ));
+            rows.push(MenuRowSpec::Separator);
+            rows.push(checked_item(
+                SCHEME_ITEM_CODE_BASE,
+                Some(IconName::Terminal),
+                i18n("menu_bar.window_option.terminal_scheme_default").to_owned(),
+                "",
+                false,
+                appearance.current_scheme_path.is_empty(),
+            ));
+            for (index, choice) in appearance.schemes.iter().enumerate() {
+                let selected = !appearance.current_scheme_path.is_empty()
+                    && appearance.current_scheme_path == choice.path;
+                rows.push(checked_item(
+                    SCHEME_ITEM_CODE_BASE + 1 + index,
+                    Some(IconName::Terminal),
+                    choice.label.clone(),
+                    "",
+                    !choice.available,
+                    selected,
+                ));
+            }
+            rows.push(MenuRowSpec::Separator);
+            rows.push(checked_item(
+                BOLD_TEXT_CODE,
                 None,
-                i18n("menu_bar.window_option.previous_window").to_owned(),
-                "Ctrl+Shift+PgUp",
-                true,
-            ),
-            item(
-                NEXT_WINDOW_CODE,
-                None,
-                i18n("menu_bar.window_option.next_window").to_owned(),
-                "Ctrl+Shift+PgDn",
-                true,
-            ),
-            MenuRowSpec::Separator,
-            item(
-                WINDOW_ITEM_CODE,
-                Some(IconName::List),
-                i18n_args("menu_bar.window_option.window_item", &[("index", "1")]),
-                "Ctrl+Shift+1",
+                i18n("menu_bar.window_option.bold_text").to_owned(),
+                "",
                 false,
-            ),
-        ],
+                appearance.bold_text,
+            ));
+            rows
+        }
         HELP_MENU_INDEX => vec![
             item(
                 ABOUT_CODE,
@@ -362,6 +457,27 @@ fn transport_shortcut(transport: &str) -> &'static str {
     }
 }
 
+/// One selectable custom terminal colour scheme (`.itermcolors` file)
+/// shown in the Window menu. `available` is false when the file cannot be
+/// parsed; such rows render disabled.
+#[derive(Clone)]
+pub(crate) struct TerminalSchemeChoice {
+    pub path: String,
+    pub label: String,
+    pub available: bool,
+}
+
+/// Appearance state mirrored into the Window menu checkmarks: theme mode,
+/// custom terminal schemes, and the bold-text toggle.
+#[derive(Clone, Default)]
+pub(crate) struct TerminalAppearanceState {
+    pub theme_mode: ThemeMode,
+    pub schemes: Vec<TerminalSchemeChoice>,
+    /// Selected scheme path; empty means the built-in scheme for the mode.
+    pub current_scheme_path: String,
+    pub bold_text: bool,
+}
+
 /// Custom top menu bar below the window title bar, plus its dropdown state.
 pub struct MenuBarView {
     height: f32,
@@ -377,6 +493,9 @@ pub struct MenuBarView {
     anim_seq: u64,
     /// Sessions listed under Session > Open Recent, newest first.
     recent: Vec<RecentSession>,
+    /// Appearance state mirrored into the Window menu checkmarks, pushed
+    /// by `MainView` whenever theme mode, scheme or bold text changes.
+    appearance: TerminalAppearanceState,
 }
 
 /// Bind a menu dropdown snapshot to the main window's top layer through
@@ -423,6 +542,7 @@ impl MenuBarView {
             open_menu: None,
             anim_seq: 0,
             recent: Vec::new(),
+            appearance: TerminalAppearanceState::default(),
         }
     }
 
@@ -436,12 +556,18 @@ impl MenuBarView {
         self.recent = recent;
     }
 
+    /// Replace the appearance state mirrored into the Window menu rows
+    /// (theme mode, custom terminal schemes, bold text).
+    pub(crate) fn set_terminal_appearance(&mut self, appearance: TerminalAppearanceState) {
+        self.appearance = appearance;
+    }
+
     /// Snapshot this menu (its rows plus the Open Recent rows) as the
     /// binding `MainView` mounts on the top layer (see `menu_popup`).
     fn dropdown_binding(&self, menu: usize) -> MenuDropdownBinding {
         MenuDropdownBinding::new(
             menu,
-            menu_row_specs(menu),
+            menu_row_specs(menu, &self.appearance),
             open_recent_specs(&self.recent),
             self.height,
             self.anim_seq,
@@ -477,7 +603,7 @@ impl Render for MenuBarView {
                 let _ = host.update(app, |this, cx| {
                     // Titles open and switch only on click; a title with no
                     // items yet (or the open one) closes instead.
-                    let no_items = menu_row_specs(idx).is_empty();
+                    let no_items = menu_row_specs(idx, &this.appearance).is_empty();
                     this.open_menu = if this.open_menu == Some(idx) || no_items {
                         None
                     } else {

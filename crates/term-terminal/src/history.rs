@@ -1,12 +1,15 @@
 //! Read-only system command history and in-memory frequency ranking.
 //!
 //! The terminal itself remains responsible for its own history file.  This
-//! module only reads the history belonging to the local shell and keeps the
-//! resulting counts in memory for the current TermX process.  In particular,
-//! it never writes a history file or a TermX persistence store.
+//! module only reads the history belonging to the session's shell — local
+//! history files for TTY sessions, and best-effort over a separate
+//! BatchMode ssh exec for SSH sessions — and keeps the resulting counts in
+//! memory for the current TermX process.  In particular, it never writes a
+//! history file or a TermX persistence store.
 
 use std::collections::HashSet;
 use std::fs;
+use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 
 use crate::model::{ConnectionProfile, TransportKind};
@@ -37,6 +40,18 @@ struct HistoryCommand {
 pub struct CommandHistory {
     commands: Vec<HistoryCommand>,
     next_sequence: u64,
+    /// Commands fetched asynchronously from a remote SSH host's history
+    /// files by the side-channel ssh exec, awaiting merge into `commands`.
+    /// The inner `None` means the fetch has not delivered yet; drained on
+    /// the next `record` / `drain_pending_remote`. An `Err` delivery means
+    /// the side channel was rejected (e.g. password-only servers) and the
+    /// in-band fetch through the live session may still deliver instead.
+    pending_remote: Option<Arc<Mutex<Option<Result<Vec<String>, String>>>>>,
+    /// A remote delivery (either channel) has been merged; the first one
+    /// wins so counts are never double-counted.
+    remote_fetch_done: bool,
+    /// The in-band fetch through the live session has been requested.
+    inband_requested: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,31 +61,118 @@ enum HistoryFormat {
 }
 
 impl CommandHistory {
-    /// Read the local shell's history without modifying it.
+    /// Read the session shell's history without modifying it.
     ///
-    /// Remote transports do not have access to the remote shell's filesystem,
-    /// so they start with an empty in-memory history rather than accidentally
-    /// presenting the local user's commands on a remote host.
+    /// TTY sessions read the local shell's history files. SSH sessions have
+    /// no local filesystem access to the remote shell's files, so they fetch
+    /// them best-effort over a separate BatchMode ssh exec on a background
+    /// thread (agent/key authentication only — the interactive session's
+    /// password is never stored or reused here) and merge the result on the
+    /// next record/refresh. When the side channel is rejected (password-only
+    /// servers), the UI instead requests an in-band fetch through the live
+    /// session (see `merge_remote_commands`). Any failure leaves an empty
+    /// in-memory history, as before; local commands are never presented on
+    /// a remote host.
     #[must_use]
     pub fn load(profile: &ConnectionProfile) -> Self {
         let mut history = Self::default();
-        if profile.transport != TransportKind::Tty {
-            return history;
-        }
-
-        let format = history_format(profile);
-        for path in history_paths(profile) {
-            // A history file is an input only.  Lossy decoding keeps a single
-            // invalid byte from hiding all other commands in the file.
-            let Ok(bytes) = fs::read(path) else {
-                continue;
-            };
-            let contents = String::from_utf8_lossy(&bytes);
-            for command in parse_history(&contents, format) {
-                history.add_loaded(command);
+        match profile.transport {
+            TransportKind::Tty => {
+                let format = history_format(profile);
+                for path in history_paths(profile) {
+                    // A history file is an input only.  Lossy decoding keeps a single
+                    // invalid byte from hiding all other commands in the file.
+                    let Ok(bytes) = fs::read(path) else {
+                        continue;
+                    };
+                    let contents = String::from_utf8_lossy(&bytes);
+                    for command in parse_history(&contents, format) {
+                        history.add_loaded(command);
+                    }
+                }
             }
+            TransportKind::Ssh => {
+                let pending = Arc::new(Mutex::new(None));
+                history.pending_remote = Some(Arc::clone(&pending));
+                let profile = profile.clone();
+                let _ = std::thread::Builder::new()
+                    .name("termx-remote-history".to_owned())
+                    .spawn(move || {
+                        let commands = fetch_remote_history(&profile);
+                        if let Ok(mut slot) = pending.lock() {
+                            *slot = Some(commands);
+                        }
+                    });
+            }
+            _ => {}
         }
         history
+    }
+
+    /// Merge asynchronously fetched remote commands, if delivery finished.
+    /// No-op while the fetch is still running or after it was drained. A
+    /// failed side-channel delivery only clears the pending slot, leaving
+    /// room for the in-band fetch to deliver instead.
+    pub fn drain_pending_remote(&mut self) {
+        if self.remote_fetch_done {
+            return;
+        }
+        let Some(pending) = self.pending_remote.clone() else {
+            return;
+        };
+        let fetched = match pending.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => None,
+        };
+        match fetched {
+            Some(Ok(commands)) => self.merge_remote_commands(commands),
+            Some(Err(_)) => {
+                self.pending_remote = None;
+            }
+            None => {}
+        }
+    }
+
+    /// Whether a remote delivery (side channel or in-band) has merged.
+    #[must_use]
+    pub fn remote_fetch_done(&self) -> bool {
+        self.remote_fetch_done
+    }
+
+    /// Whether the side-channel fetch has finished (delivered or failed).
+    #[must_use]
+    pub fn side_fetch_exhausted(&self) -> bool {
+        self.pending_remote.is_none()
+    }
+
+    /// Whether an in-band fetch through the live session was requested.
+    #[must_use]
+    pub fn inband_requested(&self) -> bool {
+        self.inband_requested
+    }
+
+    /// Record that the in-band fetch through the live session was requested.
+    pub fn note_inband_requested(&mut self) {
+        self.inband_requested = true;
+    }
+
+    /// Merge commands delivered by a remote fetch (either channel). The
+    /// first delivery wins; later deliveries are ignored so frequency
+    /// counts are never double-counted.
+    pub fn merge_remote_commands(&mut self, commands: Vec<String>) {
+        if self.remote_fetch_done {
+            return;
+        }
+        self.remote_fetch_done = true;
+        self.pending_remote = None;
+        let merged = commands.len();
+        for command in commands {
+            self.add_loaded(command);
+        }
+        log::info!(
+            "merged {merged} remote history commands ({} in history now)",
+            self.commands.len()
+        );
     }
 
     /// Build a history from already parsed commands.  This is also useful for
@@ -91,6 +193,7 @@ impl CommandHistory {
     /// Record a command executed in this TermX process.  The count is deliberately
     /// memory-only; the shell remains responsible for its own history persistence.
     pub fn record(&mut self, command: &str) {
+        self.drain_pending_remote();
         if !is_insertable_command(command) {
             return;
         }
@@ -236,6 +339,118 @@ fn history_paths(profile: &ConnectionProfile) -> Vec<PathBuf> {
         push(home.join(relative));
     }
     paths
+}
+
+/// Fetch command history from a remote SSH host with a one-shot,
+/// non-interactive ssh exec. Returns an empty vec on any failure (unknown
+/// host key, password-only authentication, unreachable host, non-POSIX
+/// remote shell). The history files are only read, never modified.
+fn fetch_remote_history(profile: &ConnectionProfile) -> Result<Vec<String>, String> {
+    if profile.host.trim().is_empty() {
+        return Err("empty SSH host".to_owned());
+    }
+    // The side channel races the interactive session: on a first connection
+    // the host key is only trusted (and written to known_hosts) after the
+    // user answers the confirmation dialog, so early attempts can fail with
+    // "Host key verification failed". Retry a few times over ~20 seconds;
+    // a successful exec (even with no history files present) stops the loop.
+    let mut last_error = "remote history fetch failed".to_owned();
+    for delay_secs in [0_u64, 5, 15] {
+        if delay_secs > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+        }
+        match try_fetch_remote_history(profile) {
+            Ok(commands) => return Ok(commands),
+            Err(error) => {
+                log::warn!("remote history fetch failed: {error}");
+                last_error = error;
+            }
+        }
+    }
+    Err(last_error)
+}
+
+fn try_fetch_remote_history(profile: &ConnectionProfile) -> Result<Vec<String>, String> {
+    if profile.host.trim().is_empty() {
+        return Err("empty SSH host".to_owned());
+    }
+    let port = if profile.port == 0 { 22 } else { profile.port };
+    let destination = if profile.username.is_empty() {
+        profile.host.clone()
+    } else {
+        format!("{}@{}", profile.username, profile.host)
+    };
+    // Section markers split the concatenated files so each parses with its
+    // own format; `tail` bounds the output. BatchMode guarantees ssh never
+    // stops to prompt (host key or password) in this side channel.
+    const REMOTE_SCRIPT: &str = "echo __TERMX_HISTORY__:$HOME/.bash_history; tail -n 5000 $HOME/.bash_history 2>/dev/null; echo __TERMX_HISTORY__:$HOME/.zsh_history; tail -n 5000 $HOME/.zsh_history 2>/dev/null; echo __TERMX_HISTORY__:$HOME/.local/share/fish/fish_history; tail -n 5000 $HOME/.local/share/fish/fish_history 2>/dev/null; echo __TERMX_HISTORY__:$HOME/.sh_history; tail -n 5000 $HOME/.sh_history 2>/dev/null";
+    let output = std::process::Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-p",
+            &port.to_string(),
+            "--",
+            &destination,
+            REMOTE_SCRIPT,
+        ])
+        .output()
+        .map_err(|e| format!("cannot run ssh: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = stderr
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("ssh exited unsuccessfully");
+        return Err(first.trim().chars().take(300).collect());
+    }
+    Ok(parse_remote_history(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Split the marker-delimited remote history output into per-file sections
+/// and parse each with its own format. Anything before the first marker
+/// (MOTD and similar banners) is ignored.
+pub(crate) fn parse_remote_history(contents: &str) -> Vec<String> {
+    const MARKER: &str = "__TERMX_HISTORY__:";
+    let mut commands = Vec::new();
+    let mut section: Option<HistoryFormat> = None;
+    let mut text = String::new();
+    for line in contents.lines() {
+        // Printed marker lines open a section. They can be glued to a
+        // preceding prompt on the same line, so search the line instead
+        // of requiring a prefix match. Echoed-input artifacts must not
+        // open one: the typed script line (marker preceded by `echo `)
+        // and its wrapped fragments (the remainder still holds the
+        // unexpanded `$HOME` / `;` separators, unlike a printed path).
+        if let Some(marker_at) = line.find(MARKER) {
+            let before = &line[..marker_at];
+            let path = &line[marker_at + MARKER.len()..];
+            if before.ends_with("echo ") || path.contains('$') || path.contains(';') {
+                continue;
+            }
+            if let Some(format) = section {
+                commands.extend(parse_history(&text, format));
+                text.clear();
+            }
+            let path = path.trim_end();
+            section = Some(if path.ends_with("fish_history") {
+                HistoryFormat::Fish
+            } else {
+                HistoryFormat::Lines
+            });
+            continue;
+        }
+        if section.is_some() {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    if let Some(format) = section {
+        commands.extend(parse_history(&text, format));
+    }
+    commands
 }
 
 /// Parse the line-oriented Bash/Zsh formats and Fish's YAML-like history.
@@ -390,5 +605,56 @@ mod tests {
         let history = CommandHistory::from_commands(["echo one\necho two", "ls"]);
         assert_eq!(history.suggestions("", 5).len(), 1);
         assert_eq!(history.suggestions("", 5)[0].command, "ls");
+    }
+
+    #[test]
+    fn remote_history_sections_parse_by_file_format() {
+        let text = "motd noise\n__TERMX_HISTORY__:/home/u/.bash_history\ngit status\n#1700000000\nls -la\n__TERMX_HISTORY__:/home/u/.local/share/fish/fish_history\n- cmd: cargo build\n";
+        assert_eq!(
+            parse_remote_history(text),
+            vec![
+                "git status".to_owned(),
+                "ls -la".to_owned(),
+                "cargo build".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn drain_pending_remote_merges_exactly_once() {
+        let mut history = CommandHistory::default();
+        history.pending_remote = Some(Arc::new(Mutex::new(Some(Ok(vec!["cargo test".to_owned()])))));
+        history.drain_pending_remote();
+        assert_eq!(history.suggestions("", 5)[0].command, "cargo test");
+        history.drain_pending_remote();
+        assert_eq!(history.suggestions("", 5)[0].uses, 1);
+    }
+
+    #[test]
+    fn side_failure_leaves_room_for_inband_delivery() {
+        let mut history = CommandHistory::default();
+        history.pending_remote = Some(Arc::new(Mutex::new(Some(Err(
+            "Permission denied".to_owned(),
+        )))));
+        history.drain_pending_remote();
+        assert!(!history.remote_fetch_done());
+        assert!(history.side_fetch_exhausted());
+
+        history.merge_remote_commands(vec!["docker ps".to_owned()]);
+        assert!(history.remote_fetch_done());
+        // A later duplicate delivery (either channel) must not double-count.
+        history.merge_remote_commands(vec!["docker ps".to_owned()]);
+        assert_eq!(history.suggestions("", 5)[0].uses, 1);
+    }
+
+    #[test]
+    fn remote_history_ignores_echoed_script_and_tolerates_glued_markers() {
+        // The captured in-band stream starts with the echoed fetch script;
+        // printed markers may be glued to the prompt on the same line.
+        let text = "echo __TERMX_HISTORY__:$HOME/.bash_history; tail -n 5000 $HOME/.bash_history 2>/dev/null; echo __TERMX_HISTORY__:$HOME/.zsh_history\nuser@host:~$ __TERMX_HISTORY__:/home/u/.bash_history\ngit status\nls -la\n__TERMX_HISTORY__:/home/u/.zsh_history\n";
+        assert_eq!(
+            parse_remote_history(text),
+            vec!["git status".to_owned(), "ls -la".to_owned()]
+        );
     }
 }

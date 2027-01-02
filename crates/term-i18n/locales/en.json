@@ -202,11 +202,13 @@
     "view": "View",
     "window": "Window",
     "window_option": {
+      "bold_text": "Bold text",
       "close_window": "Close Window",
       "new_window": "New Window",
       "next_window": "Next Window",
       "previous_window": "Previous Window",
       "rename_window": "Rename Window...",
+      "terminal_scheme_default": "Default terminal scheme",
       "window_item": "Window {index}"
     },
     "session_option": {
@@ -277,6 +279,10 @@
       "pane_menu": "Pane menu",
       "refresh": "Refresh terminal"
     }
+  },
+  "terminal_scheme": {
+    "invalid": "Invalid terminal color scheme: {error}",
+    "switched": "Terminal color scheme: {scheme}"
   },
   "theme": {
     "dark": "Dark",

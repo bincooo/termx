@@ -919,6 +919,7 @@ impl TerminalInputState {
         {
             return false;
         }
+        self.history.drain_pending_remote();
         self.suggestions = self
             .history
             .suggestions(&self.command, HISTORY_SUGGESTION_LIMIT);
@@ -1071,6 +1072,9 @@ pub struct TerminalView {
     pub focus_handle: FocusHandle,
     font_size_px: f32,
     pub(crate) font_family: SharedString,
+    /// Whether bold cells use the bold font weight. Bold never alters the
+    /// cell colour (see the terminal engine), matching the gpui branch.
+    render_bold: bool,
     /// Native IME composition, kept separate from the terminal snapshot.
     marked_text: String,
     /// Focus subscriptions need a Window, so install them on the first render.
@@ -1143,6 +1147,7 @@ impl TerminalView {
             focus_handle,
             font_size_px: font_size_px.clamp(10.0, 24.0),
             font_family: SharedString::from("DejaVu Sans Mono"),
+            render_bold: true,
             marked_text: String::new(),
             focus_listeners_installed: false,
             auth_prompts: VecDeque::new(),
@@ -1204,7 +1209,30 @@ impl TerminalView {
                     SessionEvent::AuthPromptResolved(id) => {
                         self.auth_prompts.retain(|pending| pending.id != id);
                     }
+                    SessionEvent::RemoteHistoryLoaded(commands) => {
+                        tab.input.history.merge_remote_commands(commands);
+                    }
                     _ => {}
+                }
+            }
+            // Remote history (SSH/TCP/Telnet/Serial): request the in-band
+            // fetch through this live session as soon as the session is
+            // online. For SSH it races the side-channel ssh exec; the
+            // first delivery wins and the other is ignored, so counts are
+            // never doubled. The worker writes the fetch script only once
+            // the shell prompt is idle (and, for SSH, authentication has
+            // completed), so requesting early is safe.
+            // `note_inband_requested` makes it a one-shot attempt per tab.
+            // TTY tabs are excluded: they already read the local shell's
+            // history files directly.
+            if tab.profile.transport != TransportKind::Tty {
+                tab.input.history.drain_pending_remote();
+                if !tab.input.history.remote_fetch_done()
+                    && !tab.input.history.inband_requested()
+                    && tab.session.state() == SessionState::Online
+                    && tab.session.request_remote_history_fetch()
+                {
+                    tab.input.history.note_inband_requested();
                 }
             }
         }
@@ -1329,6 +1357,15 @@ impl TerminalView {
     pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
         self.font_size_px = size.clamp(10.0, 24.0);
         cx.notify();
+    }
+
+    /// Enable or disable bold glyph weight for bold cells. Mirrors the gpui
+    /// branch's `set_render_bold`; the colour of bold cells is unaffected.
+    pub fn set_render_bold(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.render_bold != enabled {
+            self.render_bold = enabled;
+            cx.notify();
+        }
     }
 
     /// Title for a newly opened tab: the base title when no open tab uses
@@ -2842,9 +2879,13 @@ impl Render for TerminalView {
                 weight: FontWeight::NORMAL,
                 style: gpui::FontStyle::Normal,
             };
-            let bold_terminal_font = gpui::Font {
-                weight: FontWeight::BOLD,
-                ..terminal_font.clone()
+            let bold_terminal_font = if self.render_bold {
+                gpui::Font {
+                    weight: FontWeight::BOLD,
+                    ..terminal_font.clone()
+                }
+            } else {
+                terminal_font.clone()
             };
             let font_id = window.text_system().resolve_font(&terminal_font);
             let cell_width = window
