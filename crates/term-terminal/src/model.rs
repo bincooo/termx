@@ -1,8 +1,10 @@
 //! Transport-independent connection metadata.
 //!
-//! A connection profile describes where bytes come from.  It deliberately does
-//! not contain credentials: authentication is handled by the transport when a
-//! session is opened.
+//! A connection profile describes where bytes come from and how to
+//! authenticate.  Passwords saved through the Explorer form are stored in
+//! the profile (and therefore in the workspace store) by explicit user
+//! choice; transports use them only to answer authentication prompts and
+//! never log them.
 
 use std::path::{Path, PathBuf};
 
@@ -117,6 +119,139 @@ impl Default for SerialSettings {
     }
 }
 
+/// SSH authentication method selected in the Explorer form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SshAuthMethod {
+    /// ssh defaults: agent/default keys first, then password prompts.
+    #[default]
+    Auto,
+    /// Public-key authentication via ssh-agent / default key files.
+    Agent,
+    /// Password (or keyboard-interactive password) authentication.
+    Password,
+    /// One specific private-key file.
+    PrivateKey,
+    /// Keyboard-interactive authentication only.
+    KeyboardInteractive,
+    /// GSSAPI (Kerberos) authentication.
+    Gssapi,
+}
+
+impl SshAuthMethod {
+    /// Stable string form used by the Explorer draft.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Agent => "agent",
+            Self::Password => "password",
+            Self::PrivateKey => "private-key",
+            Self::KeyboardInteractive => "keyboard-interactive",
+            Self::Gssapi => "gssapi",
+        }
+    }
+
+    /// Parse the Explorer draft string; unknown values mean `Auto`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "agent" => Self::Agent,
+            "password" => Self::Password,
+            "private-key" => Self::PrivateKey,
+            "keyboard-interactive" => Self::KeyboardInteractive,
+            "gssapi" => Self::Gssapi,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Proxy / jump-host choice selected in the Explorer form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyKind {
+    /// Connect directly.
+    #[default]
+    None,
+    /// Use a globally configured proxy (not yet applied to sessions).
+    Global,
+    /// SOCKS5 proxy (settings persisted; connection application pending).
+    Socks5,
+    /// HTTP CONNECT proxy (settings persisted; application pending).
+    HttpConnect,
+    /// Chain through SSH jump hosts.
+    JumpHost,
+}
+
+impl ProxyKind {
+    /// Stable string form used by the Explorer draft.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Global => "global",
+            Self::Socks5 => "socks5",
+            Self::HttpConnect => "http-connect",
+            Self::JumpHost => "jump-host",
+        }
+    }
+
+    /// Parse the Explorer draft string; unknown values mean `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "global" => Self::Global,
+            "socks5" => Self::Socks5,
+            "http-connect" => Self::HttpConnect,
+            "jump-host" => Self::JumpHost,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Proxy settings from the Explorer form. Credentials were previously
+/// view-state only; they now persist with the profile, although SOCKS5 /
+/// HTTP proxies are not yet applied to live connections.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxySettings {
+    #[serde(default)]
+    pub kind: ProxyKind,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    /// Whether `password` is saved at all (Explorer "remember" toggle).
+    #[serde(default)]
+    pub remember_password: bool,
+}
+
+/// One SSH jump hop, in connect order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JumpHostSettings {
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub auth_method: SshAuthMethod,
+    #[serde(default)]
+    pub private_key: Option<PathBuf>,
+    #[serde(default)]
+    pub password: String,
+    /// Explorer profile this hop was mirrored from at save time, if any.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// A saved or transient connection description.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionProfile {
@@ -134,10 +269,33 @@ pub struct ConnectionProfile {
     /// for profiles saved before folders existed) is the top level.
     #[serde(default)]
     pub folder_id: Option<String>,
+    /// SSH authentication method (Explorer form).
+    #[serde(default)]
+    pub auth_method: SshAuthMethod,
+    /// Saved login password for SSH / Telnet / TCP / Serial. Empty means
+    /// none saved. SSH uses it to answer the first password prompt;
+    /// other transports currently only round-trip it through the form.
+    #[serde(default)]
+    pub password: String,
+    /// Private-key file for the `PrivateKey` SSH auth method.
+    #[serde(default)]
+    pub private_key: Option<PathBuf>,
+    /// Proxy / jump-host settings (Explorer form).
+    #[serde(default)]
+    pub proxy: ProxySettings,
+    /// Jump hosts in connect order; used when `proxy.kind` is `JumpHost`.
+    #[serde(default)]
+    pub jump_hosts: Vec<JumpHostSettings>,
+    /// Local-echo toggle (Explorer form).
+    #[serde(default)]
+    pub local_echo: bool,
+    /// SFTP file-browser toggle (Explorer form), default on.
+    #[serde(default = "default_true")]
+    pub sftp_enabled: bool,
 }
 
 impl ConnectionProfile {
-    /// Construct the local shell profile without reading or storing secrets.
+    /// Construct the transient local shell profile for ad-hoc TTY tabs.
     #[must_use]
     pub fn local() -> Self {
         #[cfg(not(windows))]
@@ -174,6 +332,13 @@ impl ConnectionProfile {
             initial_cwd,
             serial: SerialSettings::default(),
             folder_id: None,
+            auth_method: SshAuthMethod::Auto,
+            password: String::new(),
+            private_key: None,
+            proxy: ProxySettings::default(),
+            jump_hosts: Vec::new(),
+            local_echo: false,
+            sftp_enabled: true,
         }
     }
 
@@ -185,6 +350,30 @@ impl ConnectionProfile {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or("xterm-256color")
+    }
+
+    /// Comma-separated `-J` destination spec for the saved jump hosts,
+    /// in connect order. Empty when no hops are saved; callers check
+    /// `proxy.kind == ProxyKind::JumpHost` before applying it.
+    #[must_use]
+    pub fn jump_hosts_spec(&self) -> String {
+        self.jump_hosts
+            .iter()
+            .map(|hop| {
+                let port = if hop.port == 0 { 22 } else { hop.port };
+                let host = if hop.host.contains(':') && !hop.host.starts_with('[') {
+                    format!("[{}]", hop.host)
+                } else {
+                    hop.host.clone()
+                };
+                if hop.username.is_empty() {
+                    format!("{host}:{port}")
+                } else {
+                    format!("{}@{host}:{port}", hop.username)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     /// A credential-free label suitable for a tab or status bar.

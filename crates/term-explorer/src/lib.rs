@@ -8,5 +8,5 @@ mod model;
 
 pub use model::{
     CONNECTIONS_FORM_ID, CONNECTIONS_KEY, FAVORITES_KEY, FOLDERS_KEY, ConnectionDraft,
-    ExplorerError, ExplorerModel, SessionFolder, blank_profile, default_port,
+    ExplorerError, ExplorerModel, JumpHostDraft, SessionFolder, blank_profile, default_port,
 };

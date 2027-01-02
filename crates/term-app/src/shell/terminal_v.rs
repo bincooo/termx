@@ -28,7 +28,7 @@ use term_i18n::{i18n, i18n_args};
 use term_theme::{TerminalScheme, Theme};
 use term_terminal::{
     AuthPromptKind, CommandHistory, ConnectionProfile, HISTORY_SUGGESTION_LIMIT, HistorySuggestion,
-    SessionEvent, SessionState,
+    ProxyKind, SessionEvent, SessionState,
     TerminalGridSize, TerminalMouseButton, TerminalMouseEvent, TerminalMouseEventKind,
     TerminalSelectionPoint, TerminalSelectionRange, TerminalSession, TerminalSnapshot, TerminalRow,
     TransportKind,
@@ -1193,18 +1193,35 @@ impl TerminalView {
             while let Ok(event) = tab.events.try_recv() {
                 match event {
                     SessionEvent::AuthPrompt(prompt) => {
-                        self.auth_prompts.push_back(PendingAuthPrompt {
-                            id: prompt.id,
-                            tab_id: tab.id,
-                            session: tab.session.clone(),
-                            endpoint: session_endpoint(&tab.profile),
-                            kind: prompt.kind,
-                            message: prompt.message,
-                            attempt: prompt.attempt,
-                            host: prompt.host,
-                            algorithm: prompt.algorithm,
-                            fingerprint: prompt.fingerprint,
-                        });
+                        // A saved SSH password answers the first password
+                        // prompt directly instead of opening the dialog; a
+                        // rejected attempt (attempt > 1) falls back to the
+                        // dialog so a stale saved password cannot loop.
+                        // Never auto-answer through a jump chain, where the
+                        // prompt may belong to a hop rather than this host.
+                        let use_saved_password = !tab.profile.password.is_empty()
+                            && prompt.kind == AuthPromptKind::Password
+                            && prompt.attempt <= 1
+                            && tab.profile.proxy.kind != ProxyKind::JumpHost;
+                        let answered = use_saved_password
+                            && tab.session.respond_auth_prompt(
+                                prompt.id,
+                                Some(tab.profile.password.clone()),
+                            );
+                        if !answered {
+                            self.auth_prompts.push_back(PendingAuthPrompt {
+                                id: prompt.id,
+                                tab_id: tab.id,
+                                session: tab.session.clone(),
+                                endpoint: session_endpoint(&tab.profile),
+                                kind: prompt.kind,
+                                message: prompt.message,
+                                attempt: prompt.attempt,
+                                host: prompt.host,
+                                algorithm: prompt.algorithm,
+                                fingerprint: prompt.fingerprint,
+                            });
+                        }
                     }
                     SessionEvent::AuthPromptResolved(id) => {
                         self.auth_prompts.retain(|pending| pending.id != id);

@@ -1,7 +1,7 @@
 //! Unified terminal sessions backed by `alacritty_terminal`.
 //!
 //! The crate contains only transport-independent core logic:
-//! - [`model`]: credential-free connection profiles for all transports;
+//! - [`model`]: connection profiles for all transports;
 //! - [`engine`]: Alacritty parsing and immutable snapshots;
 //! - [`session`] / [`transport`]: background I/O and shared session state.
 //!
@@ -20,8 +20,8 @@ pub use engine::{
 };
 pub use history::{CommandHistory, HISTORY_SUGGESTION_LIMIT, HistorySuggestion};
 pub use model::{
-    ConnectionProfile, SerialDataBits, SerialFlowControl, SerialParity, SerialSettings,
-    SerialStopBits, TransportKind,
+    ConnectionProfile, JumpHostSettings, ProxyKind, ProxySettings, SerialDataBits,
+    SerialFlowControl, SerialParity, SerialSettings, SerialStopBits, SshAuthMethod, TransportKind,
 };
 pub use mouse::{
     TerminalMouseButton, TerminalMouseEvent, TerminalMouseEventKind, TerminalMouseMode,

@@ -12,7 +12,7 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 
-use crate::model::{ConnectionProfile, TransportKind};
+use crate::model::{ConnectionProfile, ProxyKind, SshAuthMethod, TransportKind};
 
 /// The maximum number of commands shown by the terminal history dropdown.
 pub const HISTORY_SUGGESTION_LIMIT: usize = 5;
@@ -384,19 +384,41 @@ fn try_fetch_remote_history(profile: &ConnectionProfile) -> Result<Vec<String>, 
     // own format; `tail` bounds the output. BatchMode guarantees ssh never
     // stops to prompt (host key or password) in this side channel.
     const REMOTE_SCRIPT: &str = "echo __TERMX_HISTORY__:$HOME/.bash_history; tail -n 5000 $HOME/.bash_history 2>/dev/null; echo __TERMX_HISTORY__:$HOME/.zsh_history; tail -n 5000 $HOME/.zsh_history 2>/dev/null; echo __TERMX_HISTORY__:$HOME/.local/share/fish/fish_history; tail -n 5000 $HOME/.local/share/fish/fish_history 2>/dev/null; echo __TERMX_HISTORY__:$HOME/.sh_history; tail -n 5000 $HOME/.sh_history 2>/dev/null";
-    let output = std::process::Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-p",
-            &port.to_string(),
-            "--",
-            &destination,
-            REMOTE_SCRIPT,
-        ])
-        .output()
+    let mut args: Vec<String> = vec![
+        "-o".to_owned(),
+        "BatchMode=yes".to_owned(),
+        "-o".to_owned(),
+        "ConnectTimeout=10".to_owned(),
+        "-p".to_owned(),
+        port.to_string(),
+    ];
+    // A saved private key is the one saved credential a BatchMode exec can
+    // reuse; passwords cannot be answered here, so password hosts still
+    // rely on the in-band fetch through the live session.
+    if profile.auth_method == SshAuthMethod::PrivateKey
+        && let Some(key) = profile
+            .private_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+    {
+        args.push("-i".to_owned());
+        args.push(key.to_string_lossy().into_owned());
+        args.push("-o".to_owned());
+        args.push("IdentitiesOnly=yes".to_owned());
+        args.push("-o".to_owned());
+        args.push("PreferredAuthentications=publickey".to_owned());
+    }
+    if profile.proxy.kind == ProxyKind::JumpHost {
+        let jumps = profile.jump_hosts_spec();
+        if !jumps.is_empty() {
+            args.push("-J".to_owned());
+            args.push(jumps);
+        }
+    }
+    args.push("--".to_owned());
+    args.push(destination);
+    args.push(REMOTE_SCRIPT.to_owned());
+    let output = std::process::Command::new("ssh").args(&args).output()
         .map_err(|e| format!("cannot run ssh: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

@@ -17,8 +17,8 @@ use async_channel::{Receiver, TryRecvError};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::model::{
-    ConnectionProfile, SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits,
-    TransportKind,
+    ConnectionProfile, ProxyKind, SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits,
+    SshAuthMethod, TransportKind,
 };
 use crate::engine::TerminalGridSize;
 
@@ -190,6 +190,56 @@ fn open_ssh(profile: &ConnectionProfile, size: TerminalGridSize) -> Result<Trans
     command.arg("SendEnv=COLORTERM");
     command.arg("-o");
     command.arg("SetEnv=COLORTERM=truecolor");
+    // Explorer-saved authentication choices. `Auto` keeps ssh defaults.
+    // A saved password is not passed on the command line (ssh has no such
+    // option); the session answers the first password prompt with it
+    // instead (see `terminal_v.rs`). SOCKS5/HTTP proxy settings are
+    // persisted but not yet applied — they need a ProxyCommand helper
+    // that is out of scope here.
+    match profile.auth_method {
+        SshAuthMethod::Auto => {}
+        SshAuthMethod::Agent => {
+            command.arg("-o");
+            command.arg("PreferredAuthentications=publickey");
+        }
+        SshAuthMethod::Password => {
+            command.arg("-o");
+            command.arg("PreferredAuthentications=password,keyboard-interactive");
+            command.arg("-o");
+            command.arg("PubkeyAuthentication=no");
+        }
+        SshAuthMethod::PrivateKey => {
+            if let Some(key) = profile
+                .private_key
+                .as_deref()
+                .filter(|key| !key.is_empty())
+            {
+                command.arg("-i");
+                command.arg(key);
+            }
+            command.arg("-o");
+            command.arg("IdentitiesOnly=yes");
+            command.arg("-o");
+            command.arg("PreferredAuthentications=publickey");
+        }
+        SshAuthMethod::KeyboardInteractive => {
+            command.arg("-o");
+            command.arg("PreferredAuthentications=keyboard-interactive");
+            command.arg("-o");
+            command.arg("PubkeyAuthentication=no");
+        }
+        SshAuthMethod::Gssapi => {
+            command.arg("-o");
+            command.arg("PreferredAuthentications=gssapi-with-mic");
+        }
+    }
+    if profile.proxy.kind == ProxyKind::JumpHost {
+        let jumps = profile.jump_hosts_spec();
+        if !jumps.is_empty() {
+            command.arg("-J");
+            command.arg(jumps);
+        }
+    }
     command.arg("-p");
     command.arg(port.to_string());
     command.arg("--");

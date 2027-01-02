@@ -20,9 +20,10 @@
 //! method needs. Telnet, raw TCP services and serial consoles have
 //! no protocol authentication — the remote login program prompts,
 //! so their forms carry username/password prompt-response login
-//! rows (one password editor per transport, view-state only like
-//! the SSH password; actually sending them on prompt match is a
-//! future transport feature, as in SecureCRT's logon actions).
+//! rows (one password editor per transport, persisted with the
+//! profile like the SSH password; actually sending them on prompt
+//! match for Telnet/TCP/Serial is a future transport feature, as in
+//! SecureCRT's logon actions).
 //!
 //! Component provenance, in the order they were consulted:
 //!
@@ -56,20 +57,23 @@
 //! edit mode: prefills from the profile, locks the transport tabs,
 //! and saves back to that profile in place (no new terminal opens).
 //!
-//! Persisted today: label, host/device, port, shell (blank = system
-//! default), TERM, username, the serial settings and the folder
-//! selection. View-state only (presented as designed, not yet
-//! stored — this branch's profile model is credential-free and has
-//! no proxy/echo concepts): authentication method, login passwords,
-//! private-key path, proxy kind and credentials, jump hosts, local
-//! echo and the SFTP toggle. "Test proxy" is likewise a stub.
+//! Persisted with the profile: label, host/device, port, shell
+//! (blank = system default), TERM, username, the serial settings,
+//! the folder selection, authentication method, login password,
+//! private-key path, proxy kind and credentials (the proxy password
+//! only when its "remember" toggle is set), jump hosts, local echo
+//! and the SFTP toggle. SSH connections apply the authentication
+//! method, private-key path and jump hosts, and a saved SSH password
+//! answers the first password prompt instead of opening the dialog.
+//! "Test proxy" remains a stub, and SOCKS5/HTTP proxy credentials
+//! are not yet applied to live connections.
 
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ParentElement, Pixels, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, WindowOptions, div, px, size,
 };
-use term_explorer::{ConnectionDraft, ExplorerError, default_port};
+use term_explorer::{ConnectionDraft, ExplorerError, JumpHostDraft, default_port};
 use term_i18n::i18n;
 use term_terminal::{ConnectionProfile, TransportKind};
 use term_ui::buttons::{Button, ButtonVariant, segmented_group, segmented_option};
@@ -128,9 +132,9 @@ pub(in crate::shell) fn with_explorer_props_options(
     )
 }
 
-/// SSH authentication presentation choices, in menu order. View state
-/// only on this branch (see the module docs); the value strings
-/// round-trip through the select menu.
+/// SSH authentication choices, in menu order. Persisted with the
+/// profile; the value strings round-trip through the select menu
+/// and the draft/model layers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AuthMethod {
     /// Agent keys, then a key file, then a password.
@@ -210,7 +214,8 @@ impl AuthMethod {
     }
 }
 
-/// Proxy presentation choices. View state only on this branch.
+/// Proxy presentation choices, persisted with the profile. Only
+/// `JumpHost` is applied to SSH connections today.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ProxyKind {
     /// Connect directly.
@@ -250,6 +255,28 @@ impl ProxyKind {
 
     fn needs_credentials(self) -> bool {
         matches!(self, Self::Socks5 | Self::HttpConnect)
+    }
+
+    /// Stable string form used by the draft/model layers.
+    fn value(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Global => "global",
+            Self::Socks5 => "socks5",
+            Self::HttpConnect => "http-connect",
+            Self::JumpHost => "jump-host",
+        }
+    }
+
+    /// Parse the draft string; unknown values mean `None`.
+    fn from_value(value: &str) -> Self {
+        match value {
+            "global" => Self::Global,
+            "socks5" => Self::Socks5,
+            "http-connect" => Self::HttpConnect,
+            "jump-host" => Self::JumpHost,
+            _ => Self::None,
+        }
     }
 }
 
@@ -309,14 +336,17 @@ const TAB_ORDER: [TransportKind; 5] = [
     TransportKind::Tty,
 ];
 
-/// One SSH jump hop as held by the form (view state only). Hops added
-/// from an Explorer SSH profile mirror it and are not editable.
+/// One SSH jump hop as held by the form, persisted with the profile.
+/// Hops added from an Explorer SSH profile mirror it and are not
+/// editable.
 #[derive(Clone, Debug)]
 struct JumpHop {
     host: String,
     port: u16,
     username: String,
     auth: AuthMethod,
+    private_key: String,
+    password: String,
     from_profile: bool,
     profile_id: Option<String>,
 }
@@ -359,20 +389,20 @@ pub struct ExplorerPropsView {
     editing_id: Option<String>,
     /// Localized validation message from the last failed save.
     error: Option<String>,
-    /// Authentication presentation choice (not persisted yet).
+    /// Authentication choice (persisted with the profile).
     auth: AuthMethod,
-    /// Proxy presentation choice (not persisted yet).
+    /// Proxy choice (persisted with the profile).
     proxy_kind: ProxyKind,
     /// Serial choices, as the raw draft strings the model validates.
     data_bits: String,
     parity: String,
     stop_bits: String,
     flow_control: String,
-    /// Local-echo toggle (view state only).
+    /// Local-echo toggle (persisted).
     local_echo: bool,
-    /// SFTP-file-browser toggle, default on (view state only).
+    /// SFTP-file-browser toggle, default on (persisted).
     sftp_enabled: bool,
-    /// "Remember proxy password" toggle (view state only).
+    /// "Remember proxy password" toggle: gates persisting the proxy password.
     proxy_remember: bool,
     /// Whether the last proxy test found the proxy host empty.
     proxy_host_error: bool,
@@ -382,7 +412,7 @@ pub struct ExplorerPropsView {
     serial_devices: Vec<String>,
     /// Serial discovery result message, shown under the scan button.
     serial_scan_message: String,
-    /// Jump hops in connect order (view state only).
+    /// Jump hops in connect order (persisted with the profile).
     hops: Vec<JumpHop>,
     /// Whether the inline custom-hop form is shown.
     jump_form_open: bool,
@@ -402,11 +432,11 @@ pub struct ExplorerPropsView {
     baud_rate: Entity<TextInput>,
     private_key: Entity<TextInput>,
     password: Entity<TextInput>,
-    /// Telnet login password (view state only; not persisted).
+    /// Telnet login password (persisted with the profile).
     telnet_password: Entity<TextInput>,
-    /// Raw TCP login password (view state only; not persisted).
+    /// Raw TCP login password (persisted with the profile).
     tcp_password: Entity<TextInput>,
-    /// Serial console login password (view state only; not persisted).
+    /// Serial console login password (persisted with the profile).
     serial_password: Entity<TextInput>,
     proxy_host: Entity<TextInput>,
     proxy_port: Entity<TextInput>,
@@ -496,9 +526,9 @@ impl ExplorerPropsView {
 
     /// Properties dialog for an existing profile: the same form
     /// prefilled from the profile, with the transport locked.
-    /// Saving updates the profile in place (see `save`); view-only
-    /// state (auth method, passwords, proxy, jumps…) starts blank,
-    /// exactly as for a new connection.
+    /// Saving updates the profile in place (see `save`); the
+    /// authentication, password, key, proxy and jump state is
+    /// prefilled from the saved profile too.
     pub fn with_profile(
         explorer: Entity<ExplorerView>,
         profile: ConnectionProfile,
@@ -534,6 +564,48 @@ impl ExplorerPropsView {
         view.parity = draft.parity.clone();
         view.stop_bits = draft.stop_bits.clone();
         view.flow_control = draft.flow_control.clone();
+        view.auth = AuthMethod::from_value(&draft.auth_method);
+        view.proxy_kind = ProxyKind::from_value(&draft.proxy_kind);
+        view.local_echo = draft.local_echo;
+        view.sftp_enabled = draft.sftp_enabled;
+        view.proxy_remember = draft.proxy_remember;
+        view.hops = draft
+            .jump_hosts
+            .iter()
+            .map(|hop| JumpHop {
+                host: hop.host.clone(),
+                port: hop
+                    .port
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .unwrap_or(22),
+                username: hop.username.clone(),
+                auth: AuthMethod::from_value(&hop.auth_method),
+                private_key: hop.private_key.clone(),
+                password: hop.password.clone(),
+                from_profile: hop.profile_id.is_some(),
+                profile_id: hop.profile_id.clone(),
+            })
+            .collect();
+        set_input(&view.private_key, &draft.private_key, cx);
+        match draft.transport {
+            TransportKind::Ssh => set_input(&view.password, &draft.password, cx),
+            TransportKind::Telnet => {
+                set_input(&view.telnet_password, &draft.password, cx)
+            }
+            TransportKind::Tcp => set_input(&view.tcp_password, &draft.password, cx),
+            TransportKind::Serial => {
+                set_input(&view.serial_password, &draft.password, cx)
+            }
+            TransportKind::Tty => {}
+        }
+        set_input(&view.proxy_host, &draft.proxy_host, cx);
+        if !draft.proxy_port.is_empty() {
+            set_input(&view.proxy_port, &draft.proxy_port, cx);
+        }
+        set_input(&view.proxy_username, &draft.proxy_username, cx);
+        set_input(&view.proxy_password, &draft.proxy_password, cx);
         view
     }
 
@@ -676,6 +748,12 @@ impl ExplorerPropsView {
                 port: if profile.port == 0 { 22 } else { profile.port },
                 username: profile.username.clone(),
                 auth: AuthMethod::Auto,
+                private_key: profile
+                    .private_key
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                password: profile.password.clone(),
                 from_profile: true,
                 profile_id: Some(profile.id.clone()),
             });
@@ -692,7 +770,8 @@ impl ExplorerPropsView {
         set_input(&self.jump_user, &hop.username, cx);
         set_input(&self.jump_host, &hop.host, cx);
         set_input(&self.jump_port, &hop.port.to_string(), cx);
-        set_input(&self.jump_password, "", cx);
+        set_input(&self.jump_password, &hop.password, cx);
+        set_input(&self.jump_private_key, &hop.private_key, cx);
         self.jump_auth = hop.auth;
         self.jump_editing = Some(index);
         self.jump_form_open = true;
@@ -730,6 +809,8 @@ impl ExplorerPropsView {
                 .unwrap_or(22),
             username: input_value(&self.jump_user, cx),
             auth: self.jump_auth,
+            private_key: input_value(&self.jump_private_key, cx),
+            password: input_value(&self.jump_password, cx),
             from_profile: false,
             profile_id: None,
         };
@@ -758,9 +839,11 @@ impl ExplorerPropsView {
         cx.notify();
     }
 
-    /// Read the current editors and selections into a draft.
-    /// Password, private-key, proxy, jump, echo and SFTP state is
-    /// intentionally not read into the profile (module docs).
+    /// Read the current editors and selections into a draft. All
+    /// form state — authentication, passwords, private key, proxy,
+    /// jumps, echo and SFTP toggles — is carried into the profile
+    /// and persisted (the proxy password only when its "remember"
+    /// toggle is set; that gating happens in `into_profile`).
     fn draft(&self, cx: &App) -> ConnectionDraft {
         let host = input_value(&self.host, cx);
         let shell_text = input_value(&self.shell, cx);
@@ -768,6 +851,15 @@ impl ExplorerPropsView {
             ConnectionDraft::blank(TransportKind::Tty).shell
         } else {
             shell_text
+        };
+        // One password editor per transport; only the selected
+        // transport's editor is shown, so read exactly that one.
+        let password = match self.transport {
+            TransportKind::Ssh => input_value(&self.password, cx),
+            TransportKind::Telnet => input_value(&self.telnet_password, cx),
+            TransportKind::Tcp => input_value(&self.tcp_password, cx),
+            TransportKind::Serial => input_value(&self.serial_password, cx),
+            TransportKind::Tty => String::new(),
         };
         ConnectionDraft {
             transport: self.transport,
@@ -794,6 +886,30 @@ impl ExplorerPropsView {
             flow_control: self.flow_control.clone(),
             term: input_value(&self.term, cx),
             folder_id: self.folder_id.clone(),
+            auth_method: self.auth.value().to_owned(),
+            password,
+            private_key: input_value(&self.private_key, cx),
+            proxy_kind: self.proxy_kind.value().to_owned(),
+            proxy_host: input_value(&self.proxy_host, cx),
+            proxy_port: input_value(&self.proxy_port, cx),
+            proxy_username: input_value(&self.proxy_username, cx),
+            proxy_password: input_value(&self.proxy_password, cx),
+            proxy_remember: self.proxy_remember,
+            jump_hosts: self
+                .hops
+                .iter()
+                .map(|hop| JumpHostDraft {
+                    host: hop.host.clone(),
+                    port: hop.port.to_string(),
+                    username: hop.username.clone(),
+                    auth_method: hop.auth.value().to_owned(),
+                    private_key: hop.private_key.clone(),
+                    password: hop.password.clone(),
+                    profile_id: hop.profile_id.clone(),
+                })
+                .collect(),
+            local_echo: self.local_echo,
+            sftp_enabled: self.sftp_enabled,
         }
     }
 

@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use term_persist::{FormData, Store};
 use term_terminal::{
-    ConnectionProfile, SerialDataBits, SerialFlowControl, SerialParity, SerialSettings,
-    SerialStopBits, TransportKind,
+    ConnectionProfile, JumpHostSettings, ProxyKind, ProxySettings, SerialDataBits,
+    SerialFlowControl, SerialParity, SerialSettings, SerialStopBits, SshAuthMethod,
+    TransportKind,
 };
 
 /// The form collection key used for the saved connection list.
@@ -46,6 +47,18 @@ pub enum ExplorerError {
     NotFound,
 }
 
+/// Raw jump-host form values, mirroring [`JumpHostSettings`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JumpHostDraft {
+    pub host: String,
+    pub port: String,
+    pub username: String,
+    pub auth_method: String,
+    pub private_key: String,
+    pub password: String,
+    pub profile_id: Option<String>,
+}
+
 /// Raw connection form values. Editors remain in the UI layer; this structure
 /// is the boundary between those editors and the connection model.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +81,26 @@ pub struct ConnectionDraft {
     pub term: String,
     /// Folder chosen in the form; `None` is the top level.
     pub folder_id: Option<String>,
+    /// SSH authentication method name (`auto`, `agent`, `password`,
+    /// `private-key`, `keyboard-interactive`, `gssapi`).
+    pub auth_method: String,
+    /// Login password for the selected transport (saved verbatim).
+    pub password: String,
+    /// Private-key file path for the `private-key` auth method.
+    pub private_key: String,
+    /// Proxy kind name (`none`, `global`, `socks5`, `http-connect`,
+    /// `jump-host`).
+    pub proxy_kind: String,
+    pub proxy_host: String,
+    pub proxy_port: String,
+    pub proxy_username: String,
+    /// Proxy password; only persisted when `proxy_remember` is set.
+    pub proxy_password: String,
+    pub proxy_remember: bool,
+    /// Jump hosts in connect order.
+    pub jump_hosts: Vec<JumpHostDraft>,
+    pub local_echo: bool,
+    pub sftp_enabled: bool,
 }
 
 impl ConnectionDraft {
@@ -118,6 +151,46 @@ impl ConnectionDraft {
             flow_control: flow_control.to_owned(),
             term: profile.term.clone().unwrap_or_default(),
             folder_id: profile.folder_id.clone(),
+            auth_method: profile.auth_method.as_str().to_owned(),
+            password: profile.password.clone(),
+            private_key: profile
+                .private_key
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            proxy_kind: profile.proxy.kind.as_str().to_owned(),
+            proxy_host: profile.proxy.host.clone(),
+            proxy_port: if profile.proxy.port == 0 {
+                String::new()
+            } else {
+                profile.proxy.port.to_string()
+            },
+            proxy_username: profile.proxy.username.clone(),
+            proxy_password: profile.proxy.password.clone(),
+            proxy_remember: profile.proxy.remember_password,
+            jump_hosts: profile
+                .jump_hosts
+                .iter()
+                .map(|hop| JumpHostDraft {
+                    host: hop.host.clone(),
+                    port: if hop.port == 0 {
+                        "22".to_owned()
+                    } else {
+                        hop.port.to_string()
+                    },
+                    username: hop.username.clone(),
+                    auth_method: hop.auth_method.as_str().to_owned(),
+                    private_key: hop
+                        .private_key
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    password: hop.password.clone(),
+                    profile_id: hop.profile_id.clone(),
+                })
+                .collect(),
+            local_echo: profile.local_echo,
+            sftp_enabled: profile.sftp_enabled,
         }
     }
 
@@ -126,7 +199,8 @@ impl ConnectionDraft {
         Self::from_profile(&blank_profile(kind))
     }
 
-    /// Validate and convert raw form values into a credential-free profile.
+    /// Validate and convert raw form values into a saved profile,
+    /// including the authentication / proxy / jump-host settings.
     pub fn into_profile(self) -> Result<ConnectionProfile, ExplorerError> {
         let kind = self.transport;
         let mut profile = blank_profile(kind);
@@ -198,6 +272,56 @@ impl ConnectionDraft {
             }
         }
 
+        profile.auth_method = SshAuthMethod::from_name(&self.auth_method);
+        // Passwords are saved verbatim (no trimming): trailing spaces can
+        // be intentional. The proxy password is the exception — it is
+        // only stored when the form's "remember" toggle is set.
+        profile.password = self.password.clone();
+        let private_key = self.private_key.trim().to_owned();
+        profile.private_key = (!private_key.is_empty()).then(|| PathBuf::from(private_key));
+        profile.proxy.kind = ProxyKind::from_name(&self.proxy_kind);
+        profile.proxy.host = self.proxy_host.trim().to_owned();
+        profile.proxy.port = parse_port(&self.proxy_port, 1080)?;
+        profile.proxy.username = self.proxy_username.trim().to_owned();
+        profile.proxy.remember_password = self.proxy_remember;
+        profile.proxy.password = if self.proxy_remember {
+            self.proxy_password.clone()
+        } else {
+            String::new()
+        };
+        profile.jump_hosts = self
+            .jump_hosts
+            .iter()
+            .filter_map(|hop| {
+                let host = hop.host.trim().to_owned();
+                if host.is_empty() {
+                    return None;
+                }
+                let private_key = hop.private_key.trim().to_owned();
+                Some(JumpHostSettings {
+                    host,
+                    port: hop
+                        .port
+                        .trim()
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|port| *port != 0)
+                        .unwrap_or(22),
+                    username: hop.username.trim().to_owned(),
+                    auth_method: SshAuthMethod::from_name(&hop.auth_method),
+                    private_key: (!private_key.is_empty())
+                        .then(|| PathBuf::from(private_key)),
+                    password: hop.password.clone(),
+                    profile_id: hop
+                        .profile_id
+                        .clone()
+                        .filter(|id| !id.trim().is_empty()),
+                })
+            })
+            .collect();
+        profile.local_echo = self.local_echo;
+        profile.sftp_enabled = self.sftp_enabled;
+
         if profile.name.is_empty() {
             let endpoint = profile.endpoint();
             profile.name = if endpoint.is_empty() {
@@ -239,6 +363,13 @@ pub fn blank_profile(kind: TransportKind) -> ConnectionProfile {
         initial_cwd: None,
         serial: SerialSettings::default(),
         folder_id: None,
+        auth_method: SshAuthMethod::Auto,
+        password: String::new(),
+        private_key: None,
+        proxy: ProxySettings::default(),
+        jump_hosts: Vec::new(),
+        local_echo: false,
+        sftp_enabled: true,
     }
 }
 
