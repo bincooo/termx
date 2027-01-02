@@ -1,10 +1,10 @@
 //! Numeric field chrome and pointer interaction. The host owns the form_values and commits.
 use crate::layout::h_stack;
-use super::{FORM_CARET_WIDTH, render_form_text};
+use super::{FORM_CARET_WIDTH, TextInput, render_form_text};
 use crate::layout::LayoutExt as _;
 use crate::primitives::{IconName, tinted_icon, with_tooltip};
 use crate::theme::to_hsla;
-use gpui::{App, Context, Div, ElementId, Entity, Hsla, FocusHandle, IntoElement, MouseButton, ParentElement, ScrollDelta,
+use gpui::{App, Context, Div, ElementId, Entity, Focusable, FocusHandle, Hsla, IntoElement, MouseButton, ParentElement, ScrollDelta,
     ScrollEvent, SharedString, Stateful, StatefulInteractiveElement, InteractiveElement, Styled,
     Window, div, px, prelude::FluentBuilder};
 use std::rc::Rc;
@@ -60,8 +60,18 @@ impl NumberInput {
             to_hsla(ui.caret), to_hsla(ui.control_focus));
         let value = editor(text, value);
         let action = Rc::new(action);
+        // The rail brightens while the field is focused or hovered;
+        // at a limit (min/max) — and whenever neither — it keeps the
+        // plain hover shade.
+        let rail_bg = if dark {
+            gpui::transparent_black()
+        } else if (focused || hover.is_some()) && !at_min && !at_max {
+            to_hsla(ui.control_bg)
+        } else {
+            to_hsla(ui.control_hover)
+        };
         let mut rail = number_stepper(if dark { 16.0 } else if press { 17.0 } else { 18.0 },
-            colors.line, if dark { gpui::transparent_black() } else { to_hsla(ui.control_hover) });
+            colors.line, rail_bg);
         for (part, suffix, icon, limit, sign) in [
             (NumberPart::Up, "up", IconName::StepperUp, at_max, 1),
             (NumberPart::Down, "dn", IconName::StepperDown, at_min, -1),
@@ -109,6 +119,7 @@ impl NumberInput {
             .w(px(width))
             .h(px(height))
             .bg(colors.background)
+            .text_color(colors.text)
             .border_1()
             .border_color(if focused || hover.is_some() { colors.focus } else { colors.line })
             .hover(move |s| s.border_color(colors.focus).bg(colors.hover_background))
@@ -143,9 +154,46 @@ impl NumberInput {
             } else if !press { return; }
             cx.stop_propagation();
         })).child(number_value_area()
-            .child(h_stack().flex_1().h_full().overflow_hidden().child(value))
+            .child(h_stack().flex_1().h_full().overflow_hidden().justify_end().child(value))
             .when_some(unit, |el, unit| el.child(div().ui_text(11.0, ui.muted).child(unit))))
             .child(rail)
+    }
+
+    /// Convenience for hosts whose text lives in a [`TextInput`]
+    /// entity (the usual form pattern): the entity paints its own
+    /// text, caret and IME handling — right-aligned when the editor
+    /// is built with `TextInput::align_right` — while this method
+    /// supplies the frame, stepper rail and pointer stepping around
+    /// it. `action` receives the same `NumberEdit` events as
+    /// [`Self::render`]; scroll stepping is gated on the editor's
+    /// focus handle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_entity<V: 'static>(
+        self,
+        editor: &Entity<TextInput>,
+        hovered: NumberHover,
+        hover_state: fn(&mut V) -> &mut NumberHover,
+        action: impl Fn(&mut V, NumberEdit, &mut Context<V>) + 'static,
+        host: &Entity<V>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<Div> {
+        let focus = editor.read(cx).focus_handle(cx);
+        let text = editor.read(cx).text().to_owned();
+        let painted = editor.clone();
+        self.render(
+            (String::new(), text, None),
+            false,
+            focus,
+            hovered,
+            hover_state,
+            |_, _| true,
+            move |_, _| painted,
+            action,
+            host,
+            window,
+            cx,
+        )
     }
 }
 
@@ -220,10 +268,14 @@ fn number_stepper_arrow_color(
     box_hovered: bool,
     button_hovered: bool,
 ) -> ColorRgba {
+    // Unhovered, unfocused arrows keep the normal colours and
+    // at-limit arrows the faint disabled ones; the focused or
+    // hovered (not at-limit) state brightens to the strong stepper
+    // ink so the arrows stand out against the field.
     if dark {
         if at_limit {
             ui.muted.with_alpha(89)
-        } else if button_hovered {
+        } else if button_hovered || focused || box_hovered {
             ui.ink
         } else {
             ui.muted
@@ -233,7 +285,7 @@ fn number_stepper_arrow_color(
     } else if button_hovered {
         ui.ink
     } else if focused || box_hovered {
-        ui.control_focus
+        ui.stepper_focus
     } else {
         ui.stepper_normal
     }
@@ -307,8 +359,8 @@ mod number_stepper_tests {
         let btn_hov = number_stepper_arrow_color(ui, false, false, true, true, true);
         assert_eq!(disabled, ui.stepper_disabled);
         assert_eq!(normal, ui.stepper_normal);
-        assert_eq!(focused, ui.control_focus);
-        assert_eq!(box_hov, ui.control_focus);
+        assert_eq!(focused, ui.stepper_focus);
+        assert_eq!(box_hov, ui.stepper_focus);
         assert_eq!(btn_hov, ui.ink);
 
         assert_eq!(
@@ -322,6 +374,14 @@ mod number_stepper_tests {
         assert_eq!(
             number_stepper_arrow_color(ui, true, false, false, false, false),
             ui.muted
+        );
+        assert_eq!(
+            number_stepper_arrow_color(ui, true, false, true, false, false),
+            ui.ink
+        );
+        assert_eq!(
+            number_stepper_arrow_color(ui, true, false, false, true, false),
+            ui.ink
         );
     }
 

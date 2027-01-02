@@ -42,6 +42,7 @@ pub struct TextInput {
     max_bytes: usize,
     secret: bool,
     revealed: bool,
+    align_right: bool,
     viewport: TextViewport,
     focus_subscriptions: Vec<gpui::Subscription>,
 }
@@ -59,6 +60,7 @@ impl TextInput {
             max_bytes: usize::MAX,
             secret: false,
             revealed: false,
+            align_right: false,
             viewport: TextViewport::default(),
             focus_subscriptions: Vec::new(),
         }
@@ -69,6 +71,11 @@ impl TextInput {
     }
     pub fn digits(mut self) -> Self {
         self.digits = true;
+        self
+    }
+    /// Right-align the text within the editor (numeric fields).
+    pub fn align_right(mut self) -> Self {
+        self.align_right = true;
         self
     }
     pub fn limit(mut self, bytes: usize) -> Self {
@@ -260,7 +267,7 @@ impl Render for TextInput {
             "editor-text",
             visible,
             content,
-            false,
+            self.align_right,
             self.viewport.clone(),
             focused.then_some(cursor),
             move |pos, ev, w, app| {

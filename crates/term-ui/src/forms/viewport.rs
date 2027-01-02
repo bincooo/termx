@@ -21,7 +21,16 @@ pub fn render_editable_text(text: &str, display: &str, focused: bool, cursor: us
     if focused && text == display {
         render_form_text(text.to_owned(),cursor,selection,caret,to_hsla(ui.ink),to_hsla(ui.caret),to_hsla(ui.control_focus))
     } else {
-        div().when(text.is_empty(),|el| el.text_color(to_hsla(ui.placeholder))).child(display.to_owned())
+        // Unfocused or masked text paints here: the placeholder only
+        // while empty, otherwise the same ink as the focused branch —
+        // never the inherited default colour.
+        div()
+            .text_color(to_hsla(if text.is_empty() {
+                ui.placeholder
+            } else {
+                ui.ink
+            }))
+            .child(display.to_owned())
     }
 }
 

@@ -23,6 +23,9 @@ use term_ui::shell::{
 };
 use term_ui::theme::{Theme, to_hsla};
 
+use term_ui::modal::WindowHandleRegistry;
+
+use crate::shell::ABOUT_WINDOW_KEY;
 use crate::shell::WINDOW_SHADOW_INSET;
 
 /// Total width of the About window, including the client-side shadow inset.
@@ -166,12 +169,18 @@ impl Render for AboutView {
         .custom_chrome(true)
         .escape_closes(true)
         .focus(self.focus_handle.clone())
-        .on_close(|window, _cx| window.remove_window())
+        .on_close(|window, cx| {
+            WindowHandleRegistry::unregister_window(cx, ABOUT_WINDOW_KEY);
+            window.remove_window();
+        })
         .children(Self::content_body(cx))
         .action(
             Button::new("dialog-about-ok", ButtonVariant::Primary)
                 .child(i18n("dialog.about.ok"))
-                .on_click(|_, window, _cx| window.remove_window()),
+                .on_click(|_, window, cx| {
+                    WindowHandleRegistry::unregister_window(cx, ABOUT_WINDOW_KEY);
+                    window.remove_window()
+                }),
         );
 
         window_root_with_inset(dialog, left, right, top, bottom, &ui)

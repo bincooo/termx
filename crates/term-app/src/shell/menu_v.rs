@@ -3,8 +3,8 @@
 //! The bar itself is drawn by the snapshot component
 //! [`term_ui::menus::MenuBar`]; this view owns the labels, measured widths,
 //! bounds probes, open state, and right-side tool buttons. Clicking a menu
-//! title opens its floating dropdown (rendered by the parent as a top layer
-//! via [`MenuBarView::dropdown_layer`]); clicking the title again, another
+//! title binds its dropdown snapshot to the main window's top layer
+//! (see `menu_popup`); clicking the title again, another
 //! title, a tool button, a menu item, or anywhere outside closes it.
 //!
 //! The Session, Window and Help menus have items so far. Session rows that
@@ -17,28 +17,23 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Bounds, Context, EventEmitter, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Render, SharedString, Styled, TextRun, Window, div,
+    App, Bounds, Context, EventEmitter, IntoElement, Pixels, Render, Window,
 };
 use term_i18n::{i18n, i18n_args};
 use term_persist::RecentSession;
 use term_theme::UiTokens;
-use term_ui::menus::{
-    MENU_BAR_GAP, MENU_BAR_LEFT, MENU_PANEL_BORDER, MENU_PANEL_PADDING, MENU_ROW_HEIGHT,
-    MENU_SEPARATOR_HEIGHT, MenuBar, MenuBarEntry, MenuClickHandler, MenuDropdown, MenuHoverHandler,
-    MenuItem, MenuRowData, MenuToolButton, SubmenuPanel, menu_panel_height,
-    menu_panel_height_at_scale,
-};
+use term_ui::menus::{MenuBar, MenuBarEntry, MenuToolButton};
+use term_ui::modal::WindowHandleRegistry;
 use term_ui::primitives::IconName;
 use term_ui::theme::to_hsla;
 
-use super::MainView;
+use super::menu_popup::{MenuDropdownBinding, MenuRowSpec, MenuSubmenu, text_width};
+use super::{MAIN_WINDOW_KEY, MainView};
 
 /// Top-level menu labels, left to right (`menu_bar.*` i18n keys).
-const MENU_LABEL_KEYS: [&'static str; 6] = [
+pub(super) const MENU_LABEL_KEYS: [&'static str; 5] = [
     "menu_bar.session",
     "menu_bar.view",
-    "menu_bar.modes",
     "menu_bar.tools",
     "menu_bar.window",
     "menu_bar.help",
@@ -47,9 +42,9 @@ const MENU_LABEL_KEYS: [&'static str; 6] = [
 /// Index of the Session menu in `MENU_LABEL_KEYS`.
 const SESSION_MENU_INDEX: usize = 0;
 /// Index of the Window menu in `MENU_LABEL_KEYS`.
-const WINDOW_MENU_INDEX: usize = 4;
+const WINDOW_MENU_INDEX: usize = 3;
 /// Index of the Help menu in `MENU_LABEL_KEYS`.
-const HELP_MENU_INDEX: usize = 5;
+const HELP_MENU_INDEX: usize = 4;
 /// Action codes for the Window rows, reported via `MenuBarEvent::MenuItemClicked`.
 const NEW_WINDOW_CODE: usize = 50;
 const RENAME_WINDOW_CODE: usize = 51;
@@ -79,20 +74,7 @@ const EXIT_CODE: usize = 22;
 /// Clears the Open Recent list; handled by `MainView`.
 pub(crate) const CLEAR_RECENT_CODE: usize = 23;
 /// Open Recent rows: entry `n` of the list uses `RECENT_ITEM_CODE_BASE + n`.
-const RECENT_ITEM_CODE_BASE: usize = 70;
-
-/// Gap between the bottom of the menu bar and the floating dropdown panel.
-const DROPDOWN_TOP_GAP: f32 = 4.0;
-/// Gap between a dropdown and the submenu panel opened beside it.
-const SUBMENU_GAP: f32 = 2.0;
-/// How far the submenu panel sits above its parent row, on top of the frame inset.
-const SUBMENU_RAISE: f32 = 3.0;
-
-/// Inline submenus a top-level dropdown row can open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuSubmenu {
-    OpenRecent,
-}
+pub(crate) const RECENT_ITEM_CODE_BASE: usize = 70;
 
 /// Right-side tool buttons on the menu bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,28 +99,6 @@ pub enum MenuBarEvent {
 
 impl EventEmitter<MenuBarEvent> for MenuBarView {}
 
-/// Measure one label with the given UI font and size so fixed widths can be
-/// derived from the same shaping the bar renders with.
-fn text_width(window: &Window, text: &str, family: SharedString, size: f32) -> f32 {
-    let run = TextRun {
-        len: text.len(),
-        font: gpui::font(family),
-        color: gpui::black(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    f32::from(
-        window.text_system().shape_line(
-            SharedString::from(text),
-            term_ui::typography::ui_text_size(size),
-            &[run],
-            None,
-        )
-        .width(),
-    )
-}
-
 /// Build one right-side tool button: borderless, full bar height, transparent
 /// at rest with hover/active fills. `label_key = None` renders icon-only.
 fn tool_button(
@@ -161,19 +121,6 @@ fn tool_button(
         active_bg: to_hsla(ui.active),
         icon_only: label_key.is_none(),
     }
-}
-
-/// One row of a dropdown panel before it is converted to `MenuRowData`.
-enum MenuRowSpec {
-    Separator,
-    Item {
-        code: usize,
-        icon: Option<IconName>,
-        label: String,
-        shortcut: &'static str,
-        disabled: bool,
-        submenu: Option<MenuSubmenu>,
-    },
 }
 
 /// A row without a submenu.
@@ -415,99 +362,6 @@ fn transport_shortcut(transport: &str) -> &'static str {
     }
 }
 
-/// Whether a row belongs to the Open Recent submenu. Hovering these rows keeps
-/// the submenu open.
-fn is_recent_submenu_row(code: usize) -> bool {
-    code == CLEAR_RECENT_CODE || code >= RECENT_ITEM_CODE_BASE
-}
-
-/// Number of selectable rows and separators in a spec list, for panel sizing.
-fn spec_counts(specs: &[MenuRowSpec]) -> (usize, usize) {
-    let items = specs
-        .iter()
-        .filter(|spec| matches!(spec, MenuRowSpec::Item { .. }))
-        .count();
-    (items, specs.len() - items)
-}
-
-/// Convert specs to the rows a dropdown renders. Separators become `None`.
-fn menu_rows(specs: Vec<MenuRowSpec>) -> Vec<Option<MenuRowData<usize, MenuSubmenu>>> {
-    specs
-        .into_iter()
-        .map(|spec| match spec {
-            MenuRowSpec::Separator => None,
-            MenuRowSpec::Item {
-                code,
-                icon,
-                label,
-                shortcut,
-                disabled,
-                submenu,
-            } => Some(MenuRowData {
-                item: MenuItem {
-                    action: code,
-                    label: label.clone(),
-                    icon,
-                    shortcut,
-                    checked: false,
-                    disabled,
-                    submenu,
-                },
-                label: label.into(),
-                raw: false,
-            }),
-        })
-        .collect()
-}
-
-/// Panel width that fits its widest row: frame + row padding + icon column +
-/// gaps (46px) around the shaped label and shortcut texts, with a 100px floor,
-/// capped to the window.
-fn measured_panel_width(
-    window: &Window,
-    specs: &[MenuRowSpec],
-    family: &SharedString,
-    win_w: f32,
-) -> f32 {
-    specs
-        .iter()
-        .filter_map(|spec| match spec {
-            MenuRowSpec::Item {
-                label, shortcut, ..
-            } => Some((label.as_str(), *shortcut)),
-            MenuRowSpec::Separator => None,
-        })
-        .map(|(label, shortcut)| {
-            let label_w = text_width(window, label, family.clone(), 12.0);
-            let shortcut_w = if shortcut.is_empty() {
-                0.0
-            } else {
-                12.0 + text_width(window, shortcut, family.clone(), 11.0)
-            };
-            46.0 + label_w + shortcut_w
-        })
-        .fold(100.0_f32, f32::max)
-        .ceil()
-        .min((win_w - 8.0).max(1.0))
-}
-
-/// Close the open dropdown, if any.
-fn close_menu(host: &gpui::WeakEntity<MenuBarView>, app: &mut App) {
-    let _ = host.update(app, |this, cx| {
-        this.open_menu = None;
-        this.hovered_row = None;
-        this.open_submenu = None;
-        cx.notify();
-    });
-}
-
-/// Mouse-down handler for the click-away backdrop behind the dropdown.
-fn backdrop_close_handler(
-    host: gpui::WeakEntity<MenuBarView>,
-) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
-    move |_, _, app| close_menu(&host, app)
-}
-
 /// Custom top menu bar below the window title bar, plus its dropdown state.
 pub struct MenuBarView {
     height: f32,
@@ -515,16 +369,47 @@ pub struct MenuBarView {
     /// future native popup anchoring; the in-window panel anchors by the
     /// computed title widths instead.
     menu_bounds: Vec<Rc<Cell<Option<Bounds<Pixels>>>>>,
-    /// Index of the currently open dropdown, if any.
+    /// Index of the currently open dropdown, if any. Mirror of the
+    /// binding stored by `MainView`, kept for title highlighting;
+    /// hover/submenu state lives in the binding (`menu_popup`).
     open_menu: Option<usize>,
-    /// Action code of the dropdown row under the pointer, if any.
-    hovered_row: Option<usize>,
     /// Bumped whenever the dropdown (re)opens, to replay its fade-in.
     anim_seq: u64,
-    /// Submenu opened from a dropdown row, if any.
-    open_submenu: Option<MenuSubmenu>,
     /// Sessions listed under Session > Open Recent, newest first.
     recent: Vec<RecentSession>,
+}
+
+/// Bind a menu dropdown snapshot to the main window's top layer through
+/// the cx registry (see `menu_popup`). Deferred: a window cannot be
+/// re-entered during click dispatch.
+fn defer_bind_menu(cx: &mut App, binding: MenuDropdownBinding) {
+    let Some(handle) = WindowHandleRegistry::handle_for(cx, MAIN_WINDOW_KEY)
+        .and_then(|handle| handle.downcast::<MainView>())
+    else {
+        log::warn!("Menu dropdown: no main window registered under {MAIN_WINDOW_KEY:?}");
+        return;
+    };
+    cx.defer(move |cx| {
+        if let Err(error) = handle.update(cx, |main, _window, main_cx| {
+            main.bind_menu_layer(binding, main_cx);
+        }) {
+            log::warn!("Could not bind menu dropdown to the main window: {error}");
+        }
+    });
+}
+
+/// Unbind the menu dropdown from the main window's top layer.
+fn defer_unbind_menu(cx: &mut App) {
+    let Some(handle) = WindowHandleRegistry::handle_for(cx, MAIN_WINDOW_KEY)
+        .and_then(|handle| handle.downcast::<MainView>())
+    else {
+        return;
+    };
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |main, _window, main_cx| {
+            main.unbind_menu_layer(main_cx);
+        });
+    });
 }
 
 impl MenuBarView {
@@ -536,22 +421,13 @@ impl MenuBarView {
                 .map(|_| Rc::new(Cell::new(None::<Bounds<Pixels>>)))
                 .collect(),
             open_menu: None,
-            hovered_row: None,
             anim_seq: 0,
-            open_submenu: None,
             recent: Vec::new(),
         }
     }
 
-    /// Whether a dropdown panel is currently open.
-    pub(super) fn is_open(&self) -> bool {
-        self.open_menu.is_some()
-    }
-
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
         self.open_menu = None;
-        self.hovered_row = None;
-        self.open_submenu = None;
         cx.notify();
     }
 
@@ -560,178 +436,18 @@ impl MenuBarView {
         self.recent = recent;
     }
 
-    /// Floating dropdown layer for the open menu: a full-window click-away
-    /// backdrop with the anchored panel on top. The parent mounts this as a
-    /// top layer (after the body) so the panel paints over the workspace.
-    /// `chrome_height` is the client title bar height (0 with native
-    /// decorations) and `win_w`/`win_h` are the content-local window size;
-    /// all coordinates are content-local.
-    pub(super) fn dropdown_layer(
-        &self,
-        chrome_height: f32,
-        win_w: f32,
-        win_h: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let ui = term_ui::theme::Theme::get(cx).ui;
-        let family = MainView::ui_font_family(window);
-        let menu = self.open_menu.unwrap_or(0);
-        let top = chrome_height + self.height + DROPDOWN_TOP_GAP;
-
-        let specs = menu_row_specs(menu);
-        let panel_width = measured_panel_width(window, &specs, &family, win_w);
-        let (item_count, separator_count) = spec_counts(&specs);
-        let height = menu_panel_height_at_scale(item_count, separator_count, window.scale_factor())
-            .min((win_h - top - 4.0).max(80.0));
-
-        // Anchor under the clicked title: left padding + preceding title
-        // widths + gaps, clamped to stay inside the window.
-        let title_widths: Vec<f32> = MENU_LABEL_KEYS
-            .iter()
-            .map(|key| (text_width(window, i18n(key), family.clone(), 11.5) + 16.0).ceil())
-            .collect();
-        let preceding: f32 = title_widths.get(..menu).map_or(0.0, |widths| widths.iter().sum());
-        let left = (MENU_BAR_LEFT + preceding + menu as f32 * MENU_BAR_GAP)
-            .clamp(4.0, (win_w - panel_width - 4.0).max(4.0));
-
-        // The submenu is placed from the same geometry the rows use: the
-        // first row starts after the padding and border, and each row and
-        // separator adds its fixed height.
-        let row_start = top + MENU_PANEL_PADDING + MENU_PANEL_BORDER;
-        let mut row_y = row_start;
-        let mut submenu_row_top = None;
-        for spec in &specs {
-            match spec {
-                MenuRowSpec::Separator => row_y += MENU_SEPARATOR_HEIGHT,
-                MenuRowSpec::Item {
-                    submenu: Some(_), ..
-                } => {
-                    submenu_row_top = Some(row_y);
-                    break;
-                }
-                MenuRowSpec::Item { .. } => row_y += MENU_ROW_HEIGHT,
-            }
-        }
-        let submenu = match (self.open_submenu, submenu_row_top) {
-            (Some(MenuSubmenu::OpenRecent), Some(row_top)) => {
-                let sub_specs = open_recent_specs(&self.recent);
-                let sub_width = measured_panel_width(window, &sub_specs, &family, win_w);
-                let (sub_items, sub_separators) = spec_counts(&sub_specs);
-                let sub_height = menu_panel_height(sub_items, sub_separators);
-                // Open to the right of the dropdown, or to its left when there
-                // is no room; keep the top inside the window.
-                let right_left = left + panel_width + SUBMENU_GAP;
-                let sub_left = if right_left + sub_width <= win_w - 4.0 {
-                    right_left
-                } else {
-                    (left - SUBMENU_GAP - sub_width).max(4.0)
-                };
-                // The panel's first row starts inside its frame and padding, so
-                // the outer edge goes that far above the parent row.
-                let frame_inset = MENU_PANEL_PADDING + MENU_PANEL_BORDER;
-                let sub_top = (row_top - frame_inset - SUBMENU_RAISE)
-                    .min((win_h - sub_height - 4.0).max(4.0));
-                Some(Box::new(SubmenuPanel {
-                    rows: menu_rows(sub_specs),
-                    top: sub_top,
-                    left: sub_left,
-                    width: sub_width,
-                }))
-            }
-            _ => None,
-        };
-
-        let host = cx.weak_entity();
-        let on_hover: MenuHoverHandler<usize, MenuSubmenu> =
-            Rc::new(move |code, submenu, _, _, entered, _, app| {
-                let _ = host.update(app, |this, cx| {
-                    let mut changed = false;
-                    if entered {
-                        match submenu {
-                            Some(open) if this.open_submenu != Some(open) => {
-                                this.open_submenu = Some(open);
-                                changed = true;
-                            }
-                            // Rows inside the submenu must not close it.
-                            None if this.open_submenu.is_some()
-                                && !is_recent_submenu_row(code) =>
-                            {
-                                this.open_submenu = None;
-                                changed = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    let next = if entered {
-                        Some(code)
-                    } else if this.hovered_row == Some(code) {
-                        None
-                    } else {
-                        this.hovered_row
-                    };
-                    if this.hovered_row != next {
-                        this.hovered_row = next;
-                        changed = true;
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                });
-            });
-        let host = cx.weak_entity();
-        let on_click: MenuClickHandler<usize, MenuSubmenu> =
-            Rc::new(move |code, submenu, _, _, _, app| {
-                let _ = host.update(app, |this, cx| {
-                    // A row that owns a submenu opens it and keeps the dropdown open.
-                    if let Some(open) = submenu {
-                        this.open_submenu = Some(open);
-                        cx.notify();
-                        return;
-                    }
-                    this.open_menu = None;
-                    this.hovered_row = None;
-                    this.open_submenu = None;
-                    cx.emit(MenuBarEvent::MenuItemClicked(code));
-                    cx.notify();
-                });
-            });
-
-        let dropdown = MenuDropdown {
-            panel_id: "top-menu-dropdown",
-            scroll_id: "top-menu-scroll",
-            id_prefix: "top-menu-item",
-            rows: menu_rows(specs),
-            top,
-            left,
-            width: panel_width,
-            height,
-            start_y: row_start,
-            hovered: self.hovered_row,
-            open_submenu: self.open_submenu,
-            hover_bg: to_hsla(ui.menu_hover),
-            mono_font: family,
-            anim_seq: self.anim_seq,
-            on_hover,
-            on_click,
-            submenu,
-        };
-
-        div()
-            .id("menu-dropdown-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .cursor_default()
-            .on_mouse_down(MouseButton::Left, backdrop_close_handler(cx.weak_entity()))
-            .on_mouse_down(MouseButton::Right, backdrop_close_handler(cx.weak_entity()))
-            .on_mouse_down(MouseButton::Middle, backdrop_close_handler(cx.weak_entity()))
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(dropdown)
-            .into_any_element()
+    /// Snapshot this menu (its rows plus the Open Recent rows) as the
+    /// binding `MainView` mounts on the top layer (see `menu_popup`).
+    fn dropdown_binding(&self, menu: usize) -> MenuDropdownBinding {
+        MenuDropdownBinding::new(
+            menu,
+            menu_row_specs(menu),
+            open_recent_specs(&self.recent),
+            self.height,
+            self.anim_seq,
+        )
     }
+
 }
 
 impl Render for MenuBarView {
@@ -767,10 +483,16 @@ impl Render for MenuBarView {
                     } else {
                         Some(idx)
                     };
-                    this.hovered_row = None;
-                    this.open_submenu = None;
                     this.anim_seq = this.anim_seq.wrapping_add(1);
                     cx.emit(MenuBarEvent::MenuClicked(idx));
+                    // Bind this dropdown to the main window's top layer
+                    // through the cx registry (see `menu_popup`), or
+                    // unbind it when the title closed the menu. Deferred:
+                    // a window cannot be re-entered during click dispatch.
+                    match this.open_menu {
+                        Some(menu) => defer_bind_menu(cx, this.dropdown_binding(menu)),
+                        None => defer_unbind_menu(cx),
+                    }
                     cx.notify();
                 });
             });
@@ -785,9 +507,8 @@ impl Render for MenuBarView {
                 };
                 let _ = host.update(app, |this, cx| {
                     this.open_menu = None;
-                    this.hovered_row = None;
-                    this.open_submenu = None;
                     cx.emit(MenuBarEvent::ToolClicked(tool));
+                    defer_unbind_menu(cx);
                     cx.notify();
                 });
             });

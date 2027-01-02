@@ -1144,6 +1144,24 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Title for a newly opened tab: the base title when no open tab uses
+    /// it, otherwise the first free `base_1`, `base_2`, ... variant so
+    /// repeatedly opening the same connection reads `bash`, `bash_1`,
+    /// `bash_2`, and so on.
+    fn unique_tab_title(&self, base: &str) -> String {
+        if !self.tabs.iter().any(|tab| tab.title == base) {
+            return base.to_owned();
+        }
+        let mut suffix = 1usize;
+        loop {
+            let candidate = format!("{base}_{suffix}");
+            if !self.tabs.iter().any(|tab| tab.title == candidate) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
     /// Open a saved connection as a new tab and make it active.
     ///
     /// Connection failures are reported by the session worker in the terminal
@@ -1185,7 +1203,8 @@ impl TerminalView {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let tab = TerminalTab::new(id, session);
+        let mut tab = TerminalTab::new(id, session);
+        tab.title = self.unique_tab_title(&tab.title);
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.tab_scroll.scroll_to_item(self.active_tab);

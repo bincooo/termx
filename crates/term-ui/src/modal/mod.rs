@@ -1,4 +1,8 @@
 //! Reusable, empty dialog layout primitives. Callers own content and actions.
+mod win_handle_regist;
+
+pub use win_handle_regist::WindowHandleRegistry;
+
 use crate::layout::h_stack;
 use crate::layout::{SCROLLBAR_TRACK_WIDTH, ScrollTrack, Scrollbar, drag_thumb};
 use crate::layout::LayoutExt as _;

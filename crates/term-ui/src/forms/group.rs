@@ -1,7 +1,11 @@
 //! Form grouping chrome: fieldsets, labels, hints, icon slots and previews.
-use crate::layout::{h_stack, v_stack};
+use crate::layout::{LayoutExt as _, h_stack, v_stack};
+use crate::primitives::{IconName, tinted_icon};
 use crate::theme::to_hsla;
-use gpui::{IntoElement, ParentElement, SharedString, Styled, div, px, relative};
+use gpui::{
+    AnyElement, App, IntoElement, ParentElement, RenderOnce, SharedString, StyleRefinement,
+    Styled, Window, div, px, relative,
+};
 
 /// Font size used for secondary explanatory text in compact forms.
 pub const HINT_TEXT_SIZE: f32 = 11.0;
@@ -70,6 +74,16 @@ pub fn form_section() -> gpui::Div {
         .flex_shrink_0()
         .gap(px(crate::theme::SPACE_TIGHT))
 }
+
+/// A row of side-by-side fields, top-aligned so the fields' labels
+/// line up even when one field carries a hint or error under its
+/// control (centred alignment would float the shorter field).
+pub fn form_row() -> gpui::Div {
+    h_stack()
+        .w_full()
+        .items_start()
+        .gap(px(10.0))
+}
 /// A muted, consistently sized form field label.
 pub fn form_label(text: impl Into<SharedString>, cx: &gpui::App) -> gpui::Div {
     form_text(text.into(), cx, 12.0)
@@ -108,4 +122,83 @@ pub fn form_preview(cx: &gpui::App) -> gpui::Div {
         .border_1()
         .border_color(to_hsla(ui.control_line))
         .gap(px(4.0))
+}
+
+/// Danger-colored note shown in place of a field's hint after a failed
+/// check. Adapted from Ely's `FormError` (`ely-core` `forms/structure.rs`):
+/// same "error replaces the hint" role, drawn with term-ui tokens instead
+/// of Ely's theme (info mark in `error_dot`, no entry animation).
+pub fn form_error(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
+    let ui = crate::theme::Theme::get(cx).ui;
+    h_stack()
+        .gap(px(4.0))
+        .child(tinted_icon(IconName::Info, 12.0, to_hsla(ui.error_dot)))
+        .child(div().ui_text(HINT_TEXT_SIZE, ui.error_dot).child(text.into()))
+}
+
+/// A labelled control with a hint beneath it, or the error once the field
+/// fails. Adapted from Ely's `FormField` (`ely-core` `forms/structure.rs`)
+/// to term-ui's idiom: like [`settings_fieldset`] it is a builder over
+/// [`form_section`], and `Styled` delegates to that root so hosts can
+/// still place the field with `.flex_1()` / `.w(px(..))` in a row.
+#[derive(gpui::IntoElement)]
+pub struct FormField {
+    root: gpui::Div,
+    label: SharedString,
+    hint: Option<SharedString>,
+    error: Option<SharedString>,
+    children: Vec<AnyElement>,
+}
+
+impl FormField {
+    /// A field labelled `label`, with nothing beneath the control yet.
+    pub fn new(label: impl Into<SharedString>) -> Self {
+        Self {
+            root: form_section(),
+            label: label.into(),
+            hint: None,
+            error: None,
+            children: Vec::new(),
+        }
+    }
+
+    /// A muted line under the control.
+    pub fn hint(mut self, text: impl Into<SharedString>) -> Self {
+        self.hint = Some(text.into());
+        self
+    }
+
+    /// Shown in place of the hint once the field fails validation.
+    pub fn error(mut self, text: impl Into<SharedString>) -> Self {
+        self.error = Some(text.into());
+        self
+    }
+}
+
+impl ParentElement for FormField {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl Styled for FormField {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.root.style()
+    }
+}
+
+impl RenderOnce for FormField {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let note = match &self.error {
+            Some(error) => Some(form_error(error.clone(), cx).into_any_element()),
+            None => self
+                .hint
+                .as_ref()
+                .map(|hint| form_hint(hint.clone(), cx).into_any_element()),
+        };
+        self.root
+            .child(form_label(self.label, cx))
+            .children(self.children)
+            .children(note)
+    }
 }

@@ -130,6 +130,10 @@ pub struct ConnectionProfile {
     pub term: Option<String>,
     pub initial_cwd: Option<PathBuf>,
     pub serial: SerialSettings,
+    /// Explorer folder this profile belongs to; `None` (the default
+    /// for profiles saved before folders existed) is the top level.
+    #[serde(default)]
+    pub folder_id: Option<String>,
 }
 
 impl ConnectionProfile {
@@ -169,6 +173,7 @@ impl ConnectionProfile {
             term: None,
             initial_cwd,
             serial: SerialSettings::default(),
+            folder_id: None,
         }
     }
 

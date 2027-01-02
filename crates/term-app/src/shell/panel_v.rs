@@ -2,16 +2,13 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, EventEmitter, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Render, ScrollHandle,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point,
     prelude::FluentBuilder, px,
 };
 use term_i18n::i18n;
 use term_theme::ThemeMode;
-use term_ui::menus::{
-    MENU_PANEL_BORDER, MENU_PANEL_PADDING, MenuClickHandler, MenuDropdown, MenuHoverHandler,
-    MenuItem, MenuRowData, menu_panel_height_at_scale,
-};
+use term_ui::modal::WindowHandleRegistry;
 use term_ui::navigation::{tab_bar, tab_close_button, tab_item, tab_title};
 use term_ui::primitives::{IconName, tinted_icon, with_tooltip};
 use term_ui::theme::to_hsla;
@@ -19,7 +16,9 @@ use term_ui::typography::ui_text_size;
 
 use super::panel::explorer_v::ExplorerView;
 use super::panel::filer_v::FilerView;
+use super::settings_popup::{PanelSettingRow, PanelSettingsBinding};
 use super::workspace::PaneZone;
+use super::{MAIN_WINDOW_KEY, MainView};
 
 /// Identifies one rendered panel instance within a zone. Index zero is the
 /// original panel; index one is the secondary panel created by `Split`.
@@ -64,7 +63,6 @@ pub struct PanelView {
     split_pane: bool,
     settings_menu_open: bool,
     settings_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    hovered_settings_row: Option<usize>,
     settings_anim_seq: u64,
     /// Shared application views available to this panel. `tabs` determines
     /// which of them are open here and which one is currently rendered.
@@ -80,18 +78,37 @@ pub struct PanelView {
     tab_viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
-fn close_settings(host: &gpui::WeakEntity<PanelView>, app: &mut App) {
-    let _ = host.update(app, |this, cx| {
-        this.settings_menu_open = false;
-        this.hovered_settings_row = None;
-        cx.notify();
+/// Bind a panel settings snapshot to the main window's top layer through
+/// the cx registry (see `settings_popup`). Deferred: a window
+/// cannot be re-entered during click dispatch.
+fn defer_bind_settings(cx: &mut App, binding: PanelSettingsBinding) {
+    let Some(handle) = WindowHandleRegistry::handle_for(cx, MAIN_WINDOW_KEY)
+        .and_then(|handle| handle.downcast::<MainView>())
+    else {
+        log::warn!("Panel settings: no main window registered under {MAIN_WINDOW_KEY:?}");
+        return;
+    };
+    cx.defer(move |cx| {
+        if let Err(error) = handle.update(cx, |main, _window, main_cx| {
+            main.bind_panel_settings_layer(binding, main_cx);
+        }) {
+            log::warn!("Could not bind panel settings menu to the main window: {error}");
+        }
     });
 }
 
-fn backdrop_close_handler(
-    host: gpui::WeakEntity<PanelView>,
-) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
-    move |_, _, app| close_settings(&host, app)
+/// Unbind the panel settings dropdown from the main window's top layer.
+fn defer_unbind_settings(cx: &mut App) {
+    let Some(handle) = WindowHandleRegistry::handle_for(cx, MAIN_WINDOW_KEY)
+        .and_then(|handle| handle.downcast::<MainView>())
+    else {
+        return;
+    };
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |main, _window, main_cx| {
+            main.unbind_panel_settings_layer(main_cx);
+        });
+    });
 }
 
 /// Chevron button paging the tab strip by one viewport width. Shown on the
@@ -136,7 +153,6 @@ impl PanelView {
             split_pane: false,
             settings_menu_open: false,
             settings_bounds: Rc::new(Cell::new(None)),
-            hovered_settings_row: None,
             settings_anim_seq: 0,
             explorer: None,
             filer: None,
@@ -270,16 +286,11 @@ impl PanelView {
         }
     }
 
-    pub(super) fn settings_menu_open(&self) -> bool {
-        self.settings_menu_open
-    }
-
     pub(super) fn close_settings_menu(&mut self, cx: &mut Context<Self>) {
-        if !self.settings_menu_open && self.hovered_settings_row.is_none() {
+        if !self.settings_menu_open {
             return;
         }
         self.settings_menu_open = false;
-        self.hovered_settings_row = None;
         cx.notify();
     }
 
@@ -290,91 +301,62 @@ impl PanelView {
         }
     }
 
-    /// Floating settings menu for this panel. The parent mounts the returned
-    /// layer above the workspace so the panel's overflow clipping cannot cut
-    /// off the menu. Coordinates are content-local, like `MenuBarView`'s layer.
-    pub(super) fn settings_dropdown_layer(
-        &self,
-        content_left: f32,
-        content_top: f32,
-        win_w: f32,
-        win_h: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let ui = term_ui::theme::Theme::get(cx).ui;
-        let family = super::MainView::ui_font_family(window);
-        let mono_font = family.clone();
-        let panel_width = 180.0_f32;
+    /// Snapshot this panel's settings dropdown (its rows plus the
+    /// settings-button anchor, in window space) as the binding
+    /// `MainView` mounts on the top layer (see `settings_popup`).
+    /// `mouse` is the click point, used only when the bounds probe
+    /// has not painted yet.
+    fn settings_binding(&self, mouse: Point<Pixels>) -> PanelSettingsBinding {
         let (button_x, button_y, button_width, button_height) =
             if let Some(bounds) = self.settings_bounds.get() {
                 (
-                    f32::from(bounds.origin.x) - content_left,
-                    f32::from(bounds.origin.y) - content_top,
+                    f32::from(bounds.origin.x),
+                    f32::from(bounds.origin.y),
                     f32::from(bounds.size.width),
                     f32::from(bounds.size.height),
                 )
             } else {
-                // The bounds probe is populated by the settings button's first
-                // paint. Use the click position as a safe fallback.
-                let position = window.mouse_position();
                 (
-                    f32::from(position.x) - content_left,
-                    f32::from(position.y) - content_top,
+                    f32::from(mouse.x),
+                    f32::from(mouse.y),
                     24.0,
                     24.0,
                 )
             };
 
-        let make_row = |
-            action: usize,
-            label: String,
-            icon: Option<IconName>,
-            checked: bool,
-        | -> MenuRowData<usize, ()> {
-            MenuRowData {
-                item: MenuItem {
-                    action,
-                    label: label.clone(),
-                    icon,
-                    shortcut: "",
-                    checked,
-                    disabled: false,
-                    submenu: None,
-                },
-                label: label.into(),
-                raw: false,
-            }
+        let make_row = |action: usize,
+                        label: String,
+                        icon: Option<IconName>,
+                        checked: bool|
+         -> Option<PanelSettingRow> {
+            Some(PanelSettingRow {
+                action,
+                label,
+                icon,
+                checked,
+            })
         };
-        let rows: Vec<Option<MenuRowData<usize, ()>>> = vec![
-            Some(make_row(
+        let rows: Vec<Option<PanelSettingRow>> = vec![
+            make_row(
                 0,
                 i18n("panel.settings.split").to_owned(),
                 Some(IconName::SplitRow),
                 false,
-            )),
+            ),
             None,
-            Some(make_row(
+            make_row(
                 1,
                 i18n(PanelTab::Explorer.label()).to_owned(),
                 None,
                 self.tabs.contains(&PanelTab::Explorer),
-            )),
-            Some(make_row(
+            ),
+            make_row(
                 2,
                 i18n(PanelTab::Files.label()).to_owned(),
                 None,
                 self.tabs.contains(&PanelTab::Files),
-            )),
+            ),
         ];
-        let height = menu_panel_height_at_scale(3, 1, window.scale_factor())
-            .min((win_h - 8.0).max(80.0));
-        let top = (button_y + button_height + 4.0)
-            .clamp(4.0, (win_h - height - 4.0).max(4.0));
-        // Right-align the floating panel with the settings button, then keep
-        // it inside the usable window rather than letting it cover the chrome.
-        let left = (button_x + button_width - panel_width)
-            .clamp(4.0, (win_w - panel_width - 4.0).max(4.0));
         let (panel_id, scroll_id) = match self.zone {
             PaneZone::Left => ("left-panel-settings-dropdown", "left-panel-settings-scroll"),
             PaneZone::Right => (
@@ -387,76 +369,15 @@ impl PanelView {
             ),
         };
 
-        let host = cx.weak_entity();
-        let on_hover: MenuHoverHandler<usize, ()> =
-            Rc::new(move |code, _, _, _, entered, _, app| {
-                let _ = host.update(app, |this, cx| {
-                    let next = if entered {
-                        Some(code)
-                    } else if this.hovered_settings_row == Some(code) {
-                        None
-                    } else {
-                        this.hovered_settings_row
-                    };
-                    if this.hovered_settings_row != next {
-                        this.hovered_settings_row = next;
-                        cx.notify();
-                    }
-                });
-            });
-        let host = cx.weak_entity();
-        let panel_ref = self.panel_ref();
-        let on_click: MenuClickHandler<usize, ()> =
-            Rc::new(move |code, _, _, _, _, app| {
-                let _ = host.update(app, |this, cx| {
-                    this.settings_menu_open = false;
-                    this.hovered_settings_row = None;
-                    match code {
-                        0 => cx.emit(PanelEvent::Split(panel_ref)),
-                        1 => this.select_tab(PanelTab::Explorer, cx),
-                        2 => this.select_tab(PanelTab::Files, cx),
-                        _ => {}
-                    }
-                    cx.notify();
-                });
-            });
-
-        let dropdown = MenuDropdown {
+        PanelSettingsBinding::new(
+            self.panel_ref(),
+            rows,
+            (button_x, button_y, button_width, button_height),
             panel_id,
             scroll_id,
-            id_prefix: "panel-settings-item",
-            rows,
-            top,
-            left,
-            width: panel_width,
-            height,
-            start_y: top + MENU_PANEL_PADDING + MENU_PANEL_BORDER,
-            hovered: self.hovered_settings_row,
-            open_submenu: None,
-            hover_bg: to_hsla(ui.menu_hover),
-            mono_font,
-            anim_seq: self.settings_anim_seq,
-            on_hover,
-            on_click,
-            submenu: None,
-        };
-
-        div()
-            .id("panel-settings-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .cursor_default()
-            .on_mouse_down(MouseButton::Left, backdrop_close_handler(cx.weak_entity()))
-            .on_mouse_down(MouseButton::Right, backdrop_close_handler(cx.weak_entity()))
-            .on_mouse_down(MouseButton::Middle, backdrop_close_handler(cx.weak_entity()))
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(dropdown)
-            .into_any_element()
+            self.settings_anim_seq,
+        )
     }
-
 }
 
 impl Render for PanelView {
@@ -731,13 +652,17 @@ impl Render for PanelView {
                         gpui::transparent_black()
                     })
                     .hover(|s| s.bg(to_hsla(ui.hover)))
-                    .on_click(move |_, _window, app| {
+                    .on_click(move |_, window, app| {
+                        let mouse = window.mouse_position();
                         let _ = settings_host.update(app, |this, cx| {
                             this.settings_menu_open = !this.settings_menu_open;
-                            this.hovered_settings_row = None;
                             if this.settings_menu_open {
                                 this.settings_anim_seq = this.settings_anim_seq.wrapping_add(1);
                                 cx.emit(PanelEvent::SettingsOpened(panel_ref));
+                                let binding = this.settings_binding(mouse);
+                                defer_bind_settings(cx, binding);
+                            } else {
+                                defer_unbind_settings(cx);
                             }
                             cx.notify();
                         });
@@ -770,7 +695,7 @@ impl Render for PanelView {
                         move |_event, _window, app| {
                             let _ = host.update(app, |this, cx| {
                                 this.settings_menu_open = false;
-                                this.hovered_settings_row = None;
+                                defer_unbind_settings(cx);
                                 cx.emit(PanelEvent::Close(panel_ref));
                             });
                         },

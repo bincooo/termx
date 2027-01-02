@@ -6,16 +6,20 @@
 mod box_drawing;
 mod drag_handle;
 pub mod dialog;
+pub mod menu_popup;
 pub mod menu_v;
 pub mod opacity;
 pub mod panel;
 pub mod panel_v;
+pub mod settings_popup;
 pub mod status_v;
 pub mod terminal_popup_v;
 pub mod terminal_toolbar_v;
 pub mod terminal_v;
 pub mod title_v;
 pub mod workspace;
+
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Decorations, Entity, FocusHandle, InteractiveElement,
@@ -35,9 +39,14 @@ use crate::actions::{
 };
 
 use crate::shell::{
-    dialog::{AboutView, with_about_options},
+    dialog::{AboutView, ExplorerPropsView, with_about_options, with_explorer_props_options},
     drag_handle::{DragHandleKind, DragHandleView, HandleEvent, HandleResize},
+    menu_popup::MenuDropdownBinding,
     menu_v::{ABOUT_CODE, CLEAR_RECENT_CODE, MenuBarEvent, MenuBarView},
+    settings_popup::PanelSettingsBinding,
+    panel::explorer_popup::{
+        FloatingLayerBinding, FloatingMenuCloseHandler, context_menu_layer,
+    },
     panel::explorer_v::{ExplorerEvent, ExplorerView},
     panel::filer_v::FilerView,
     panel_v::{PanelEvent, PanelRef, PanelTab, PanelView},
@@ -51,6 +60,14 @@ use crate::shell::{
 // window shadow: the blur radius matches this value so the shadow diffuses
 // across the whole margin. On Linux it doubles as the edge-resize hit area.
 pub const WINDOW_SHADOW_INSET: f32 = 10.0;
+
+/// `cx` window-handle registry keys for this app's windows (see
+/// `term_ui::modal::WindowHandleRegistry`).
+pub(crate) const MAIN_WINDOW_KEY: &str = "main-window";
+/// Registry key of the About dialog window.
+pub(crate) const ABOUT_WINDOW_KEY: &str = "about-window";
+/// Registry key of the connection-properties dialog window.
+pub(crate) const EXPLORER_PROPS_WINDOW_KEY: &str = "explorer-props-window";
 pub use term_ui::shell::DragTarget;
 
 /// Scroll handles and related state owned by `MainView`.
@@ -172,6 +189,16 @@ pub struct MainView {
     native_window_title: String,
     win_bounds: Option<Bounds<Pixels>>,
     main_window_handle: Option<WindowHandle<MainView>>,
+    /// Explorer floating menu bound to this window's top layer, if any
+    /// (see `panel::explorer_popup`); bound by views through the cx
+    /// registry.
+    floating_layer: Option<FloatingLayerBinding>,
+    /// Menu-bar dropdown bound to this window's top layer, if any
+    /// (see `menu_popup`).
+    menu_layer: Option<MenuDropdownBinding>,
+    /// Panel settings dropdown bound to this window's top layer, if
+    /// any (see `settings_popup`).
+    panel_settings_layer: Option<PanelSettingsBinding>,
     panel_geometry: Option<PanelGeometry>,
     window_opacity: u8,
     applied_window_opacity: Option<u8>,
@@ -199,6 +226,72 @@ impl MainView {
         .detach();
         self.window_opacity_supported = opacity::is_supported(window);
         self.main_window_handle = window.window_handle().downcast::<MainView>();
+        // Publish the main window handle in `cx` under a string key so
+        // floating menus can look it up there and bind to this top
+        // layer instead of rendering inside their owning panel.
+        if let Some(handle) = self.main_window_handle {
+            term_ui::modal::WindowHandleRegistry::register_window(
+                cx,
+                MAIN_WINDOW_KEY,
+                handle.into(),
+            );
+        }
+    }
+
+    /// Bind a floating menu (e.g. an explorer context menu) to this
+    /// window's top layer, replacing any menu bound so far. Called
+    /// by the owning view through the window handle it looked up by
+    /// key in the cx registry (`term_ui::modal::WindowHandleRegistry`).
+    pub(crate) fn bind_floating_layer(
+        &mut self,
+        binding: FloatingLayerBinding,
+        cx: &mut Context<Self>,
+    ) {
+        self.floating_layer = Some(binding);
+        cx.notify();
+    }
+
+    /// Unbind the floating menu (picked, or click-away).
+    pub(crate) fn unbind_floating_layer(&mut self, cx: &mut Context<Self>) {
+        if self.floating_layer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Bind a menu-bar dropdown (see `menu_popup`) to this window's
+    /// top layer, replacing any dropdown bound so far.
+    pub(crate) fn bind_menu_layer(
+        &mut self,
+        binding: MenuDropdownBinding,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu_layer = Some(binding);
+        cx.notify();
+    }
+
+    /// Unbind the menu-bar dropdown (picked, or click-away).
+    pub(crate) fn unbind_menu_layer(&mut self, cx: &mut Context<Self>) {
+        if self.menu_layer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Bind a panel settings dropdown (see `settings_popup`) to
+    /// this window's top layer, replacing any bound so far.
+    pub(crate) fn bind_panel_settings_layer(
+        &mut self,
+        binding: PanelSettingsBinding,
+        cx: &mut Context<Self>,
+    ) {
+        self.panel_settings_layer = Some(binding);
+        cx.notify();
+    }
+
+    /// Unbind the panel settings dropdown (picked, or click-away).
+    pub(crate) fn unbind_panel_settings_layer(&mut self, cx: &mut Context<Self>) {
+        if self.panel_settings_layer.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn new(initial_theme: ThemeMode, cx: &mut Context<Self>) -> Self {
@@ -359,6 +452,7 @@ impl MainView {
                     }
                     PanelEvent::SettingsOpened(reference) => {
                         this.close_panel_settings(Some(reference), cx);
+                        this.unbind_menu_layer(cx);
                         this.menu_bar.update(cx, |view, view_cx| {
                             view.close(view_cx);
                         });
@@ -381,12 +475,28 @@ impl MainView {
             .detach();
         }
 
-        cx.subscribe(&explorer_events, |this, _emitter, event, cx| {
-            let profile = match event {
-                ExplorerEvent::ConnectionAdded(profile)
-                | ExplorerEvent::OpenConnection(profile) => profile,
-            };
-            this.open_connection(profile.clone(), cx);
+        let explorer_for_dialog = explorer_events.clone();
+        cx.subscribe(&explorer_events, move |this, _emitter, event, cx| {
+            match event {
+                ExplorerEvent::OpenConnection(profile)
+                | ExplorerEvent::ConnectionAdded(profile) => {
+                    this.open_connection(profile.clone(), cx);
+                }
+                ExplorerEvent::NewConnectionRequested(folder_id) => {
+                    this.open_explorer_props_window(
+                        explorer_for_dialog.clone(),
+                        folder_id.clone(),
+                        cx,
+                    );
+                }
+                ExplorerEvent::EditConnectionRequested(profile) => {
+                    this.open_explorer_props_edit_window(
+                        explorer_for_dialog.clone(),
+                        profile.clone(),
+                        cx,
+                    );
+                }
+            }
         })
         .detach();
 
@@ -421,6 +531,9 @@ impl MainView {
             native_window_title: String::new(),
             win_bounds: None,
             main_window_handle: None,
+            floating_layer: None,
+            menu_layer: None,
+            panel_settings_layer: None,
             panel_geometry: None,
             window_opacity: 100,
             applied_window_opacity: None,
@@ -448,6 +561,7 @@ impl MainView {
 
     pub fn request_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.win_bounds = Some(window.window_bounds().get_bounds());
+        term_ui::modal::WindowHandleRegistry::unregister_window(cx, MAIN_WINDOW_KEY);
         self.persist_workspace();
         cx.quit();
     }
@@ -553,6 +667,15 @@ impl MainView {
     /// Keep at most one panel settings menu open. `except` is the panel that
     /// just requested its menu; `None` closes all of them.
     fn close_panel_settings(&mut self, except: Option<PanelRef>, cx: &mut Context<Self>) {
+        // The bound settings dropdown follows the same rule: keep it only
+        // when it belongs to the panel that just opened its menu.
+        let keep_binding = matches!(
+            &self.panel_settings_layer,
+            Some(binding) if except == Some(binding.panel_ref)
+        );
+        if !keep_binding && self.panel_settings_layer.take().is_some() {
+            cx.notify();
+        }
         let panels = self.panel_list();
         for (reference, panel) in panels {
             if except == Some(reference) {
@@ -588,7 +711,56 @@ impl MainView {
         let options = with_about_options(self.win_bounds, cx);
         cx.open_window(options, |window, cx| {
             window.set_client_inset(px(WINDOW_SHADOW_INSET));
+            term_ui::modal::WindowHandleRegistry::register_window(
+                cx,
+                ABOUT_WINDOW_KEY,
+                window.window_handle(),
+            );
             cx.new(|vcx| AboutView::new(vcx))
+        })
+        .detach();
+    }
+
+    /// Open the new-connection dialog window, centered on the main
+    /// window. The dialog saves back into the explorer, which emits
+    /// `ConnectionAdded`, handled above as "Save and connect".
+    fn open_explorer_props_window(
+        &self,
+        explorer: Entity<ExplorerView>,
+        folder_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let options = with_explorer_props_options(self.win_bounds, cx);
+        cx.open_window(options, move |window, cx| {
+            window.set_client_inset(px(WINDOW_SHADOW_INSET));
+            term_ui::modal::WindowHandleRegistry::register_window(
+                cx,
+                EXPLORER_PROPS_WINDOW_KEY,
+                window.window_handle(),
+            );
+            cx.new(move |vcx| ExplorerPropsView::with_folder(explorer, folder_id, vcx))
+        })
+        .detach();
+    }
+
+    /// Open the connection-properties dialog for an existing
+    /// profile (from a session row's **Properties…** menu item),
+    /// editing it in place rather than adding a new one.
+    fn open_explorer_props_edit_window(
+        &self,
+        explorer: Entity<ExplorerView>,
+        profile: term_terminal::ConnectionProfile,
+        cx: &mut Context<Self>,
+    ) {
+        let options = with_explorer_props_options(self.win_bounds, cx);
+        cx.open_window(options, move |window, cx| {
+            window.set_client_inset(px(WINDOW_SHADOW_INSET));
+            term_ui::modal::WindowHandleRegistry::register_window(
+                cx,
+                EXPLORER_PROPS_WINDOW_KEY,
+                window.window_handle(),
+            );
+            cx.new(move |vcx| ExplorerPropsView::with_profile(explorer, profile, vcx))
         })
         .detach();
     }
@@ -949,67 +1121,114 @@ impl Render for MainView {
         } else {
             footer_width
         };
-        let menu_open = self.menu_bar.read(cx).is_open();
         // The terminal history list is a detached floating layer mounted at
-        // the main-view top layer.  It fits itself inside the terminal viewport
+        // the main-view top layer. It fits itself inside the terminal viewport
         // and the window content area so it is never clipped by the window edge.
-        let terminal_history_layer = self.terminal.update(cx, |view, view_cx| {
-            view.history_dropdown_layer(left, top, win_w, win_h, window, view_cx)
-        });
+        // Its snapshot is rebuilt per frame from the terminal's live input
+        // state (see `terminal_popup_v::HistorySnapshot`).
+        let history_snapshot = self.terminal.read(cx).history_snapshot();
+        let terminal_history_layer = terminal_popup_v::history_dropdown_layer(
+            history_snapshot.as_ref(),
+            &self.terminal.downgrade(),
+            left,
+            top,
+            win_w,
+            win_h,
+            window,
+            cx,
+        );
+        // Floating menus bound through the cx handle registry (see
+        // `panel::explorer_popup`), mounted on the same detached top layer
+        // so they are never clipped by their owning panel.
+        let floating_close: FloatingMenuCloseHandler = {
+            let main = cx.weak_entity();
+            Rc::new(move |cx| {
+                let _ = main.update(cx, |main, mcx| main.unbind_floating_layer(mcx));
+            })
+        };
+        let floating_layer_element = context_menu_layer(
+            self.floating_layer.as_ref(),
+            &floating_close,
+            left,
+            top,
+            win_w,
+            win_h,
+            cx,
+        );
+
+        // Menu-bar dropdown bound through the cx handle registry (see
+        // `menu_popup`), mounted on the same detached top layer. The
+        // host close handler unbinds it and clears the menu bar mirror.
+        let menu_close: FloatingMenuCloseHandler = {
+            let main = cx.weak_entity();
+            let menu_bar = self.menu_bar.downgrade();
+            Rc::new(move |cx| {
+                let _ = main.update(cx, |main, mcx| main.unbind_menu_layer(mcx));
+                let _ = menu_bar.update(cx, |this, cx| this.close(cx));
+            })
+        };
+        let menu_layer_element = match &self.menu_layer {
+            Some(binding) => menu_popup::dropdown_layer(
+                binding,
+                &menu_close,
+                &cx.weak_entity(),
+                &self.menu_bar.downgrade(),
+                chrome_height,
+                win_w,
+                win_h,
+                window,
+                cx,
+            ),
+            None => div().into_any_element(),
+        };
+
+        // Panel settings dropdown bound through the cx handle registry
+        // (see `settings_popup`), on the same detached top layer.
+        // The host close handler unbinds it and clears the owning
+        // panel's mirror.
+        let panel_settings_layer_element = match &self.panel_settings_layer {
+            Some(binding) => {
+                let panel_entity = self
+                    .panel_list()
+                    .iter()
+                    .find_map(|(reference, entity)| {
+                        (*reference == binding.panel_ref).then(|| (*entity).clone())
+                    });
+                match panel_entity {
+                    Some(panel_entity) => {
+                        let panel_weak = panel_entity.downgrade();
+                        let close_main = cx.weak_entity();
+                        let close_panel = panel_weak.clone();
+                        let panel_close: FloatingMenuCloseHandler =
+                            Rc::new(move |cx| {
+                                let _ = close_main.update(cx, |main, mcx| {
+                                    main.unbind_panel_settings_layer(mcx)
+                                });
+                                let _ = close_panel.update(cx, |this, cx| {
+                                    this.close_settings_menu(cx)
+                                });
+                            });
+                        settings_popup::settings_layer(
+                            binding,
+                            &panel_close,
+                            &cx.weak_entity(),
+                            &panel_weak,
+                            left,
+                            top,
+                            win_w,
+                            win_h,
+                            window,
+                            cx,
+                        )
+                    }
+                    None => div().into_any_element(),
+                }
+            }
+            None => div().into_any_element(),
+        };
 
         self.sync_filer(cx);
         self.sync_child_props(cx, win_w);
-
-        // Panel settings use the same top-layer approach as the main menu so
-        // they are not clipped by a panel's `overflow_hidden` frame.
-        let mut panel_settings_layers = Vec::new();
-        if show_panels {
-            if self.layout.panel_visible(PaneZone::Left)
-                && self.left_panel.read(cx).settings_menu_open()
-            {
-                panel_settings_layers.push(self.left_panel.update(cx, |view, view_cx| {
-                    view.settings_dropdown_layer(left, top, win_w, win_h, window, view_cx)
-                }));
-            }
-            if self.layout.panel_visible(PaneZone::Right)
-                && self.right_panel.read(cx).settings_menu_open()
-            {
-                panel_settings_layers.push(self.right_panel.update(cx, |view, view_cx| {
-                    view.settings_dropdown_layer(left, top, win_w, win_h, window, view_cx)
-                }));
-            }
-            if self.layout.panel_visible(PaneZone::Footer)
-                && self.footer_panel.read(cx).settings_menu_open()
-            {
-                panel_settings_layers.push(self.footer_panel.update(cx, |view, view_cx| {
-                    view.settings_dropdown_layer(left, top, win_w, win_h, window, view_cx)
-                }));
-            }
-            if left_split
-                && self.layout.panel_visible(PaneZone::Left)
-                && self.left_panel_secondary.read(cx).settings_menu_open()
-            {
-                panel_settings_layers.push(self.left_panel_secondary.update(cx, |view, view_cx| {
-                    view.settings_dropdown_layer(left, top, win_w, win_h, window, view_cx)
-                }));
-            }
-            if right_split
-                && self.layout.panel_visible(PaneZone::Right)
-                && self.right_panel_secondary.read(cx).settings_menu_open()
-            {
-                panel_settings_layers.push(self.right_panel_secondary.update(cx, |view, view_cx| {
-                    view.settings_dropdown_layer(left, top, win_w, win_h, window, view_cx)
-                }));
-            }
-            if footer_split
-                && self.layout.panel_visible(PaneZone::Footer)
-                && self.footer_panel_secondary.read(cx).settings_menu_open()
-            {
-                panel_settings_layers.push(self.footer_panel_secondary.update(cx, |view, view_cx| {
-                    view.settings_dropdown_layer(left, top, win_w, win_h, window, view_cx)
-                }));
-            }
-        }
 
         let content = div()
             .id("termx-root")
@@ -1224,15 +1443,6 @@ impl Render for MainView {
             .when(status_visible, |el| {
                 el.child(self.status.clone())
             })
-            // Floating menu dropdown (click-away backdrop + panel), mounted
-            // after the body so it paints over the workspace.
-            .when(menu_open, |el| {
-                el.child(self.menu_bar.update(cx, |view, view_cx| {
-                    view.dropdown_layer(chrome_height, win_w, win_h, window, view_cx)
-                }))
-            })
-            // Floating panel settings menus, above the workspace and status bar.
-            .children(panel_settings_layers)
             // macOS-style crisp `1px` outer window perimeter border (adapts to Dark / Light / Gold)
             .child(term_ui::shell::WindowBorderOverlay {
                 visible: !self.native_decorations_active,
@@ -1241,15 +1451,18 @@ impl Render for MainView {
         // Unpadded window root: the inset panel sits inside, while the resize
         // handle layer is a sibling measured from the real window edge so its
         // corners cover the transparent shadow margin too.
-        // Keep the floating layer outside the clipped main content while
-        // mounting it in the same content-local coordinate system.
-        let content_with_history_layer = div()
+        // Keep the floating layers outside the clipped main content while
+        // mounting them in the same content-local coordinate system.
+        let content_with_floating_layers = div()
             .relative()
             .size_full()
             .child(content)
-            .child(terminal_history_layer);
+            .child(terminal_history_layer)
+            .child(menu_layer_element)
+            .child(panel_settings_layer_element)
+            .child(floating_layer_element);
         term_ui::shell::window_root_with_inset(
-            content_with_history_layer,
+            content_with_floating_layers,
             left,
             right,
             top,

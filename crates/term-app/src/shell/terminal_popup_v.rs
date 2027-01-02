@@ -6,8 +6,8 @@
 //! command or close the list.
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, Bounds, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
 };
 use term_terminal::HistorySuggestion;
 use term_ui::forms::{
@@ -115,7 +115,8 @@ fn history_option_row(
     suggestion: &HistorySuggestion,
     is_selected: bool,
     font_family: &SharedString,
-    cx: &mut Context<TerminalView>,
+    terminal: &WeakEntity<TerminalView>,
+    cx: &App,
 ) -> AnyElement {
     let command = suggestion.command.clone();
     let count = history_use_count(suggestion.uses, cx);
@@ -126,126 +127,166 @@ fn history_option_row(
         .font_features(terminal_font_features())
         .child(select_value(command.clone()).text_ellipsis())
         .child(count)
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.insert_history_command(command.clone(), window, cx);
-        }))
+        .on_click({
+            let terminal_row = terminal.clone();
+            move |_, window, cx| {
+                let _ = terminal_row.update(cx, |this, cx| {
+                    this.insert_history_command(command.clone(), window, cx);
+                });
+            }
+        })
         .into_any_element()
 }
 
+/// Snapshot of the live history list, taken by `MainView` each frame
+/// it renders the top layer. Unlike the menu bindings, the history
+/// list is derived state (suggestions, selection and cursor anchor
+/// change with every keystroke and output refresh), so its binding
+/// is rebuilt per frame from `TerminalView` instead of being stored
+/// when the list opens; the rows still dispatch back into the
+/// terminal through its weak entity, as in `explorer_popup`.
+pub(crate) struct HistorySnapshot {
+    suggestions: Vec<HistorySuggestion>,
+    selected: usize,
+    cursor_row: u16,
+    cursor_col: u16,
+    bounds: Bounds<Pixels>,
+    cell_width: f32,
+    line_height: f32,
+    font_family: SharedString,
+}
+
 impl TerminalView {
-    /// Build the detached history list for the main view's top layer.
-    ///
-    /// The list is anchored to the cursor cell and kept on screen. It opens
-    /// below the cursor, flips above when there is not enough room, and is
-    /// clamped to the terminal viewport and the window content area.
-    pub(crate) fn history_dropdown_layer(
-        &mut self,
-        content_left: f32,
-        content_top: f32,
-        content_width: f32,
-        content_height: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (suggestions, selected, cursor) = {
-            let Some(tab) = self.active_tab() else {
-                return div().absolute().inset_0().into_any_element();
-            };
-            if !tab.input.is_open() {
-                return div().absolute().inset_0().into_any_element();
-            }
-            (
-                tab.input.suggestions.clone(),
-                tab.input.selected,
-                tab.snapshot.cursor,
-            )
-        };
-        let Some(geometry) = self.selection_geometry.get() else {
-            // The input anchor is populated by the first paint. The existing
-            // snapshot refresh will render the list on the following frame.
-            return div().absolute().inset_0().into_any_element();
-        };
-        if suggestions.is_empty() {
-            return div().absolute().inset_0().into_any_element();
+    /// Current history-list snapshot, or `None` when no list is open
+    /// (or its geometry has not painted yet). `MainView` mounts
+    /// [`history_dropdown_layer`] from this on its top layer.
+    pub(crate) fn history_snapshot(&self) -> Option<HistorySnapshot> {
+        let tab = self.active_tab()?;
+        if !tab.input.is_open() {
+            return None;
         }
-
-        // Canvas bounds are window-local, while the main view's top layer uses
-        // content-local coordinates (excluding the window shadow margins).
-        let cursor_x = f32::from(geometry.bounds.origin.x)
-            + geometry.cell_width * f32::from(cursor.col)
-            - content_left;
-        // Keep this as the top of the cursor row. The below-placement adds one
-        // line height below; using the row bottom here as well would move the
-        // list down by an extra terminal line.
-        let cursor_y = f32::from(geometry.bounds.origin.y)
-            + geometry.line_height * f32::from(cursor.row)
-            - content_top;
-
-        let longest = suggestions
-            .iter()
-            .map(|suggestion| suggestion.command.chars().count())
-            .max()
-            .unwrap_or(1);
-        let available_width = (content_width - 16.0).max(1.0);
-        let width = (longest as f32 * geometry.cell_width + 88.0)
-            .max(220.0)
-            .min(available_width);
-        // Never taller than the window content area. A very short window scrolls
-        // the rows instead of pushing them past the main window edge.
-        let height = select_menu_height_at_scale(suggestions.len(), window.scale_factor())
-            .min((content_height - 2.0 * HISTORY_EDGE_MARGIN).max(1.0));
-        let left = cursor_x.clamp(
-            HISTORY_EDGE_MARGIN,
-            (content_width - width - HISTORY_EDGE_MARGIN).max(HISTORY_EDGE_MARGIN),
-        );
-        // The canvas bounds are the terminal viewport in window coordinates.
-        // Convert its edges into the content-local space used by this layer.
-        let viewport_top = f32::from(geometry.bounds.origin.y) - content_top;
-        let viewport_bottom = viewport_top + f32::from(geometry.bounds.size.height);
-        let top = history_dropdown_top(
-            cursor_y,
-            geometry.line_height,
-            height,
-            viewport_top,
-            viewport_bottom,
-            content_height,
-        );
-
-        let font_family = self.font_family.clone();
-        let rows: Vec<AnyElement> = suggestions
-            .iter()
-            .enumerate()
-            .map(|(index, suggestion)| {
-                history_option_row(index, suggestion, index == selected, &font_family, cx)
-            })
-            .collect();
-        let menu = positioned_select_menu(
-            "terminal-history-dropdown",
-            cx,
-            left,
-            top,
-            width,
-            height,
-        )
-        .overflow_y_scroll()
-        .child(div().children(rows));
-
-        div()
-            .id("terminal-history-backdrop")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    this.close_history();
-                    cx.notify();
-                }),
-            )
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(menu)
-            .into_any_element()
+        // The input anchor is populated by the first paint. The existing
+        // snapshot refresh will render the list on the following frame.
+        let geometry = self.selection_geometry.get()?;
+        if tab.input.suggestions.is_empty() {
+            return None;
+        }
+        Some(HistorySnapshot {
+            suggestions: tab.input.suggestions.clone(),
+            selected: tab.input.selected,
+            cursor_row: tab.snapshot.cursor.row,
+            cursor_col: tab.snapshot.cursor.col,
+            bounds: geometry.bounds,
+            cell_width: geometry.cell_width,
+            line_height: geometry.line_height,
+            font_family: self.font_family.clone(),
+        })
     }
+}
+
+/// Build the detached history list for the main view's top layer from
+/// a [`HistorySnapshot`] (see [`TerminalView::history_snapshot`]).
+/// The list is anchored to the cursor cell and kept on screen. It opens
+/// below the cursor, flips above when there is not enough room, and is
+/// clamped to the terminal viewport and the window content area.
+pub(crate) fn history_dropdown_layer(
+    snapshot: Option<&HistorySnapshot>,
+    terminal: &WeakEntity<TerminalView>,
+    content_left: f32,
+    content_top: f32,
+    content_width: f32,
+    content_height: f32,
+    window: &mut Window,
+    cx: &App,
+) -> AnyElement {
+    let Some(snapshot) = snapshot else {
+        return div().into_any_element();
+    };
+
+    // Canvas bounds are window-local, while the main view's top layer uses
+    // content-local coordinates (excluding the window shadow margins).
+    let cursor_x = f32::from(snapshot.bounds.origin.x)
+        + snapshot.cell_width * f32::from(snapshot.cursor_col)
+        - content_left;
+    // Keep this as the top of the cursor row. The below-placement adds one
+    // line height below; using the row bottom here as well would move the
+    // list down by an extra terminal line.
+    let cursor_y = f32::from(snapshot.bounds.origin.y)
+        + snapshot.line_height * f32::from(snapshot.cursor_row)
+        - content_top;
+
+    let longest = snapshot
+        .suggestions
+        .iter()
+        .map(|suggestion| suggestion.command.chars().count())
+        .max()
+        .unwrap_or(1);
+    let available_width = (content_width - 16.0).max(1.0);
+    let width = (longest as f32 * snapshot.cell_width + 88.0)
+        .max(220.0)
+        .min(available_width);
+    // Never taller than the window content area. A very short window scrolls
+    // the rows instead of pushing them past the main window edge.
+    let height = select_menu_height_at_scale(snapshot.suggestions.len(), window.scale_factor())
+        .min((content_height - 2.0 * HISTORY_EDGE_MARGIN).max(1.0));
+    let left = cursor_x.clamp(
+        HISTORY_EDGE_MARGIN,
+        (content_width - width - HISTORY_EDGE_MARGIN).max(HISTORY_EDGE_MARGIN),
+    );
+    // The canvas bounds are the terminal viewport in window coordinates.
+    // Convert its edges into the content-local space used by this layer.
+    let viewport_top = f32::from(snapshot.bounds.origin.y) - content_top;
+    let viewport_bottom = viewport_top + f32::from(snapshot.bounds.size.height);
+    let top = history_dropdown_top(
+        cursor_y,
+        snapshot.line_height,
+        height,
+        viewport_top,
+        viewport_bottom,
+        content_height,
+    );
+
+    let rows: Vec<AnyElement> = snapshot
+        .suggestions
+        .iter()
+        .enumerate()
+        .map(|(index, suggestion)| {
+            history_option_row(
+                index,
+                suggestion,
+                index == snapshot.selected,
+                &snapshot.font_family,
+                terminal,
+                cx,
+            )
+        })
+        .collect();
+    let menu = positioned_select_menu(
+        "terminal-history-dropdown",
+        cx,
+        left,
+        top,
+        width,
+        height,
+    )
+    .overflow_y_scroll()
+    .child(div().children(rows));
+
+    let terminal_backdrop = terminal.clone();
+    div()
+        .id("terminal-history-backdrop")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let _ = terminal_backdrop.update(cx, |this, cx| {
+                this.close_history();
+                cx.notify();
+            });
+        })
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .child(menu)
+        .into_any_element()
 }
 
 #[cfg(test)]
