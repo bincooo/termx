@@ -10,7 +10,7 @@ use async_channel::{Receiver, Sender, TryRecvError};
 use term_theme::TerminalScheme;
 
 use crate::engine::{TerminalEngine, TerminalGridSize, TerminalSelectionRange, TerminalSnapshot};
-use crate::model::ConnectionProfile;
+use crate::model::{ConnectionProfile, TransportKind};
 use crate::mouse::TerminalMouseEvent;
 use crate::transport::{self, Transport};
 
@@ -45,12 +45,60 @@ impl SessionState {
     }
 }
 
+/// Which kind of interactive ssh prompt was detected in the byte stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthPromptKind {
+    /// Host-key confirmation (`Are you sure you want to continue connecting?`).
+    HostKey,
+    /// Password prompt (including keyboard-interactive password prompts).
+    Password,
+    /// Private-key passphrase prompt (`Enter passphrase for key ...`).
+    Passphrase,
+    /// A keyboard-interactive question from the server (OTP, 2FA, ...).
+    /// The stream carries no structured name/instructions/echo flag like
+    /// the protocol-level prompts on feature/gpui, so only the question
+    /// text is available; it is always answered masked in the dialog.
+    KeyboardInteractive,
+}
+
+/// One interactive ssh prompt awaiting an answer, surfaced so the UI can
+/// confirm it in a dialog instead of leaving the operator to type blind
+/// in the pane. The prompt text also reaches the terminal engine, so
+/// answering in the pane remains a working fallback.
+#[derive(Clone, Debug)]
+pub struct AuthPrompt {
+    /// Monotonic id, echoed back by `TerminalSession::respond_auth_prompt`.
+    pub id: u64,
+    pub kind: AuthPromptKind,
+    /// Prompt text for display: the full host-key block (including the
+    /// fingerprint lines) or the single password/passphrase line.
+    pub message: String,
+    /// 1-based count of secret prompts so far in this session (host-key
+    /// prompts are not counted); >1 means a previous answer was rejected.
+    pub attempt: u32,
+    /// Host-key only: host as printed by ssh (`host (1.2.3.4)` or
+    /// `[host]:port`, including the parenthesised address when present).
+    pub host: Option<String>,
+    /// Host-key only: key algorithm (`ED25519`, `RSA`, `ECDSA`, ...).
+    pub algorithm: Option<String>,
+    /// Host-key only: `SHA256:...` fingerprint. Answering a host-key
+    /// prompt with this string trusts the key for this connection only
+    /// (OpenSSH does not write it to known_hosts), mirroring feature/gpui's
+    /// `HostKeyDecision::AcceptOnce`; answering `yes` saves it.
+    pub fingerprint: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
     FrameUpdated(u64),
     StateChanged(SessionState),
     Error(String),
     Exited,
+    /// ssh is blocked on an interactive prompt; see [`AuthPrompt`].
+    AuthPrompt(AuthPrompt),
+    /// The prompt was answered (for example by typing in the pane, which
+    /// the dialog cannot observe directly) or the session ended prompting.
+    AuthPromptResolved(u64),
 }
 
 enum SessionCommand {
@@ -64,6 +112,12 @@ enum SessionCommand {
         request_id: u64,
         selection: TerminalSelectionRange,
         buffer_revision: u64,
+    },
+    /// Answer a detected ssh auth prompt (`None` cancels the prompt by
+    /// disconnecting, which is how an interactive ssh refuses to continue).
+    RespondAuth {
+        id: u64,
+        answer: Option<String>,
     },
     Disconnect,
 }
@@ -198,6 +252,19 @@ impl TerminalSession {
                 .is_ok()
     }
 
+    /// Answer an auth prompt previously reported via
+    /// [`SessionEvent::AuthPrompt`]. `Some` is written to the transport
+    /// followed by Enter; `None` cancels the prompt, which disconnects the
+    /// session (ssh has no way to skip a password prompt and carry on).
+    /// Returns false when the queue is full, the session has stopped, or
+    /// the id is stale (already answered in the pane).
+    pub fn respond_auth_prompt(&self, id: u64, answer: Option<String>) -> bool {
+        self.inner
+            .command_tx
+            .try_send(SessionCommand::RespondAuth { id, answer })
+            .is_ok()
+    }
+
     /// Queue a mouse event for encoding and delivery to the terminal
     /// application. The worker checks the live parser mode before writing;
     /// the UI snapshot is used only to choose the local interaction path.
@@ -305,6 +372,319 @@ fn feed_error(engine: &mut TerminalEngine, message: &str) {
     let _ = engine.feed(text.as_bytes());
 }
 
+/// Rolling tail retained for auth-prompt detection: enough for the whole
+/// multi-line host-key block, small enough to stay cheap on a busy pane.
+const AUTH_TAIL_MAX: usize = 8192;
+const AUTH_TAIL_KEEP: usize = 4096;
+
+struct DetectedPrompt {
+    kind: AuthPromptKind,
+    message: String,
+    /// Byte offset of the prompt start within the scanner tail.
+    start: usize,
+    host: Option<String>,
+    algorithm: Option<String>,
+    fingerprint: Option<String>,
+}
+
+enum ScannerEvent {
+    Prompt(AuthPrompt),
+    Resolved(u64),
+}
+
+/// Observes the outgoing byte stream of an ssh session for the prompts
+/// ssh blocks on (host-key confirmation, password, key passphrase) so the
+/// UI can confirm them in a dialog. Detection is observation-only: every
+/// byte still reaches the engine, so a missed prompt degrades to plain
+/// terminal behaviour and typing the answer in the pane keeps working.
+/// A prompt answered in the pane is noticed on the next output chunk and
+/// reported as resolved, which dismisses the dialog.
+struct AuthPromptScanner {
+    enabled: bool,
+    /// Normalised tail: ANSI escapes stripped, CRLF folded to LF.
+    tail: String,
+    next_id: u64,
+    /// (id, prompt start offset in `tail`) awaiting an answer.
+    outstanding: Option<(u64, usize)>,
+    /// Still in the pre-shell authentication phase. Generic
+    /// keyboard-interactive questions are only matched while this holds,
+    /// so ordinary shell output later cannot false-positive a dialog;
+    /// the specific password/passphrase patterns match at any time
+    /// (they also cover a later `sudo` prompt).
+    auth_phase: bool,
+    answered_any: bool,
+    secret_attempts: u32,
+}
+
+impl AuthPromptScanner {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            tail: String::new(),
+            next_id: 1,
+            outstanding: None,
+            auth_phase: true,
+            answered_any: false,
+            secret_attempts: 0,
+        }
+    }
+
+    /// Forget an outstanding prompt answered through the dialog. Returns
+    /// false for a stale id (the pane answered first).
+    fn clear_outstanding(&mut self, id: u64) -> bool {
+        match self.outstanding {
+            Some((outstanding, _)) if outstanding == id => {
+                self.outstanding = None;
+                self.answered_any = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn observe(&mut self, bytes: &[u8]) -> Vec<ScannerEvent> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let outstanding_at_entry = self.outstanding.is_some();
+        let chunk_text = String::from_utf8_lossy(bytes);
+        let chunk_has_lines = bytes.contains(&b'\n')
+            && !chunk_text.contains("Permission denied");
+        append_normalised(&mut self.tail, bytes);
+        self.trim_tail();
+        let detected = detect_auth_prompt(&self.tail, self.auth_phase);
+        // The first ordinary line after an answered prompt means the
+        // shell (or its banner) started: close the generic-prompt window.
+        // A `Permission denied` line keeps the phase open for the retry
+        // prompt that follows it.
+        if !outstanding_at_entry
+            && detected.is_none()
+            && self.answered_any
+            && chunk_has_lines
+        {
+            self.auth_phase = false;
+        }
+        let mut events = Vec::new();
+        if let Some((id, start)) = self.outstanding {
+            match &detected {
+                // The same prompt still sits at the tail (split delivery
+                // across chunks): keep waiting for the answer.
+                Some(detected) if detected.start == start => return events,
+                // A new prompt (retry) replaced it, or output moved on:
+                // ssh is no longer blocked on the outstanding prompt.
+                Some(detected) => {
+                    events.push(ScannerEvent::Resolved(id));
+                    events.push(ScannerEvent::Prompt(self.emit(detected)));
+                }
+                None => {
+                    self.outstanding = None;
+                    self.answered_any = true;
+                    events.push(ScannerEvent::Resolved(id));
+                }
+            }
+            return events;
+        }
+        if let Some(detected) = detected {
+            events.push(ScannerEvent::Prompt(self.emit(&detected)));
+        }
+        events
+    }
+
+    fn emit(&mut self, detected: &DetectedPrompt) -> AuthPrompt {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1).max(1);
+        self.outstanding = Some((id, detected.start));
+        let attempt = if detected.kind == AuthPromptKind::HostKey {
+            1
+        } else {
+            self.secret_attempts = self.secret_attempts.saturating_add(1).max(1);
+            self.secret_attempts
+        };
+        AuthPrompt {
+            id,
+            kind: detected.kind,
+            message: detected.message.clone(),
+            attempt,
+            host: detected.host.clone(),
+            algorithm: detected.algorithm.clone(),
+            fingerprint: detected.fingerprint.clone(),
+        }
+    }
+
+    fn trim_tail(&mut self) {
+        if self.tail.len() <= AUTH_TAIL_MAX {
+            return;
+        }
+        let mut cut = self.tail.len() - AUTH_TAIL_KEEP;
+        while cut < self.tail.len() && !self.tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        if let Some((_, start)) = self.outstanding.as_mut() {
+            *start = start.saturating_sub(cut);
+        }
+        self.tail.drain(..cut);
+    }
+}
+
+/// Match a prompt awaiting input at the very end of the normalised tail.
+/// A prompt has no trailing newline: ssh flushed the question and is now
+/// blocked reading the answer, which is what makes the end-of-tail test
+/// reliable against ordinary shell output (lines end with `\n`).
+fn detect_auth_prompt(tail: &str, auth_phase: bool) -> Option<DetectedPrompt> {
+    let trimmed = tail.trim_end_matches([' ', '\t']);
+    if trimmed.is_empty() || trimmed.ends_with('\n') {
+        return None;
+    }
+    let line_start = trimmed.rfind('\n').map_or(0, |index| index + 1);
+    let last_line = &trimmed[line_start..];
+
+    // Host-key confirmation is a multi-line block ending in the
+    // `(yes/no/[fingerprint])?` question. Parse the structured identity
+    // (host / algorithm / fingerprint) feature/gpui carries in its
+    // HostIdentity, as far as the text block supplies it.
+    if trimmed.ends_with('?') && last_line.contains("continue connecting") {
+        let block_start = trimmed
+            .rfind("The authenticity of host")
+            .unwrap_or_else(|| last_lines_start(trimmed, 6));
+        let block = &trimmed[block_start..];
+        // First quoted span on the authenticity line (the apostrophe in
+        // `can't` later in the same line must not win the search).
+        let host = block.lines().find_map(|line| {
+            let quoted_start = line.find('\'')?;
+            let rest = &line[quoted_start + 1..];
+            let quoted_end = rest.find('\'')?;
+            Some(rest[..quoted_end].to_owned())
+        });
+        let mut algorithm = None;
+        let mut fingerprint = None;
+        for line in block.lines() {
+            if line.contains("key fingerprint is") {
+                algorithm = line.split_whitespace().next().map(ToOwned::to_owned);
+            }
+            if fingerprint.is_none() {
+                fingerprint = line.split_whitespace().find_map(|token| {
+                    token
+                        .strip_prefix("SHA256:")
+                        .map(|rest| format!("SHA256:{}", rest.trim_end_matches(['.', ','])))
+                });
+            }
+        }
+        return Some(DetectedPrompt {
+            kind: AuthPromptKind::HostKey,
+            message: block.trim().to_owned(),
+            start: block_start,
+            host,
+            algorithm,
+            fingerprint,
+        });
+    }
+
+    if trimmed.ends_with(':') || trimmed.ends_with('?') {
+        let lower = last_line.to_ascii_lowercase();
+        let specific = if lower.contains("passphrase") {
+            Some(AuthPromptKind::Passphrase)
+        } else if lower.contains("password") {
+            Some(AuthPromptKind::Password)
+        } else {
+            None
+        };
+        let kind = match specific {
+            Some(kind) => kind,
+            // Generic keyboard-interactive question, only while still in
+            // the authentication phase (see AuthPromptScanner::auth_phase).
+            None if auth_phase && last_line.trim().len() >= 3 => {
+                AuthPromptKind::KeyboardInteractive
+            }
+            None => return None,
+        };
+        return Some(DetectedPrompt {
+            kind,
+            message: last_line.trim().to_owned(),
+            start: line_start,
+            host: None,
+            algorithm: None,
+            fingerprint: None,
+        });
+    }
+
+    None
+}
+
+/// Byte offset where the last `count` lines of `text` begin.
+fn last_lines_start(text: &str, count: usize) -> usize {
+    let mut start = 0;
+    let mut lines = 0;
+    let mut cursor = text.len();
+    while lines < count {
+        match text[..cursor].rfind('\n') {
+            Some(index) => {
+                start = index + 1;
+                lines += 1;
+                if index == 0 {
+                    break;
+                }
+                cursor = index;
+            }
+            None => {
+                start = 0;
+                break;
+            }
+        }
+    }
+    start
+}
+
+/// Append `bytes` to the scanner tail with ANSI escapes removed and CRLF
+/// folded to LF. Escape sequences split across chunks may leak their tail
+/// end into the buffer; ssh's own prompts are plain text, and the state
+/// machine only has to survive the remote banner noise around them.
+fn append_normalised(tail: &mut String, bytes: &[u8]) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Ground,
+        Escaped,
+        Csi,
+        Osc,
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut chars = text.chars().peekable();
+    let mut mode = Mode::Ground;
+    while let Some(ch) = chars.next() {
+        match mode {
+            Mode::Osc => {
+                if ch == '\u{7}' || ch == '\u{1b}' {
+                    mode = Mode::Ground;
+                }
+            }
+            Mode::Csi => {
+                if ('\u{40}'..='\u{7e}').contains(&ch) {
+                    mode = Mode::Ground;
+                }
+            }
+            Mode::Escaped => {
+                mode = match ch {
+                    '[' => Mode::Csi,
+                    ']' => Mode::Osc,
+                    _ => Mode::Ground,
+                };
+            }
+            Mode::Ground => match ch {
+                '\u{1b}' => mode = Mode::Escaped,
+                // Fold CRLF (and lone CR) to a single LF so prompt lines
+                // compare equal regardless of the PTY's ONLCR setting.
+                '\r' => {
+                    if chars.peek() != Some(&'\n') {
+                        tail.push('\n');
+                    }
+                }
+                '\n' | '\t' => tail.push(ch),
+                ch if ch.is_control() => {}
+                ch => tail.push(ch),
+            },
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_session(
     profile: ConnectionProfile,
@@ -350,6 +730,11 @@ fn run_session(
     // Ctrl+L may produce its readline redraw in a later PTY read. Keep the
     // viewport at the bottom through that first output as well.
     let mut scroll_to_bottom_pending = false;
+    // Only ssh blocks on interactive prompts; other transports have no
+    // prompt phase to confirm.
+    let mut auth_scanner = AuthPromptScanner::new(
+        real_transport && profile.transport == TransportKind::Ssh,
+    );
     'session: loop {
         // Commands are drained without blocking output processing.  A full
         // input queue applies backpressure to the caller instead of the UI.
@@ -428,6 +813,31 @@ fn run_session(
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     *result = Some((request_id, text));
                 }
+                Ok(SessionCommand::RespondAuth { id, answer }) => {
+                    if auth_scanner.clear_outstanding(id) {
+                        match answer {
+                            Some(answer) => {
+                                let mut bytes = answer.into_bytes();
+                                bytes.push(b'\r');
+                                if let Some(active) = transport.as_mut()
+                                    && let Err(error) = active.write(&bytes)
+                                {
+                                    feed_error(&mut engine, &error.to_string());
+                                    publish(&mut engine, &latest_frame, &event_tx);
+                                    set_state(&state, SessionState::Disconnected, &event_tx);
+                                    let _ =
+                                        event_tx.try_send(SessionEvent::Error(error.to_string()));
+                                    break 'session;
+                                }
+                            }
+                            None => {
+                                let _ =
+                                    event_tx.try_send(SessionEvent::AuthPromptResolved(id));
+                                break 'session;
+                            }
+                        }
+                    }
+                }
                 Ok(SessionCommand::Disconnect) => break 'session,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Closed) => break 'session,
@@ -442,6 +852,21 @@ fn run_session(
                     break;
                 }
                 Ok(count) => {
+                    // Surface ssh auth prompts to the UI (dialog) before
+                    // publishing the frame; the bytes still feed the engine
+                    // below, so pane-typed answers keep working.
+                    for scanner_event in auth_scanner.observe(&buffer[..count]) {
+                        match scanner_event {
+                            ScannerEvent::Prompt(prompt) => {
+                                let _ = event_tx
+                                    .try_send(SessionEvent::AuthPrompt(prompt));
+                            }
+                            ScannerEvent::Resolved(id) => {
+                                let _ = event_tx
+                                    .try_send(SessionEvent::AuthPromptResolved(id));
+                            }
+                        }
+                    }
                     let replies = engine.feed(&buffer[..count]);
                     if scroll_to_bottom_pending {
                         engine.scroll_to_bottom();
@@ -520,5 +945,69 @@ mod tests {
             session.disconnect();
             assert!(!session.snapshot().rows.is_empty());
         }
+    }
+
+    #[test]
+    fn detects_password_and_passphrase_prompts_at_tail() {
+        let detected = detect_auth_prompt("banner\nuser@host's password: ", true)
+            .expect("password prompt");
+        assert_eq!(detected.kind, AuthPromptKind::Password);
+        assert_eq!(detected.message, "user@host's password:");
+
+        let detected =
+            detect_auth_prompt("Enter passphrase for key '/home/u/.ssh/id_ed25519': ", true)
+                .expect("passphrase prompt");
+        assert_eq!(detected.kind, AuthPromptKind::Passphrase);
+
+        // A completed line is ordinary output, not a prompt.
+        assert!(detect_auth_prompt("user@host's password:\n", true).is_none());
+        assert!(detect_auth_prompt("some log line: done\n", true).is_none());
+        // Generic questions only match inside the auth phase.
+        let detected = detect_auth_prompt("Verification code: ", true).expect("ki prompt");
+        assert_eq!(detected.kind, AuthPromptKind::KeyboardInteractive);
+        assert!(detect_auth_prompt("Verification code: ", false).is_none());
+    }
+
+    #[test]
+    fn detects_host_key_confirmation_with_fingerprint_context() {
+        let tail = "Warning: Permanently added 'host'(ED25519) to the list.\n\
+            The authenticity of host 'host (1.2.3.4)' can't be established.\n\
+            ED25519 key fingerprint is SHA256:abc123.\n\
+            Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+        let detected = detect_auth_prompt(tail, true).expect("host key prompt");
+        assert_eq!(detected.kind, AuthPromptKind::HostKey);
+        assert!(detected.message.contains("SHA256:abc123"));
+        assert!(detected.message.contains("authenticity of host"));
+        assert_eq!(
+            detected.host.as_deref(),
+            Some("host (1.2.3.4)")
+        );
+        assert_eq!(detected.algorithm.as_deref(), Some("ED25519"));
+        assert_eq!(detected.fingerprint.as_deref(), Some("SHA256:abc123"));
+    }
+
+    #[test]
+    fn scanner_emits_once_and_resolves_when_pane_answers() {
+        let mut scanner = AuthPromptScanner::new(true);
+        // Split delivery: nothing until the prompt is complete.
+        assert!(scanner.observe(b"user@ho").is_empty());
+        let events = scanner.observe(b"st's password: ");
+        assert_eq!(events.len(), 1);
+        let ScannerEvent::Prompt(prompt) = &events[0] else {
+            panic!("expected prompt event");
+        };
+        assert_eq!(prompt.kind, AuthPromptKind::Password);
+        // Trailing space chunk: still the same outstanding prompt.
+        assert!(scanner.observe(b" ").is_empty());
+        // Output moving on means the pane answered; dialog must dismiss.
+        let events = scanner.observe(b"\r\nlast login: today\r\n");
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], ScannerEvent::Resolved(id) if id == prompt.id));
+    }
+
+    #[test]
+    fn scanner_disabled_never_emits() {
+        let mut scanner = AuthPromptScanner::new(false);
+        assert!(scanner.observe(b"user@host's password: ").is_empty());
     }
 }

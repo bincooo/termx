@@ -26,4 +26,6 @@ pub use model::{
 pub use mouse::{
     TerminalMouseButton, TerminalMouseEvent, TerminalMouseEventKind, TerminalMouseMode,
 };
-pub use session::{SessionEvent, SessionState, TerminalSession};
+pub use session::{
+    AuthPrompt, AuthPromptKind, SessionEvent, SessionState, TerminalSession,
+};

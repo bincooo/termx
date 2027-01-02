@@ -230,6 +230,30 @@
     "focus_mode_removed": "Focus mode removed."
   },
   "terminal": {
+    "auth_prompt": {
+      "category": "SSH",
+      "endpoint": "Host",
+      "host_key_title": "Unknown host key",
+      "password_title": "Password",
+      "passphrase_title": "Key passphrase",
+      "secret_hint": "Your entry is sent only to this SSH session and is not saved.",
+      "confirm": "Continue",
+      "cancel": "Cancel",
+      "trust": "Accept & save",
+      "reject": "Reject",
+      "auth_category": "Auth",
+      "security_category": "Security",
+      "keyboard_title": "Keyboard-interactive",
+      "accept_once": "Accept once",
+      "attempt_failed": "Authentication failed; try again.",
+      "response_hint": "The response is not saved and is always masked.",
+      "password_label": "Password",
+      "passphrase_label": "Passphrase (empty for an unencrypted key)",
+      "response_label": "Response",
+      "host_authenticity": "The authenticity of host '{host}' can't be established.",
+      "host_fingerprint_is": "key fingerprint is",
+      "hostkey_question": "Are you sure you want to continue connecting?"
+    },
     "breadcrumb": {
       "shell_sessions": "Shell sessions"
     },

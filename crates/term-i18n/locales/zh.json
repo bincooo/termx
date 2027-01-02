@@ -230,6 +230,30 @@
     "focus_mode_removed": "已退出焦点模式"
   },
   "terminal": {
+    "auth_prompt": {
+      "category": "SSH",
+      "endpoint": "主机",
+      "host_key_title": "未知主机密钥",
+      "password_title": "密码",
+      "passphrase_title": "密钥口令",
+      "secret_hint": "输入只会发送到当前 SSH 会话，不会被保存。",
+      "confirm": "继续",
+      "cancel": "取消",
+      "trust": "信任并保存",
+      "reject": "拒绝",
+      "auth_category": "认证",
+      "security_category": "安全",
+      "keyboard_title": "键盘交互认证",
+      "accept_once": "仅本次信任",
+      "attempt_failed": "认证失败，请重试。",
+      "response_hint": "响应不会被保存且始终掩码显示。",
+      "password_label": "密码",
+      "passphrase_label": "口令（密钥未加密时留空）",
+      "response_label": "响应",
+      "host_authenticity": "主机 '{host}' 的真实性无法确认。",
+      "host_fingerprint_is": "密钥指纹为",
+      "hostkey_question": "确定要继续连接吗？"
+    },
     "breadcrumb": {
       "shell_sessions": "Shell 会话"
     },

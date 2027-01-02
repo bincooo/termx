@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -23,15 +24,21 @@ use crate::actions::{
     TERMINAL_KEY_CONTEXT, TERMINAL_WITH_SELECTION_KEY_CONTEXT, TerminalClearScrollback,
     TerminalClearSelection, TerminalCopySelection, TerminalPasteClipboard,
 };
-use term_i18n::i18n;
+use term_i18n::{i18n, i18n_args};
 use term_theme::{TerminalScheme, Theme};
 use term_terminal::{
-    CommandHistory, ConnectionProfile, HISTORY_SUGGESTION_LIMIT, HistorySuggestion,
+    AuthPromptKind, CommandHistory, ConnectionProfile, HISTORY_SUGGESTION_LIMIT, HistorySuggestion,
+    SessionEvent, SessionState,
     TerminalGridSize, TerminalMouseButton, TerminalMouseEvent, TerminalMouseEventKind,
     TerminalSelectionPoint, TerminalSelectionRange, TerminalSession, TerminalSnapshot, TerminalRow,
     TransportKind,
 };
-use term_ui::layout::{SCROLLBAR_TRACK_WIDTH, Scrollbar, ScrollbarDrag, ScrollbarGeometry};
+use term_ui::buttons::{Button, ButtonVariant};
+use term_ui::forms::{FormField, Input, InputEvent, PasswordInput, TextInput};
+use term_ui::layout::{
+    LayoutExt, SCROLLBAR_TRACK_WIDTH, Scrollbar, ScrollbarDrag, ScrollbarGeometry,
+};
+use term_ui::modal::Dialog;
 use term_ui::motion::light_sweep_bar;
 use term_ui::navigation::{tab_bar, tab_close_button, tab_item, tab_title};
 use term_ui::primitives::{IconName, tinted_icon};
@@ -930,6 +937,40 @@ enum TerminalInputEdit {
     Invalidate,
 }
 
+/// An ssh auth prompt waiting for confirmation in the dialog. Owned by
+/// `TerminalView` (not the tab) so a prompt from a background tab can
+/// still be answered; the session clone routes the answer back to the
+/// tab that emitted it.
+struct PendingAuthPrompt {
+    id: u64,
+    tab_id: usize,
+    session: TerminalSession,
+    endpoint: String,
+    kind: AuthPromptKind,
+    message: String,
+    attempt: u32,
+    host: Option<String>,
+    algorithm: Option<String>,
+    fingerprint: Option<String>,
+}
+
+/// `user@host:port` with IPv6 brackets, always with the port (feature/gpui's
+/// auth dialogs show the full endpoint, unlike `profile.endpoint()` which
+/// elides the default port).
+fn session_endpoint(profile: &ConnectionProfile) -> String {
+    let port = if profile.port == 0 { 22 } else { profile.port };
+    let host = if profile.host.contains(':') && !profile.host.starts_with('[') {
+        format!("[{}]", profile.host)
+    } else {
+        profile.host.clone()
+    };
+    if profile.username.is_empty() {
+        format!("{host}:{port}")
+    } else {
+        format!("{}@{host}:{port}", profile.username)
+    }
+}
+
 /// One independent terminal session and the metadata shown by its tab.
 #[derive(Clone)]
 pub(crate) struct TerminalTab {
@@ -940,6 +981,8 @@ pub(crate) struct TerminalTab {
     pub(crate) snapshot: Arc<TerminalSnapshot>,
     resize_cache: Rc<Cell<Option<TerminalGridSize>>>,
     pub(crate) input: TerminalInputState,
+    /// Worker events drained by the refresh loop (auth prompts today).
+    events: async_channel::Receiver<SessionEvent>,
 }
 
 impl TerminalTab {
@@ -951,6 +994,7 @@ impl TerminalTab {
             profile.name.clone()
         };
         let snapshot = session.snapshot();
+        let events = session.events();
         let input = TerminalInputState::new(&profile);
         Self {
             id,
@@ -960,6 +1004,7 @@ impl TerminalTab {
             snapshot,
             resize_cache: Rc::new(Cell::new(None)),
             input,
+            events,
         }
     }
 }
@@ -1030,6 +1075,15 @@ pub struct TerminalView {
     marked_text: String,
     /// Focus subscriptions need a Window, so install them on the first render.
     focus_listeners_installed: bool,
+    /// ssh auth prompts awaiting dialog confirmation, oldest first. The
+    /// dialog always confirms the front entry; later ones wait their turn
+    /// (multiple tabs can prompt concurrently).
+    auth_prompts: VecDeque<PendingAuthPrompt>,
+    /// Secret editor for password/passphrase dialogs, reset per prompt.
+    auth_editor: Entity<TextInput>,
+    /// Prompt id the editor was last armed for; `None` once its dialog is
+    /// gone and terminal focus has been restored.
+    auth_editor_prompt_id: Option<u64>,
 }
 
 impl TerminalView {
@@ -1072,7 +1126,8 @@ impl TerminalView {
         })
         .detach();
 
-        Self {
+        let auth_editor = cx.new(|cx| TextInput::new(cx).masked());
+        let view = Self {
             tabs: vec![tab],
             active_tab: 0,
             tab_scroll: ScrollHandle::new(),
@@ -1090,7 +1145,19 @@ impl TerminalView {
             font_family: SharedString::from("DejaVu Sans Mono"),
             marked_text: String::new(),
             focus_listeners_installed: false,
-        }
+            auth_prompts: VecDeque::new(),
+            auth_editor,
+            auth_editor_prompt_id: None,
+        };
+        // Enter inside a password/passphrase dialog submits it, exactly
+        // like the confirm button.
+        cx.subscribe(&view.auth_editor, |this, _emitter, event, cx| {
+            if matches!(*event, InputEvent::Submit) {
+                this.submit_auth_prompt(cx);
+            }
+        })
+        .detach();
+        view
     }
 
     fn refresh_snapshots(&mut self) -> Option<String> {
@@ -1115,12 +1182,132 @@ impl TerminalView {
                 }
                 tab.snapshot = next;
             }
+            // Drain worker events for this tab: ssh auth prompts join the
+            // confirmation queue, resolved prompts leave it (the prompt was
+            // answered in the pane, so the dialog must not linger).
+            while let Ok(event) = tab.events.try_recv() {
+                match event {
+                    SessionEvent::AuthPrompt(prompt) => {
+                        self.auth_prompts.push_back(PendingAuthPrompt {
+                            id: prompt.id,
+                            tab_id: tab.id,
+                            session: tab.session.clone(),
+                            endpoint: session_endpoint(&tab.profile),
+                            kind: prompt.kind,
+                            message: prompt.message,
+                            attempt: prompt.attempt,
+                            host: prompt.host,
+                            algorithm: prompt.algorithm,
+                            fingerprint: prompt.fingerprint,
+                        });
+                    }
+                    SessionEvent::AuthPromptResolved(id) => {
+                        self.auth_prompts.retain(|pending| pending.id != id);
+                    }
+                    _ => {}
+                }
+            }
         }
+        // A closed tab's prompt is moot, as is one whose session died while
+        // prompting: dropping those session clones disconnects any ssh
+        // still blocked on the prompt instead of leaking it. Mirrors
+        // feature/gpui's stale-prompt discard (`ssh_prompt_is_current`).
+        self.auth_prompts.retain(|pending| {
+            matches!(
+                pending.session.state(),
+                SessionState::Connecting | SessionState::Online
+            ) && self.tabs.iter().any(|tab| tab.id == pending.tab_id)
+        });
         if invalidate_selection {
             self.clear_selection();
             self.selection_geometry.set(None);
         }
         self.take_pending_clipboard()
+    }
+
+    /// Submit the password/passphrase dialog: hand the secret to the
+    /// session worker (which writes it to the ssh PTY) and wipe the editor.
+    fn submit_auth_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(front) = self.auth_prompts.front() else {
+            return;
+        };
+        if front.kind == AuthPromptKind::HostKey {
+            return;
+        }
+        let secret = self
+            .auth_editor
+            .update(cx, |editor, cx| editor.take_secret(cx));
+        let Some(pending) = self.auth_prompts.pop_front() else {
+            return;
+        };
+        pending
+            .session
+            .respond_auth_prompt(pending.id, Some(secret.to_string()));
+        cx.notify();
+    }
+
+    /// Answer the host-key dialog with an explicit yes/no, mirroring what
+    /// typing that answer at ssh's own prompt would do.
+    fn answer_host_key(&mut self, accept: bool, cx: &mut Context<Self>) {
+        let Some(pending) = self.auth_prompts.front() else {
+            return;
+        };
+        if pending.kind != AuthPromptKind::HostKey {
+            return;
+        }
+        let Some(pending) = self.auth_prompts.pop_front() else {
+            return;
+        };
+        pending.session.respond_auth_prompt(
+            pending.id,
+            Some(if accept { "yes" } else { "no" }.to_owned()),
+        );
+        cx.notify();
+    }
+
+    /// Trust the host key for this connection only, mirroring feature/gpui's
+    /// `HostKeyDecision::AcceptOnce`: answering ssh's prompt with the
+    /// fingerprint string accepts it without writing known_hosts, so the
+    /// next connection asks again.
+    fn answer_host_key_once(&mut self, cx: &mut Context<Self>) {
+        let Some(front) = self.auth_prompts.front() else {
+            return;
+        };
+        if front.kind != AuthPromptKind::HostKey {
+            return;
+        }
+        let Some(fingerprint) = front.fingerprint.clone() else {
+            return;
+        };
+        let Some(pending) = self.auth_prompts.pop_front() else {
+            return;
+        };
+        pending
+            .session
+            .respond_auth_prompt(pending.id, Some(fingerprint));
+        cx.notify();
+    }
+
+    /// Cancel the front dialog. Rejecting a host key answers ssh's prompt
+    /// with `no`; cancelling a password/passphrase prompt disconnects the
+    /// session, since ssh cannot skip that prompt and continue.
+    fn cancel_auth_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.auth_prompts.pop_front() else {
+            return;
+        };
+        match pending.kind {
+            AuthPromptKind::HostKey => {
+                pending
+                    .session
+                    .respond_auth_prompt(pending.id, Some("no".to_owned()));
+            }
+            AuthPromptKind::Password
+            | AuthPromptKind::Passphrase
+            | AuthPromptKind::KeyboardInteractive => {
+                pending.session.respond_auth_prompt(pending.id, None);
+            }
+        }
+        cx.notify();
     }
 
     /// Clear transient terminal interaction. The row highlight has its own
@@ -2045,6 +2232,223 @@ impl TerminalView {
         }
     }
 
+    /// Embedded confirmation dialog for the front auth prompt, if any.
+    /// Mounted over the whole terminal panel while ssh is blocked on a
+    /// prompt. Layout and wording follow feature/gpui's auth dialogs
+    /// (`shell/session/auth.rs`): Auth/Security category, endpoint summary
+    /// row, the question, a labelled masked input, attempt hint, and
+    /// CANCEL / CONTINUE for secrets or CANCEL / ACCEPT ONCE /
+    /// ACCEPT & SAVE for host keys. Kinds feature/gpui reaches over the
+    /// SSH protocol that a system-ssh byte stream cannot produce
+    /// (private-key path, proxy password, credential-store actions,
+    /// password<->key method switching) are not offered here.
+    fn auth_prompt_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let Some(pending) = self.auth_prompts.front() else {
+            // The last dialog just closed: hand the keyboard back.
+            if self.auth_editor_prompt_id.take().is_some() {
+                let focus = self.focus_handle.clone();
+                window.focus(&focus, cx);
+            }
+            return None;
+        };
+        let kind = pending.kind;
+        let prompt_id = pending.id;
+        let endpoint = pending.endpoint.clone();
+        let message = pending.message.clone();
+        let attempt = pending.attempt;
+        let host = pending.host.clone();
+        let algorithm = pending.algorithm.clone();
+        let fingerprint = pending.fingerprint.clone();
+        let ui = UiTheme::get(cx).ui;
+        let secret = kind != AuthPromptKind::HostKey;
+
+        if secret {
+            // Arm the editor once per prompt (reset, then focus). The 50ms
+            // refresh loop re-renders constantly; re-arming every frame
+            // would wipe what the operator is typing.
+            if self.auth_editor_prompt_id != Some(prompt_id) {
+                self.auth_editor_prompt_id = Some(prompt_id);
+                self.auth_editor.update(cx, |editor, cx| editor.reset(cx));
+            }
+            let editor_focus = self.auth_editor.read(cx).focus_handle(cx);
+            window.focus(&editor_focus, cx);
+        } else if self.auth_editor_prompt_id.take().is_some() {
+            // A secret dialog just handed over to this host-key dialog:
+            // its editor is unmounting, so return focus to the pane.
+            let focus = self.focus_handle.clone();
+            window.focus(&focus, cx);
+        }
+
+        let (category_key, title_key) = match kind {
+            AuthPromptKind::HostKey => (
+                "terminal.auth_prompt.security_category",
+                "terminal.auth_prompt.host_key_title",
+            ),
+            AuthPromptKind::Password => (
+                "terminal.auth_prompt.auth_category",
+                "terminal.auth_prompt.password_title",
+            ),
+            AuthPromptKind::Passphrase => (
+                "terminal.auth_prompt.auth_category",
+                "terminal.auth_prompt.passphrase_title",
+            ),
+            AuthPromptKind::KeyboardInteractive => (
+                "terminal.auth_prompt.auth_category",
+                "terminal.auth_prompt.keyboard_title",
+            ),
+        };
+
+        let mut body: Vec<gpui::AnyElement> = vec![div()
+            .ui_text(12.0, ui.muted)
+            .child(endpoint)
+            .into_any_element()];
+
+        if kind == AuthPromptKind::HostKey {
+            // Structured identity rows when the prompt block parsed;
+            // otherwise fall back to the raw block ssh printed.
+            if host.is_none() && algorithm.is_none() && fingerprint.is_none() {
+                body.push(
+                    div()
+                        .w_full()
+                        .bg(to_hsla(ui.panel_2))
+                        .border_1()
+                        .border_color(to_hsla(ui.line))
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .child(div().ui_text(12.0, ui.ink).child(message))
+                        .into_any_element(),
+                );
+            } else {
+                if let Some(host) = &host {
+                    body.push(
+                        div()
+                            .ui_text(12.0, ui.ink)
+                            .child(i18n_args(
+                                "terminal.auth_prompt.host_authenticity",
+                                &[("host", host)],
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                if let Some(algorithm) = &algorithm {
+                    body.push(
+                        div()
+                            .ui_text(12.0, ui.ink)
+                            .child(format!(
+                                "{} {}",
+                                algorithm,
+                                i18n("terminal.auth_prompt.host_fingerprint_is")
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                if let Some(fingerprint) = &fingerprint {
+                    body.push(
+                        div()
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .bg(to_hsla(ui.active))
+                            .font_family(self.font_family.clone())
+                            .ui_text(12.0, ui.ink)
+                            .child(fingerprint.clone())
+                            .into_any_element(),
+                    );
+                }
+                body.push(
+                    div()
+                        .ui_text(12.0, ui.ink)
+                        .child(i18n("terminal.auth_prompt.hostkey_question"))
+                        .into_any_element(),
+                );
+            }
+        } else {
+            // The question for this authentication step.
+            body.push(
+                div()
+                    .ui_text(12.0, ui.ink)
+                    .child(message)
+                    .into_any_element(),
+            );
+            if attempt > 1 {
+                body.push(
+                    div()
+                        .ui_text(12.0, ui.ink)
+                        .child(i18n("terminal.auth_prompt.attempt_failed"))
+                        .into_any_element(),
+                );
+            }
+            let label_key = match kind {
+                AuthPromptKind::Password => "terminal.auth_prompt.password_label",
+                AuthPromptKind::Passphrase => "terminal.auth_prompt.passphrase_label",
+                _ => "terminal.auth_prompt.response_label",
+            };
+            let hint_key = if kind == AuthPromptKind::Password {
+                "terminal.auth_prompt.secret_hint"
+            } else {
+                "terminal.auth_prompt.response_hint"
+            };
+            body.push(
+                FormField::new(i18n(label_key).to_uppercase())
+                    .hint(i18n(hint_key))
+                    .child(PasswordInput::new(
+                        Input::new("terminal-auth-password", &self.auth_editor),
+                        "terminal-auth-password-eye",
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        let cancel_button = Button::new("terminal-auth-cancel", ButtonVariant::Secondary)
+            .child(i18n("terminal.auth_prompt.cancel").to_uppercase())
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.cancel_auth_prompt(cx);
+            }));
+
+        let mut dialog = Dialog::embedded(
+            "terminal-auth-dialog",
+            i18n(category_key),
+            i18n(title_key),
+        )
+        .width(480.0)
+        .children(body)
+        .action(cancel_button);
+
+        dialog = if secret {
+            dialog.action(
+                Button::new("terminal-auth-submit", ButtonVariant::Primary)
+                    .child(i18n("terminal.auth_prompt.confirm").to_uppercase())
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.submit_auth_prompt(cx);
+                    })),
+            )
+        } else {
+            // Accept&save stays the primary action; accept-once only exists
+            // when the fingerprint was parsed (it is the answer ssh expects).
+            if fingerprint.is_some() {
+                dialog = dialog.action(
+                    Button::new("terminal-auth-accept-once", ButtonVariant::Secondary)
+                        .child(i18n("terminal.auth_prompt.accept_once").to_uppercase())
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.answer_host_key_once(cx);
+                        })),
+                );
+            }
+            dialog.action(
+                Button::new("terminal-auth-accept", ButtonVariant::Primary)
+                    .child(i18n("terminal.auth_prompt.trust").to_uppercase())
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.answer_host_key(true, cx);
+                    })),
+            )
+        };
+
+        Some(dialog.into_any_element())
+    }
+
     /// Handle navigation inside an open suggestion list before forwarding keys
     /// to the terminal.  Enter and Tab insert only; pressing Enter again after
     /// insertion submits the now-visible command line.
@@ -2085,6 +2489,20 @@ impl TerminalView {
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // While an auth dialog is open it owns the keyboard: the secret
+        // editor and its buttons handle their own keys, and nothing may
+        // leak into the session behind the dialog. Escape cancels; Enter
+        // accepts a host-key confirmation (secret dialogs submit through
+        // the editor's own Enter handling / confirm button).
+        if let Some(kind) = self.auth_prompts.front().map(|pending| pending.kind) {
+            match event.keystroke.key.to_ascii_lowercase().as_str() {
+                "escape" => self.cancel_auth_prompt(cx),
+                "enter" if kind == AuthPromptKind::HostKey => self.answer_host_key(true, cx),
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.handle_history_key(event, window, cx) {
             return;
         }
@@ -2459,6 +2877,19 @@ impl Render for TerminalView {
                 .text_size(px(font_size))
                 .capture_any_mouse_down(cx.listener(
                     |this, event: &MouseDownEvent, window, cx| {
+                        // Modal auth dialog owns the pointer while open.
+                        // GPUI dispatches capture-phase mouse-down in paint
+                        // order (back to front), so this grid — painted
+                        // below the dialog — would otherwise steal every
+                        // press over the dialog (focus/selection) and stop
+                        // propagation before the dialog's bubble handlers
+                        // (buttons, input, scrollbar drag) could arm.
+                        // The dialog backdrop also occludes this hitbox;
+                        // this guard keeps the terminal inert even where
+                        // occlusion does not prune the dispatch path.
+                        if this.auth_prompts.front().is_some() {
+                            return;
+                        }
                         window.focus(&this.focus_handle, cx);
                         let reporting = this.handle_terminal_mouse_down(event, cx);
                         let selecting = !reporting
@@ -2807,14 +3238,16 @@ impl Render for TerminalView {
                 .into_any_element()
         };
 
+        let auth_dialog = self.auth_prompt_dialog(window, cx);
         let scroll_drag_listener = Self::scroll_drag_listener(cx.entity());
-        div()
+        let root = div()
             .id("terminal-panel")
             .flex_1()
             .min_w_0()
             .min_h_0()
             .h_full()
             .overflow_hidden()
+            .relative()
             .flex()
             .flex_col()
             .bg(background)
@@ -2846,7 +3279,12 @@ impl Render for TerminalView {
             .child(scroll_drag_listener)
             .when(has_tabs, |el| el.child(tab_strip))
             .when(has_tabs, |el| el.child(self.toolbar.clone()))
-            .child(body)
+            .child(body);
+
+        match auth_dialog {
+            Some(dialog) => root.child(dialog),
+            None => root,
+        }
     }
 }
 

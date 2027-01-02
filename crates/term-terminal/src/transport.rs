@@ -7,13 +7,12 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use async_channel::{Receiver, TryRecvError};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -24,6 +23,9 @@ use crate::model::{
 use crate::engine::TerminalGridSize;
 
 const READ_TIMEOUT: Duration = Duration::from_millis(25);
+/// Bound the ssh client's TCP/login phase so a dead peer surfaces an error
+/// in the pane instead of leaving the session connecting forever.
+const SSH_CONNECT_TIMEOUT_SECS: u32 = 15;
 const MAX_PENDING_BYTES: usize = 128 * 1024;
 
 /// A transport handle owned by one session worker.
@@ -94,7 +96,7 @@ impl Drop for Transport {
 pub fn open(profile: &ConnectionProfile, size: TerminalGridSize) -> Result<Transport> {
     match profile.transport {
         TransportKind::Tty => open_tty(profile, size),
-        TransportKind::Ssh => open_ssh(profile),
+        TransportKind::Ssh => open_ssh(profile, size),
         TransportKind::Tcp => open_tcp(profile, false),
         TransportKind::Telnet => open_tcp(profile, true),
         TransportKind::Serial => open_serial(profile),
@@ -144,7 +146,7 @@ fn open_tty(profile: &ConnectionProfile, size: TerminalGridSize) -> Result<Trans
     Ok(transport)
 }
 
-fn open_ssh(profile: &ConnectionProfile) -> Result<Transport> {
+fn open_ssh(profile: &ConnectionProfile, size: TerminalGridSize) -> Result<Transport> {
     if profile.host.trim().is_empty() {
         anyhow::bail!("SSH host is required");
     }
@@ -154,29 +156,41 @@ fn open_ssh(profile: &ConnectionProfile) -> Result<Transport> {
     } else {
         format!("{}@{}", profile.username, profile.host)
     };
-    let mut command = Command::new("ssh");
-    command
-        .arg("-tt")
-        .arg("-p")
-        .arg(port.to_string())
-        .arg("--")
-        .arg(destination)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().context("failed to start the ssh client")?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("ssh client did not provide stdin"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("ssh client did not provide stdout"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow!("ssh client did not provide stderr"))?;
+
+    // Run the ssh client itself inside a local PTY, exactly like the TTY
+    // transport, instead of spawning it with piped stdio. Pipes lose three
+    // things ssh needs from a terminal:
+    //
+    // * Password, key-passphrase and host-key confirmation prompts are
+    //   written to /dev/tty, not to stdin/stderr. With pipes they go to the
+    //   process's controlling terminal (invisible behind the GUI, or
+    //   nowhere when launched from a desktop), so the pane stays blank and
+    //   the connection waits forever even though ssh is blocked on a
+    //   prompt the operator cannot see or answer.
+    // * The window size is only learnable from a tty. Through pipes the
+    //   remote side got no usable size, and `Transport::resize` (which
+    //   needs a master PTY) could never forward resizes to the server.
+    // * Echo disabling for password entry needs termios on a tty.
+    //
+    // With the PTY slave as stdio, prompts appear in the pane, the initial
+    // size above is the remote size from the start, and a later resize
+    // reaches ssh, which forwards it as a window-change request.
+    let pair = native_pty_system().openpty(pty_size(size))?;
+    let mut command = CommandBuilder::new("ssh");
+    command.arg("-tt");
+    command.arg("-o");
+    command.arg(format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"));
+    command.arg("-p");
+    command.arg(port.to_string());
+    command.arg("--");
+    command.arg(&destination);
+    command.env("TERM", profile.term_name());
+    command.env("COLORTERM", "truecolor");
+
+    let reader = pair.master.try_clone_reader()?;
+    let writer = pair.master.take_writer()?;
+    let child = pair.slave.spawn_command(command)?;
+    drop(pair.slave);
 
     let child = Arc::new(Mutex::new(child));
     let cleanup_child = Arc::clone(&child);
@@ -185,11 +199,10 @@ fn open_ssh(profile: &ConnectionProfile) -> Result<Transport> {
             let _ = child.kill();
         }
     });
-    Ok(channel_transport(
-        vec![Box::new(stdout), Box::new(stderr)],
-        Box::new(stdin),
-        Some(cleanup),
-    )?)
+    let mut transport = channel_transport(vec![reader], writer, Some(cleanup))?;
+    // Keep the master, as in open_tty, so resize() can reach the ssh client.
+    transport.master = Some(pair.master);
+    Ok(transport)
 }
 
 fn open_tcp(profile: &ConnectionProfile, telnet: bool) -> Result<Transport> {

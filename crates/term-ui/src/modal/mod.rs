@@ -574,26 +574,49 @@ impl Dialog {
         }
         let on_close = self.on_close.clone();
         let scrim_closes = self.scrim_closes;
-        let mut backdrop = h_stack()
-            .id(self.id)
+        // Ely-style layering (`ely_core::primitives::Backdrop`): the scrim
+        // and the card are siblings, not parent and child, and both
+        // occlude. The scrim blocks everything painted before it, and the
+        // card wrapper blocks the scrim beneath the card — GPUI mouse
+        // dispatch follows paint order, so a press on the card is occluded
+        // from the scrim while a press outside it reaches only the scrim.
+        // No stop_propagation anywhere: when the card was a child of the
+        // backdrop, its presses bubbled into the backdrop handler, and
+        // capture-phase listeners painted below (e.g. a terminal grid)
+        // could stop the press before card buttons armed their clicks.
+        let scrim = div()
+            .id((self.id.clone(), "scrim"))
+            .occlude()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
             .bg(gpui::black().opacity(0.45))
-            .justify_center()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 if scrim_closes {
                     if let Some(handler) = &on_close {
                         handler(window, cx);
                     }
                 }
-                cx.stop_propagation();
-            })
-            .child(card);
+            });
+        let mut layer = h_stack()
+            .id(self.id.clone())
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .justify_center()
+            .child(scrim)
+            .child(
+                div()
+                    .id((self.id.clone(), "card"))
+                    .relative()
+                    .occlude()
+                    .child(card),
+            );
         if self.escape_closes {
             if let Some(handler) = self.on_close.clone() {
-                backdrop = backdrop.on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                layer = layer.on_key_down(move |ev: &KeyDownEvent, window, cx| {
                     if ev.keystroke.key == "escape" {
                         handler(window, cx);
                         cx.stop_propagation();
@@ -601,7 +624,7 @@ impl Dialog {
                 });
             }
         }
-        backdrop.into_any_element()
+        layer.into_any_element()
     }
 
     fn render_window(self, cx: &mut App) -> AnyElement {
