@@ -9,6 +9,7 @@
 
 pub mod engine;
 pub mod history;
+pub mod highlight;
 pub mod model;
 pub mod mouse;
 pub mod session;

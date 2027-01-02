@@ -68,6 +68,9 @@ pub struct LayoutState {
     /// the cell colour (see the terminal engine).
     #[serde(default = "default_true")]
     pub bold_text: bool,
+    /// Whether terminal keyword highlighting is enabled (default on).
+    #[serde(default = "default_true")]
+    pub highlight_keywords: bool,
     /// Main window size in logical pixels, also stored in `workspace.json`.
     #[serde(default = "default_window_width")]
     pub window_width: f32,
@@ -100,6 +103,7 @@ impl Default for LayoutState {
             font_size_px: m.terminal_font_size,
             terminal_scheme_path: None,
             bold_text: true,
+            highlight_keywords: true,
             window_width: default_window_width(),
             window_height: default_window_height(),
         }

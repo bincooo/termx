@@ -76,11 +76,13 @@ pub(crate) const CLEAR_RECENT_CODE: usize = 23;
 /// Open Recent rows: entry `n` of the list uses `RECENT_ITEM_CODE_BASE + n`.
 pub(crate) const RECENT_ITEM_CODE_BASE: usize = 70;
 /// Appearance rows in the Window menu, reported via `MenuBarEvent` and
-/// routed by `MainView` (theme mode, terminal colour scheme, bold text).
+/// routed by `MainView` (theme mode, terminal colour scheme, bold text,
+/// keyword highlighting).
 pub(crate) const THEME_DARK_CODE: usize = 24;
 pub(crate) const THEME_LIGHT_CODE: usize = 25;
 pub(crate) const THEME_GOLD_CODE: usize = 26;
 pub(crate) const BOLD_TEXT_CODE: usize = 27;
+pub(crate) const HIGHLIGHT_KEYWORDS_CODE: usize = 28;
 /// Custom terminal scheme rows: entry `n` (0 = built-in default, then the
 /// scanned `.itermcolors` choices) uses `SCHEME_ITEM_CODE_BASE + n`.
 pub(crate) const SCHEME_ITEM_CODE_BASE: usize = 80;
@@ -386,6 +388,14 @@ fn menu_row_specs(
                 false,
                 appearance.bold_text,
             ));
+            rows.push(checked_item(
+                HIGHLIGHT_KEYWORDS_CODE,
+                None,
+                i18n("menu_bar.window_option.highlight_keywords").to_owned(),
+                "",
+                false,
+                appearance.highlight_keywords,
+            ));
             rows
         }
         HELP_MENU_INDEX => vec![
@@ -476,6 +486,7 @@ pub(crate) struct TerminalAppearanceState {
     /// Selected scheme path; empty means the built-in scheme for the mode.
     pub current_scheme_path: String,
     pub bold_text: bool,
+    pub highlight_keywords: bool,
 }
 
 /// Custom top menu bar below the window title bar, plus its dropdown state.

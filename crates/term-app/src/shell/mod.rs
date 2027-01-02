@@ -43,7 +43,8 @@ use crate::shell::{
     drag_handle::{DragHandleKind, DragHandleView, HandleEvent, HandleResize},
     menu_popup::MenuDropdownBinding,
     menu_v::{
-        ABOUT_CODE, BOLD_TEXT_CODE, CLEAR_RECENT_CODE, SCHEME_ITEM_CODE_BASE, THEME_DARK_CODE,
+        ABOUT_CODE, BOLD_TEXT_CODE, CLEAR_RECENT_CODE, HIGHLIGHT_KEYWORDS_CODE,
+        SCHEME_ITEM_CODE_BASE, THEME_DARK_CODE,
         THEME_GOLD_CODE, THEME_LIGHT_CODE, MenuBarEvent, MenuBarView, TerminalAppearanceState,
         TerminalSchemeChoice,
     },
@@ -216,6 +217,7 @@ pub struct MainView {
     /// Scanned custom schemes offered in the Window menu, in menu order.
     terminal_scheme_choices: Vec<TerminalSchemeChoice>,
     bold_text: bool,
+    highlight_keywords: bool,
 }
 
 impl MainView {
@@ -338,6 +340,7 @@ impl MainView {
             .as_deref()
             .and_then(Self::load_itermcolors_scheme);
         let bold_text = layout.bold_text;
+        let highlight_keywords = layout.highlight_keywords;
         let terminal_scheme_choices =
             Self::scan_terminal_schemes(initial_theme, terminal_scheme_path.as_deref());
         let initial_terminal_scheme = terminal_scheme_custom
@@ -404,6 +407,7 @@ impl MainView {
         });
         terminal.update(cx, |view, view_cx| {
             view.set_render_bold(bold_text, view_cx);
+            view.set_keyword_highlight(highlight_keywords, initial_theme);
         });
         menu_bar.update(cx, |view, _| {
             view.set_terminal_appearance(TerminalAppearanceState {
@@ -411,6 +415,7 @@ impl MainView {
                 schemes: terminal_scheme_choices.clone(),
                 current_scheme_path: terminal_scheme_path.clone().unwrap_or_default(),
                 bold_text,
+                highlight_keywords,
             });
         });
 
@@ -578,6 +583,7 @@ impl MainView {
             terminal_scheme_custom,
             terminal_scheme_choices,
             bold_text,
+            highlight_keywords,
         }
     }
 
@@ -618,6 +624,8 @@ impl MainView {
             self.set_theme_mode(ThemeMode::Gold, cx);
         } else if code == BOLD_TEXT_CODE {
             self.toggle_bold_text(cx);
+        } else if code == HIGHLIGHT_KEYWORDS_CODE {
+            self.toggle_highlight_keywords(cx);
         } else if code >= SCHEME_ITEM_CODE_BASE {
             self.select_terminal_scheme_by_index(code - SCHEME_ITEM_CODE_BASE, cx);
         }
@@ -1004,6 +1012,7 @@ impl MainView {
             schemes: self.terminal_scheme_choices.clone(),
             current_scheme_path: self.terminal_scheme_path.clone().unwrap_or_default(),
             bold_text: self.bold_text,
+            highlight_keywords: self.highlight_keywords,
         };
         self.menu_bar
             .update(cx, |view, _| view.set_terminal_appearance(appearance));
@@ -1070,14 +1079,30 @@ impl MainView {
         cx.notify();
     }
 
+    /// Toggle gpui-style keyword highlighting in every terminal engine
+    /// and persist the choice (mirrors the gpui View-menu item).
+    fn toggle_highlight_keywords(&mut self, cx: &mut Context<Self>) {
+        self.highlight_keywords = !self.highlight_keywords;
+        self.layout.highlight_keywords = self.highlight_keywords;
+        let enabled = self.highlight_keywords;
+        let mode = self.theme.mode;
+        self.terminal
+            .update(cx, |view, _| view.set_keyword_highlight(enabled, mode));
+        self.persist_workspace();
+        self.sync_terminal_appearance_menu(cx);
+        cx.notify();
+    }
+
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         term_ui::theme::Theme::set(mode, cx);
         self.layout.theme_mode = mode;
         self.theme = Theme::for_mode(mode);
         self.sync_ui_font_metrics();
         let terminal_scheme = self.effective_terminal_scheme();
+        let highlight_keywords = self.highlight_keywords;
         self.terminal.update(cx, |view, _| {
             view.set_scheme(terminal_scheme);
+            view.set_keyword_highlight(highlight_keywords, mode);
         });
         self.terminal_scheme_choices =
             Self::scan_terminal_schemes(mode, self.terminal_scheme_path.as_deref());

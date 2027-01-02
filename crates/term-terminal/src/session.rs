@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_channel::{Receiver, Sender, TryRecvError};
-use term_theme::TerminalScheme;
+use term_theme::{TerminalScheme, ThemeMode};
 
 use crate::engine::{TerminalEngine, TerminalGridSize, TerminalSelectionRange, TerminalSnapshot};
 use crate::model::{ConnectionProfile, TransportKind};
@@ -111,6 +111,8 @@ enum SessionCommand {
     Resize(TerminalGridSize),
     Scroll(i32),
     Scheme(TerminalScheme),
+    /// Keyword highlighting toggle + colour table (theme mode).
+    KeywordHighlight { enabled: bool, mode: ThemeMode },
     ExtractSelection {
         request_id: u64,
         selection: TerminalSelectionRange,
@@ -357,6 +359,16 @@ impl TerminalSession {
         self.inner
             .command_tx
             .try_send(SessionCommand::Scheme(scheme))
+            .is_ok()
+    }
+
+    /// Enable/disable snapshot keyword highlighting and select its
+    /// colour table by theme mode. Returns false when the command
+    /// queue is full or the session has stopped.
+    pub fn set_keyword_highlight(&self, enabled: bool, mode: ThemeMode) -> bool {
+        self.inner
+            .command_tx
+            .try_send(SessionCommand::KeywordHighlight { enabled, mode })
             .is_ok()
     }
 
@@ -913,6 +925,10 @@ fn run_session(
                 }
                 Ok(SessionCommand::Scheme(scheme)) => {
                     engine.set_scheme(scheme);
+                    publish(&mut engine, &latest_frame, &event_tx);
+                }
+                Ok(SessionCommand::KeywordHighlight { enabled, mode }) => {
+                    engine.set_keyword_highlight(enabled, mode);
                     publish(&mut engine, &latest_frame, &event_tx);
                 }
                 Ok(SessionCommand::ExtractSelection {

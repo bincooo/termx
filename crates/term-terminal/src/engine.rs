@@ -19,7 +19,7 @@ use alacritty_terminal::{
     },
 };
 use async_channel::{Receiver, Sender};
-use term_theme::{ColorRgba, TerminalScheme};
+use term_theme::{ColorRgba, TerminalScheme, ThemeMode};
 
 use crate::mouse::{
     TerminalMouseEvent, TerminalMouseEventKind, TerminalMouseMode,
@@ -279,6 +279,18 @@ impl Handler for NumberingObserver {
 }
 
 /// Parser and grid owner used by a session worker thread.
+/// Per-viewport-row keyword-match cache entry (see
+/// [`apply_keyword_highlight`]). Keyed by exact row signature, so there
+/// are no hash collisions and the cache stays bounded by viewport size.
+#[derive(Clone)]
+struct KeywordRowCache {
+    text: String,
+    eligible: Vec<bool>,
+    widths: Vec<u8>,
+    spacers: Vec<bool>,
+    matches: Vec<crate::highlight::KeywordMatch>,
+}
+
 pub struct TerminalEngine {
     term: SharedTerm,
     events_rx: Receiver<Event>,
@@ -295,6 +307,11 @@ pub struct TerminalEngine {
     numbering_observer: NumberingObserver,
     /// Grid-relative absolute positions at which numbering starts over.
     numbering_resets: BTreeSet<usize>,
+    /// Keyword highlighting (gpui port): on by default, colours from
+    /// `keyword_mode`. Applied to snapshots only, never to the grid.
+    keyword_highlight: bool,
+    keyword_mode: ThemeMode,
+    keyword_cache: Vec<Option<KeywordRowCache>>,
 }
 
 impl TerminalEngine {
@@ -324,6 +341,9 @@ impl TerminalEngine {
             numbering_parser: Processor::new(),
             numbering_observer: NumberingObserver::default(),
             numbering_resets: BTreeSet::new(),
+            keyword_highlight: true,
+            keyword_mode: ThemeMode::Dark,
+            keyword_cache: Vec::new(),
         })
     }
 
@@ -334,6 +354,19 @@ impl TerminalEngine {
 
     pub fn set_scheme(&mut self, scheme: TerminalScheme) {
         self.scheme = scheme;
+    }
+
+    /// Enable/disable keyword highlighting and choose its colour table
+    /// (the active theme mode). Cached row matches are dropped because
+    /// eligibility does not depend on the mode, but colours are applied
+    /// afresh from the mode on every snapshot anyway; clearing keeps the
+    /// toggle itself cheap to reason about.
+    pub fn set_keyword_highlight(&mut self, enabled: bool, mode: ThemeMode) {
+        if self.keyword_highlight != enabled || self.keyword_mode != mode {
+            self.keyword_highlight = enabled;
+            self.keyword_mode = mode;
+            self.keyword_cache.clear();
+        }
     }
 
     #[must_use]
@@ -571,13 +604,14 @@ impl TerminalEngine {
         let scheme = self.scheme.clone();
         let palette = scheme.palette_256();
         let (
-            rows,
+            mut rows,
             cursor,
             default_fg,
             default_bg,
             history_size,
             display_offset,
             mouse_mode,
+            eligibilities,
         ) = {
             let term = self.term.lock();
             let mode = term.mode();
@@ -626,17 +660,30 @@ impl TerminalEngine {
                 numbers
             };
             let mut rows = Vec::with_capacity(usize::from(self.size.rows));
+            let mut eligibilities: Vec<Vec<bool>> = Vec::with_capacity(usize::from(self.size.rows));
 
             for viewport_row in 0..usize::from(self.size.rows) {
                 let line = viewport_row as i32 - offset as i32;
                 let mut text = String::new();
                 let mut spans: Vec<TerminalSpan> = Vec::new();
                 let mut cells = Vec::with_capacity(usize::from(self.size.cols));
+                let mut eligible_row: Vec<bool> = Vec::with_capacity(usize::from(self.size.cols));
 
                 for col in 0..usize::from(self.size.cols) {
                     let cell = &grid[Point::new(Line(line), Column(col))];
                     let spacer = cell.flags.intersects(
                         Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+                    );
+                    // Keyword highlighting may only recolour default-fg/
+                    // default-bg cells (mirrors gpui's `default_colors`
+                    // runs): explicit colours, inverse, dim and hidden
+                    // cells shield their whole match from recolouring.
+                    eligible_row.push(
+                        cell.fg == Color::Named(NamedColor::Foreground)
+                            && cell.bg == Color::Named(NamedColor::Background)
+                            && !cell.flags.intersects(
+                                Flags::INVERSE | Flags::DIM | Flags::HIDDEN,
+                            ),
                     );
 
                     let mut cell_text = String::new();
@@ -690,6 +737,7 @@ impl TerminalEngine {
                         spacer,
                     });
                 }
+                eligibilities.push(eligible_row);
                 rows.push(TerminalRow {
                     text,
                     spans,
@@ -726,8 +774,23 @@ impl TerminalEngine {
                 history,
                 offset,
                 mouse_mode,
+                eligibilities,
             )
         };
+
+        if self.keyword_highlight {
+            if self.keyword_cache.len() != rows.len() {
+                self.keyword_cache.resize_with(rows.len(), || None);
+            }
+            for (index, row) in rows.iter_mut().enumerate() {
+                apply_keyword_highlight(
+                    row,
+                    &eligibilities[index],
+                    &mut self.keyword_cache[index],
+                    self.keyword_mode,
+                );
+            }
+        }
 
         Arc::new(TerminalSnapshot {
             revision: self.revision,
@@ -912,6 +975,59 @@ fn push_span(
     }
 }
 
+/// Recolour default-coloured cells covered by keyword matches and
+/// rebuild the row spans from the recoloured cells. Matches are cached
+/// per viewport row by exact signature (text + eligibility + widths +
+/// spacers), so unchanged rows cost one comparison per snapshot.
+fn apply_keyword_highlight(
+    row: &mut TerminalRow,
+    eligible: &[bool],
+    cache: &mut Option<KeywordRowCache>,
+    mode: ThemeMode,
+) {
+    let widths: Vec<u8> = row.cells.iter().map(|cell| cell.width).collect();
+    let spacers: Vec<bool> = row.cells.iter().map(|cell| cell.spacer).collect();
+    let matches = match cache.as_ref().filter(|entry| {
+        entry.text == row.text
+            && entry.eligible.as_slice() == eligible
+            && entry.widths == widths
+            && entry.spacers == spacers
+    }) {
+        Some(entry) => entry.matches.clone(),
+        None => {
+            let found = crate::highlight::keyword_matches(&row.text, &row.cells, eligible);
+            *cache = Some(KeywordRowCache {
+                text: row.text.clone(),
+                eligible: eligible.to_vec(),
+                widths,
+                spacers,
+                matches: found.clone(),
+            });
+            found
+        }
+    };
+    if matches.is_empty() {
+        return;
+    }
+    for hit in &matches {
+        let color = mode.keyword_color(hit.kind);
+        for cell in row.cells.iter_mut() {
+            if !cell.spacer && cell.column >= hit.start_col && cell.column < hit.end_col {
+                cell.fg = color;
+            }
+        }
+    }
+    let mut spans = Vec::new();
+    let mut text = String::new();
+    for cell in &row.cells {
+        if !cell.spacer {
+            push_span(&mut spans, &mut text, &cell.text, cell.fg, cell.bg, cell.bold);
+        }
+    }
+    row.spans = spans;
+    row.text = text;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,6 +1051,29 @@ mod tests {
         let snapshot = engine.snapshot();
         assert!(snapshot.rows[0].text.starts_with("hello red"));
         assert!(snapshot.rows[0].spans.iter().any(|span| span.text.as_str() == "red"));
+    }
+
+    #[test]
+    fn keyword_highlight_recolors_default_cells_only() {
+        let mut engine = engine();
+        engine.feed(b"ERROR \x1b[31mERROR\x1b[0m warning");
+        let snapshot = engine.snapshot();
+        let row = &snapshot.rows[0];
+        let fg_at = |col: u16| row.cells.iter().find(|cell| cell.column == col).unwrap().fg;
+        // Plain ERROR/warning take the gpui keyword colours...
+        assert_eq!(
+            fg_at(0),
+            ThemeMode::Dark.keyword_color(term_theme::KeywordKind::Error)
+        );
+        assert_eq!(
+            fg_at(12),
+            ThemeMode::Dark.keyword_color(term_theme::KeywordKind::Warning)
+        );
+        // ...while the explicit-red ERROR keeps its own colour.
+        assert_ne!(
+            fg_at(6),
+            ThemeMode::Dark.keyword_color(term_theme::KeywordKind::Error)
+        );
     }
 
     #[test]

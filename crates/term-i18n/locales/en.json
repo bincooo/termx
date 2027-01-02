@@ -203,6 +203,7 @@
     "window": "Window",
     "window_option": {
       "bold_text": "Bold text",
+      "highlight_keywords": "Highlight keywords",
       "close_window": "Close Window",
       "new_window": "New Window",
       "next_window": "Next Window",

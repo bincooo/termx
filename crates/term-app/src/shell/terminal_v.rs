@@ -25,7 +25,7 @@ use crate::actions::{
     TerminalClearSelection, TerminalCopySelection, TerminalPasteClipboard,
 };
 use term_i18n::{i18n, i18n_args};
-use term_theme::{TerminalScheme, Theme};
+use term_theme::{TerminalScheme, Theme, ThemeMode};
 use term_terminal::{
     AuthPromptKind, CommandHistory, ConnectionProfile, HISTORY_SUGGESTION_LIMIT, HistorySuggestion,
     ProxyKind, SessionEvent, SessionState,
@@ -1075,6 +1075,10 @@ pub struct TerminalView {
     /// Whether bold cells use the bold font weight. Bold never alters the
     /// cell colour (see the terminal engine), matching the gpui branch.
     render_bold: bool,
+    /// Keyword highlighting state forwarded to every session engine
+    /// (existing tabs via `set_keyword_highlight`, new tabs on open).
+    keyword_highlight: bool,
+    keyword_theme_mode: ThemeMode,
     /// Native IME composition, kept separate from the terminal snapshot.
     marked_text: String,
     /// Focus subscriptions need a Window, so install them on the first render.
@@ -1148,6 +1152,8 @@ impl TerminalView {
             font_size_px: font_size_px.clamp(10.0, 24.0),
             font_family: SharedString::from("DejaVu Sans Mono"),
             render_bold: true,
+            keyword_highlight: true,
+            keyword_theme_mode: ThemeMode::Dark,
             marked_text: String::new(),
             focus_listeners_installed: false,
             auth_prompts: VecDeque::new(),
@@ -1371,6 +1377,17 @@ impl TerminalView {
         }
     }
 
+    /// Forward the keyword-highlight toggle and its theme-mode colour
+    /// table to every session engine, and remember them for tabs
+    /// opened later. Mirrors the gpui branch's per-view setting.
+    pub fn set_keyword_highlight(&mut self, enabled: bool, mode: ThemeMode) {
+        self.keyword_highlight = enabled;
+        self.keyword_theme_mode = mode;
+        for tab in &self.tabs {
+            tab.session.set_keyword_highlight(enabled, mode);
+        }
+    }
+
     pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
         self.font_size_px = size.clamp(10.0, 24.0);
         cx.notify();
@@ -1445,6 +1462,8 @@ impl TerminalView {
             .unwrap_or(0)
             .saturating_add(1);
         let mut tab = TerminalTab::new(id, session);
+        tab.session
+            .set_keyword_highlight(self.keyword_highlight, self.keyword_theme_mode);
         tab.title = self.unique_tab_title(&tab.title);
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
